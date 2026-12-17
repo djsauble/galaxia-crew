@@ -1,0 +1,11 @@
+{
+  "name": "galaxia-crew",
+  "private": true,
+  "type": "module",
+  "description": "Local co-op space game: one ship, three stations. Static site, no build step.",
+  "scripts": {
+    "start": "python3 -m http.server 8080",
+    "test": "node tests/sim.test.mjs",
+    "balance": "node tests/balance.mjs"
+  }
+}

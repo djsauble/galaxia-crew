@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Galaxia Crew</title>
+<meta name="description" content="A local co-op space game: one ship, three stations. Fly, fight and fix your way across a galaxia of fluffy animal planets.">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'><circle cx='32' cy='36' r='22' fill='%23ffc4e6'/><ellipse cx='22' cy='12' rx='6' ry='14' fill='%23ffc4e6'/><ellipse cx='42' cy='12' rx='6' ry='14' fill='%23ffc4e6'/><circle cx='24' cy='32' r='4' fill='%23222'/><circle cx='40' cy='32' r='4' fill='%23222'/></svg>">
+<style>
+  html, body { margin: 0; height: 100%; background: #070a1a; overflow: hidden; }
+  canvas { position: fixed; inset: 0; width: 100vw; height: 100vh; display: block; }
+  #hud { cursor: crosshair; }
+  #fail { position: fixed; inset: 0; display: none; align-items: center; justify-content: center; color: #cfe3ff; font: 600 18px system-ui, sans-serif; text-align: center; padding: 2em; }
+</style>
+</head>
+<body>
+<canvas id="gl"></canvas>
+<canvas id="hud"></canvas>
+<div id="fail">Galaxia Crew needs a browser with WebGL and JavaScript modules.<br>Try a recent Chrome, Edge, Firefox or Safari.</div>
+<script type="module" src="src/main.js"></script>
+</body>
+</html>
