@@ -58,8 +58,11 @@ export class GameAudio {
     // continuous layers: engine rumble + beam hum
     this.thrust = this._loopNoise(180, 0.9);
     this.beam = ctx.createGain(); this.beam.gain.value = 0; this.beam.connect(this.fx);
-    for (const f of [220, 223.5, 441]) { const o = ctx.createOscillator(); o.type = 'sawtooth'; o.frequency.value = f; o.connect(this.beam); o.start(); }
-    const lfo = ctx.createOscillator(); lfo.frequency.value = 17; const lg = ctx.createGain(); lg.gain.value = 0.04; lfo.connect(lg); lg.connect(this.beam.gain); lfo.start();
+    // The wobble gets its own gain stage ahead of the on/off gain. An LFO wired straight into
+    // beam.gain adds to its resting 0, so the hum would leak through even with the beam off.
+    const trem = ctx.createGain(); trem.connect(this.beam);
+    for (const f of [220, 223.5, 441]) { const o = ctx.createOscillator(); o.type = 'sawtooth'; o.frequency.value = f; o.connect(trem); o.start(); }
+    const lfo = ctx.createOscillator(); lfo.frequency.value = 17; const lg = ctx.createGain(); lg.gain.value = 0.8; lfo.connect(lg); lg.connect(trem.gain); lfo.start();
     this.next = ctx.currentTime + 0.1;
     this.timer = setInterval(() => this._schedule(), 40);
   }
