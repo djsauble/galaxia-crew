@@ -1,92 +1,208 @@
-// Campaign: persistent crew state, reputation, patrols, quests, the per-tick upkeep, tow, warp and hail.
-// Planet menus live in dialogs.js, encounters in encounters.js, coaching in tips.js, saves in save.js.
+// Campaign: the crew's persistent state and its per-tick upkeep (40 §1 to §3, §8, §11, 12.2): reputation and
+// tiers, patrols, kill gold, the hangar's player ship, docking, warp, the tow, settlement, the pledge and the win.
+// Planet menus live in dialogs.js, encounters in encounters.js, coaching in tips.js, saves in save.js, and the
+// v1 quests that keep phases 1 and 2 playable in legacyquests.js.
 import { TAU, clamp } from './util.js';
-import { FACTIONS, WAR_FACTIONS, ORIGINS, TUNE, CARGO, PIRATE_NAMES, NPC_NAMES } from './data.js';
-import { REFIT } from './campdata.js';
-import { emit, say, bodyVel } from './core.js';
-import { planetById, pruneShips, clearTransients } from './world.js';
-import { makeShip, refreshStats } from './ships.js';
-import { spawnShip, spawnGroup } from './enemies.js';
-import { safeOffset } from './spawns.js';
-import { updateMission, missionOnHail, missionOnRespawn, missionWarpBlock, missionBusy } from './missions.js';
-import { planetDialog, talk, victoryDialog } from './dialogs.js';
+import { FACTIONS, FACTION_IDS, PLANETS, TUNE, LINES } from './data.js';
+import {
+  REP, TIERS, PRICE_TIER, TOW, REFIT, STORY_GAP, PLANET_INFO, NPC_NAMES,
+  blankCampaign, tierOfRep, rivalsOf, storyEnemyOf, patrolRow,
+} from './campdata.js';
+import { HULLS, CLASS } from './hulldata.js';
+import { TECH, TECH_GRID, techPrice, ordnanceCap } from './techdata.js';
+import { MISSIONS } from './missiondata.js';
+import { emit, say, floatText, isThreat, stationOff } from './core.js';
+import { planetById, clearTransients, bodyVel, removeShip } from './world.js';
+import { makeShip, refreshStats, resetPower, readyAll } from './ships.js';
+import { fillShields, clearStatuses } from './damage.js';
+import { shrinkPower } from './crew.js';
+import { spawnShip } from './enemies.js';
+import { setMode } from './ai.js';
+import { updateMission, missionOnHail, missionOnRespawn, missionWarpBlock, missionBusy, storyInit, reviveMission } from './missions.js';
+import { hubNode, fineNode, victoryNode, welcomeNode, talkNode } from './dialogs.js';
 import { startEncounter } from './encounters.js';
-import { tipsTick } from './tips.js';
+import { tip, tipsTick, nudgeSwap } from './tips.js';
+import {
+  updateQuest, releaseQuestShips, dropQuestShips, questRespawn, reviveQuest, questWarpBlock, questBusy, questTemplate,
+} from './legacyquests.js';
 
 export { serialize, deserialize } from './save.js';
+export { rivalsOf } from './campdata.js';
+export { storyEnemyOf as storyEnemy } from './campdata.js';
+// v1 names the phase-1 browser adapter still reads
+export { tierOfRep as repTier } from './campdata.js';
+export { questPoint } from './legacyquests.js';
+
+const PLANET_FACTION = Object.fromEntries(PLANETS.map((p) => [p.id, p.faction]));
+const PLANET_NAME = Object.fromEntries(PLANETS.map((p) => [p.id, p.name]));
+const PTAG = Object.fromEntries(PLANETS.map((p) => [p.id, `patrol:${p.id}`]));
+const isPatrol = (s) => typeof s.tag === 'string' && s.tag.startsWith('patrol:');
+const cls = (c) => HULLS[c.hull].cls;
+
+// Per-world runtime state that is never saved: patrol approach memory, backup patrols, the last dock's notices.
+const RT = new WeakMap();
+function rt(w) {
+  let r = RT.get(w);
+  if (!r) RT.set(w, (r = { armed: {}, backup: {}, dock: null }));
+  return r;
+}
+export const dockInfo = (w) => rt(w).dock;
 
 // ---------------------------------------------------------------- state
 
-export function newCampaign(originId) {
-  const o = ORIGINS[originId];
+export const newCampaign = (originId) => blankCampaign(originId);
+
+// The level of trouble the crew is offered: its rank, capped by the class of the hull it flies (20 8.1).
+export const missionLevel = (c) => Math.min(c.rank, CLASS.levelCap[HULLS[c.hull].cls - 1]);
+
+export const rationCap = (c) => 6 + 4 * cls(c);
+export const cellCap = (c) => 2 + cls(c);
+
+// The ship being flown carries a heavy weapon that needs ordnance.
+export function heavyUsesOrdnance(c) {
+  const h = c.ships[c.hull] && c.ships[c.hull].tech.heavy;
+  return !!(h && TECH[h.id] && TECH[h.id].usesOrdnance);
+}
+
+// ---------------------------------------------------------------- reputation (40 §2)
+
+export function tierOf(c, f) {
+  if (c.ally === f) return 'ALLIED';
+  return tierOfRep(c.rep[f]);
+}
+
+export const pledgeReady = (c, f) => !c.ally && !!FACTIONS[f] && c.rep[f] >= REP.trusted && c.doneBy[f] >= REP.trustedMissions;
+
+const TIER_MSG = {
+  'WARY>NEUTRAL': '{F} have stopped glaring at you. Their Mk I tech is for sale.',
+  'NEUTRAL>FRIENDLY': '{F} now call you FRIENDS! Mk II tech and their frigate are for sale.',
+  'FRIENDLY>NEUTRAL': '{F} have cooled off. No more Mk II or frigates from them for now.',
+  'NEUTRAL>WARY': '{F} are getting WARY of you. Their tech bays are closed until you make it up to them.',
+  'WARY>HOSTILE': '{F} are now HOSTILE! Their patrols will shoot on sight.',
+  'HOSTILE>WARY': '{F} have agreed to stop shooting at you. Mostly.',
+};
+
+// Writes a reputation and does everything that follows from it (40 2.3, from the delta line down).
+function writeRep(w, f, v, why, quiet) {
+  const c = w.c, before = c.rep[f], t0 = tierOf(c, f);
+  c.rep[f] = v;
+  const delta = v - before;
+  if (delta !== 0) emit(w, { type: 'rep', faction: f, delta, why });
+  const t1 = tierOf(c, f);
+  if (t1 !== t0) {
+    const up = TIERS.indexOf(t1) > TIERS.indexOf(t0);
+    emit(w, { type: 'repTier', faction: f, from: t0, to: t1 });
+    const msg = TIER_MSG[`${t0}>${t1}`];
+    if (!quiet && msg) say(w, msg.replace('{F}', FACTIONS[f].name), up ? 'good' : 'warn');
+    c.offers = {};
+    if (w.player) patrolTeams(w);
+    if (up && t1 === 'FRIENDLY') tip(w, 'mk2', 'all', 'FRIENDLY factions sell Mk II tech at their lab world and a frigate at their shipyard world.');
+  }
+  pledgeTip(w, f);
+  return delta;
+}
+
+export function addRep(w, f, n, why = null) {
+  const c = w.c;
+  if (!FACTIONS[f] || f === c.ally || !Number.isFinite(n) || n === 0) return 0;
+  const pledged = !!c.ally && !c.won;
+  if (n > 0 && pledged) n = Math.ceil(n * REP.pledgedGainMul);
+  const cap = pledged ? REP.capPledged : REP.capFree;
+  return writeRep(w, f, clamp(Math.round(c.rep[f] + n), -100, cap), why, false);
+}
+
+export function setRep(w, f, v, why = null, quiet = false) {
+  if (!FACTIONS[f] || !Number.isFinite(v)) return 0;
+  return writeRep(w, f, clamp(Math.round(v), -100, 100), why, quiet);
+}
+
+function pledgeTip(w, f) {
+  if (!pledgeReady(w.c, f)) return;
+  const F = FACTIONS[f];
+  const text = f === 'pirates' ? 'The Pirates want you as their ALLY! Visit Scallywag Rock to take the oath.'
+    : `${F.name} want you as their ALLY! Visit ${PLANET_NAME[F.planets[0]]} or ${PLANET_NAME[F.planets[1]]} to take the oath.`;
+  tip(w, `pledge:${f}`, 'all', text);
+}
+
+// ---------------------------------------------------------------- story gating (40 3.2) and the board (5.4)
+
+export const storyOpen = (c) => !!c.ally && !c.won && c.story.chapter < 3;
+export const storyNeed = (c) => (storyOpen(c) ? Math.max(0, STORY_GAP[c.story.chapter] - c.story.sideSince) : 0);
+export const storyReady = (c) => storyOpen(c) && storyNeed(c) === 0;
+
+export function boardRules(c, planet) {
   return {
-    v: 1, origin: o.id, gold: o.gold, rep: { ...o.rep },
-    hull: o.hull, hullsOwned: [o.hull], slots: [...o.slots], locker: [],
-    up: { hull: 0, shield: 0, engine: 0, reactor: 0, cargo: 0 },
-    ammo: { missile: 0, decoy: 6 }, rations: 8, cells: 2, rationT: 0,
-    questsDone: 0, doneBy: { men: 0, plush: 0, fantasy: 0, pirates: 0 },
-    quest: null, offers: {}, lastPlanet: o.start, won: null, time: 0,
-    encT: 45, kills: 0, deaths: 0, encSeen: 0, qid: 1,
+    story: planet.faction !== c.ally || !storyOpen(c) ? null : storyReady(c) ? 'ready' : 'locked',
+    storyNeed: storyNeed(c),
+    legend: !!c.won,
   };
 }
 
-export const rationCap = (c) => 10 + 5 * c.up.cargo;
-export const cellCap = (c) => 3 + 2 * c.up.cargo;
-export const questLevel = (c) => Math.min(7, c.questsDone + 1);
-export const missionLevel = (c) => questLevel(c); // v1 stand-in; phase 1: min(rank, hull class cap)
+// Phases 1 and 2: the v1 final battle stands in for the story chain. It is offered on the ally's boards once the
+// crew has flown this many side missions since the oath.
+export const LEGACY_FINAL_GAP = 3;
+export const legacyFinalTarget = (c, planet) => (storyOpen(c) && planet.faction === c.ally && c.story.sideSince >= LEGACY_FINAL_GAP ? c.story.enemy : null);
 
-export function repTier(r) {
-  if (r < TUNE.hostileRep) return 'HOSTILE';
-  if (r < 0) return 'WARY';
-  if (r < 20) return 'NEUTRAL';
-  if (r < TUNE.alliedRep) return 'FRIENDLY';
-  return 'ALLIED';
+// ---------------------------------------------------------------- prices (40 4.2)
+
+export function priceAt(c, planet, cat, base) {
+  const f = planet.faction, t = tierOf(c, f);
+  const k = c.won === f ? PRICE_TIER.HERO : (PRICE_TIER[t] ?? PRICE_TIER.WARY);
+  const b = PLANET_INFO[planet.id].bias[cat] ?? 1;
+  return Math.max(1, Math.round(base * k * b));
 }
-export const tierOf = (c, f) => repTier(c.rep[f]);
 
-export function addRep(w, f, n) {
-  const c = w.c;
-  c.rep[f] = clamp(c.rep[f] + n, -100, 100);
+export const refitRate = (planet) => (planet && planet.id === 'grizzelda' ? REFIT.forgeRefund : REFIT.refund);
+
+const LINE_LABEL = { gun: 'MAIN GUN', heavy: 'HEAVY WEAPON', defense: 'DEFENSE', drive: 'DRIVE' };
+
+// What a buy on a line means at this planet (10 8.3, 40 5.6): this planet's item on that line and the next mark
+// the ship lacks, with the first failing purchase rule as why (null when it can be bought).
+export function techOffer(c, pl, line) {
+  const id = TECH_GRID[line][pl.faction], cur = c.ships[c.hull].tech[line];
+  const info = PLANET_INFO[pl.id], tier = tierOf(c, pl.faction);
+  const mk = cur && cur.id === id ? cur.mk + 1 : 1;
+  const price = mk <= 3 ? priceAt(c, pl, 'tech', techPrice(line, mk, cls(c))) : 0;
+  let why = null;
+  if (tier === 'WARY' || tier === 'HOSTILE') why = 'They do not trust you yet';
+  else if (cur && cur.id !== id) why = `${LINE_LABEL[line]} holds the ${TECH[cur.id].name}. Refit at a shipyard first.`;
+  else if (mk > 3) why = 'Fully upgraded';
+  else if (mk >= 2 && info.tech === 'basic') why = `Mk I only here. See ${PLANET_NAME[FACTIONS[pl.faction].lab]}.`;
+  else if (mk === 2 && tier === 'NEUTRAL') why = 'Needs FRIENDLY';
+  else if (mk === 3 && tier !== 'ALLIED') why = 'Allies only';
+  else if (c.gold < price) why = 'Not enough gold';
+  return { id, mk, price, why };
 }
-export function setRep(w, f, v) {
-  w.c.rep[f] = clamp(v, -100, 100);
+
+// ---------------------------------------------------------------- the player ship (40 12.2, 20 §2)
+
+// The ship's tech struct from a hangar record: fresh objects, so the sim never holds campaign state.
+const lineTech = (t) => (t ? { id: t.id, mk: t.mk } : null);
+export function shipTech(rec) {
+  const t = rec.tech;
+  return { gun: lineTech(t.gun) || { id: 'plasma', mk: 1 }, heavy: lineTech(t.heavy), defense: lineTech(t.defense), drive: lineTech(t.drive) };
 }
-export const rivalsOf = (f) => (f === 'pirates' ? WAR_FACTIONS : WAR_FACTIONS.filter((k) => k !== f));
 
-export function price(c, f, base) {
-  const r = c.rep[f];
-  const k = r >= TUNE.alliedRep ? 0.8 : r >= 20 ? 0.9 : r < 0 ? 1.2 : 1;
-  return Math.max(1, Math.round(base * k));
+// Keep the hangar record's hull fraction in step with the ship being flown (saved with the crew).
+export function syncHull(c, p) {
+  const rec = c.ships[c.hull];
+  if (rec && p && p.alive && p.maxHp > 0) rec.hp = clamp(p.hp / p.maxHp, 0.05, 1);
 }
-export const priceAt = (c, planet, cat, base) => price(c, planet.faction, base);
-export const refitRate = () => REFIT.refund;
 
-// ---------------------------------------------------------------- v2 contract (40), filled in phases 1 and 3
-
-export const storyEnemy = (c) => (c.story && c.story.enemy) || null;
-export const storyOpen = () => false;
-export const storyNeed = () => null;
-export const storyReady = () => false;
-export const boardRules = () => null;
-export function settleMission() {}
-export function dropMission() {}
-export function pledge() { return false; }
-export function win() {}
-export function applyCrewPerks() {}
-export const allegianceView = (c) => ({ ally: c.ally || null, homePort: c.homePort || null, won: c.won || null });
-export const towDestination = (c) => c.lastPlanet;
-export function swapNudgeSeen() {}
-
-// ---------------------------------------------------------------- setup
-
-export function startCampaign(w, c) {
-  w.c = c;
-  if (c.quest) { c.quest.state = 'travel'; c.quest.ids = null; c.quest.wave = 0; if (c.quest.beacons) for (const b of c.quest.beacons) b.prog = b.done ? 1 : 0; }
-  const p = planetById(w, c.lastPlanet) || w.planets[0];
-  makePlayerShip(w, p);
-  for (const pl of w.planets) fillPatrols(w, pl, true);
-  w.patrolT = 5;
-  w.questT = 0;
+// Perk and boost fields on the crew's ship, then the sim's stat refresh (40 12.2, D1).
+export function applyCrewPerks(w) {
+  const c = w.c, s = w.player;
+  if (!c || !s) return;
+  const pips = s.pips;
+  s.livery = c.livery;
+  s.faction = FACTIONS[c.livery] ? c.livery : null;
+  s.bonusPips = (c.ally === 'men' ? 1 : 0) + (c.boost.overclock ? 1 : 0);
+  s.lastStand = c.ally === 'plush' ? c.perk.stuffing : 0;
+  s.repairMul = c.boost.fed ? 1.5 : 1;
+  s.glitter = c.boost.glitter > 0;
+  s.crown = !!c.won;
+  refreshStats(s);
+  if (Number.isFinite(pips) && s.pips < pips) shrinkPower(s);
 }
 
 const PV = { x: 0, y: 0 }; // scratch for planet velocities (D31)
@@ -102,399 +218,478 @@ export function parkInOrbit(w, s, pl, dirX, dirY, alt = 330) {
   s.a = Math.atan2(nx, -ny);
 }
 
-export function makePlayerShip(w, planet, keep) {
-  const c = w.c;
-  const old = w.player;
-  let x, y, vx, vy, a;
-  if (planet) {
-    const d = Math.hypot(planet.x, planet.y) || 1;
-    x = planet.x + (planet.x / d) * (planet.radius + 330);
-    y = planet.y + (planet.y / d) * (planet.radius + 330);
-    const v = bodyVel(planet, w.t, PV); vx = v.x; vy = v.y; a = Math.atan2(planet.y, planet.x);
-  } else { x = old.x; y = old.y; vx = old.vx; vy = old.vy; a = old.a; }
-  if (old) old.gone = true;
+// Builds the crew's ship from the hangar record of c.hull, at its saved hull fraction, parked in orbit around
+// planet (or where the old ship was). The old ship leaves the world at once.
+export function makePlayerShip(w, planet, opts = {}) {
+  const c = w.c, old = w.player, h = HULLS[c.hull], rec = c.ships[c.hull];
+  const at = !planet && old ? old : null;
+  if (old) { old.gone = true; if (w.byId.get(old.id) === old) removeShip(w, old); }
   const s = makeShip(w, {
-    hull: c.hull, faction: c.origin === 'pirates' ? 'pirates' : 'adv', team: 'P', isPlayer: true,
-    x, y, vx, vy, a, slots: c.slots, up: c.up, ammo: c.ammo, name: 'Your ship',
+    type: 'player', model: h.id, hull: h, cls: h.cls, K: h.K, faction: FACTIONS[c.livery] ? c.livery : null,
+    team: 'P', name: h.name, isPlayer: true,
+    x: at ? at.x : 0, y: at ? at.y : 0, vx: at ? at.vx : 0, vy: at ? at.vy : 0, a: at ? at.a : 0,
+    radius: h.radius, tech: shipTech(rec), perk: h.perk, radarBonus: h.perk === 'computer' ? 1 : 0, livery: c.livery,
   });
-  s.shieldMode = 'E';
-  if (keep && old) { s.hp = Math.min(s.maxHp, old.hp); s.power = old.power; s.eng = { row: 0 }; refreshStats(s); }
+  w.player = s; w.lock = null; w.lockPoint = null;
+  applyCrewPerks(w);
+  resetPower(s);
+  readyAll(s);
+  s.hp = Math.max(1, Math.round(s.maxHp * clamp(rec.hp, 0.05, 1)));
   if (planet) parkInOrbit(w, s, planet, planet.x, planet.y);
-  w.player = s;
-  w.lock = null;
+  if (opts.invuln) s.invuln = opts.invuln;
+  ensureWingman(w, false);
   return s;
 }
 
+// Tech changed on the ship being flown (purchase, strip): same ship, same hull fraction, arcs full, all ready
+// (10 8.3 rule 7).
+export function refitPlayerShip(w) {
+  const c = w.c, s = w.player;
+  if (!s) return;
+  s.tech = shipTech(c.ships[c.hull]);
+  refreshStats(s);
+  readyAll(s);
+  syncHull(c, s);
+}
+
+// The dock tops the rack up to 4 when the ship's heavy needs ordnance (40 5.2). Returns how many were added.
+export function topUpOrdnance(c) {
+  if (!heavyUsesOrdnance(c) || c.ordnance >= 4) return 0;
+  const n = 4 - c.ordnance;
+  c.ordnance = 4;
+  return n;
+}
+
+// ---------------------------------------------------------------- the Fellowship Wingman (40 3.3)
+
+const WING_LINES = ['"Onward!"', '"For the snack table!"', '"I shall guard your left. Or right. One of them."'];
+
+function findWingman(w) {
+  for (const s of w.ships) if (s.alive && s.tag === 'wingman') return s;
+  return null;
+}
+
+// One wingman at the crew's side while the Fantasy are its ally and it is not resting at port.
+// talk: say the launch line (first spawn ever: the hello).
+function ensureWingman(w, talk) {
+  const c = w.c, p = w.player;
+  if (c.ally !== 'fantasy' || c.perk.wingDown || !p || !p.alive) return null;
+  if (!c.perk.wingName) c.perk.wingName = NPC_NAMES.fantasy[0];
+  let s = findWingman(w);
+  if (!s) {
+    s = spawnShip(w, 'fighter', 'fantasy', 'P', p.x, p.y, missionLevel(c), { tag: 'wingman', name: c.perk.wingName, mode: 'follow', home: p, homeR: 160 });
+    besidePlayer(w, s);
+    if (!c.flags.wingHello) { c.flags.wingHello = 1; say(w, `${c.perk.wingName}: "Wingman reporting! I brought snacks and a sword."`, 'good'); talk = false; }
+  }
+  if (s.ai) s.ai.home = p;
+  if (talk) say(w, `${c.perk.wingName}: ${WING_LINES[c.visitsTotal % 3]}`, 'info');
+  return s;
+}
+
+function besidePlayer(w, s) {
+  const p = w.player;
+  s.x = p.x - Math.sin(p.a) * 160; s.y = p.y + Math.cos(p.a) * 160;
+  s.vx = p.vx; s.vy = p.vy; s.a = p.a;
+}
+
+// ---------------------------------------------------------------- setup
+
+// Every ship that is neither the crew's nor a planet patrol leaves, every transient list empties and mission
+// props go (40 §8 step 8; also on load).
+function sweepWorld(w) {
+  for (let i = w.ships.length - 1; i >= 0; i--) {
+    const s = w.ships[i];
+    if (!s.isPlayer && !isPatrol(s)) { s.gone = true; removeShip(w, s); }
+  }
+  clearTransients(w);
+}
+
+function dropMissionProps(w) {
+  let j = 0;
+  for (const pr of w.props) if (!pr.missionId) w.props[j++] = pr;
+  w.props.length = j;
+}
+
+export function startCampaign(w, c) {
+  w.c = c;
+  RT.delete(w);
+  c.offers = {};
+  sweepWorld(w);
+  dropMissionProps(w);
+  if (c.mission) {
+    let m = null;
+    try { m = reviveMission(w, c.mission); } catch { m = null; }
+    c.mission = m || null;
+    if (!m) {
+      c.flags.lostPaperwork = 1;
+      say(w, 'Mission control lost your paperwork. Pick a fresh mission at any planet.', 'info');
+    }
+  }
+  if (c.quest) reviveQuest(c.quest);
+  if (c.ally && c.story.rs === null) storyInit(w);
+  const pl = planetById(w, towDestination(c, w)) || w.planets[0];
+  makePlayerShip(w, pl);
+  for (const p of w.planets) fillPatrols(w, p, true);
+  patrolTeams(w);
+  w.patrolT = 5; w.patrolTeamT = 2; w.deadT = 0;
+}
+
+// ---------------------------------------------------------------- patrols (40 2.5)
+
 function patrolTeam(c, f) {
-  return c.rep[f] < TUNE.hostileRep ? 'E' : 'N';
+  const t = tierOf(c, f);
+  return t === 'HOSTILE' ? 'E' : t === 'ALLIED' ? 'P' : 'N';
 }
 
 function fillPatrols(w, pl, initial) {
-  const c = w.c;
-  const tag = 'patrol:' + pl.id;
-  const alive = w.ships.filter((s) => s.tag === tag).length;
-  const p = w.player;
+  const c = w.c, p = w.player, tag = PTAG[pl.id];
   if (!initial && p && Math.hypot(p.x - pl.x, p.y - pl.y) < 3200) return;
-  for (let i = alive; i < 2; i++) {
-    const ang = w.rng.range(0, TAU);
-    const R = pl.radius + 420 + i * 140;
-    const lvl = 1 + Math.floor(c.questsDone / 2);
-    const type = i === 0 && c.questsDone >= 3 ? 'tri' : 'scout';
-    spawnShip(w, type, pl.faction, patrolTeam(c, pl.faction), pl.x + Math.cos(ang) * R, pl.y + Math.sin(ang) * R, lvl, {
-      tag, mode: 'patrol', home: () => pl, homeR: R,
-    });
+  let alive = 0;
+  for (const s of w.ships) if (s.alive && !s.gone && s.tag === tag) alive++;
+  const L = missionLevel(c);
+  const row = patrolRow(PLANET_INFO[pl.id].role, L);
+  const want = row.length + (c.ally === pl.faction ? 1 : 0);
+  for (let i = alive; i < want; i++) {
+    const ang = w.rng.range(0, TAU), R = pl.radius + 420 + i * 140;
+    spawnShip(w, i < row.length ? row[i] : 'fighter', pl.faction, patrolTeam(c, pl.faction), pl.x + Math.cos(ang) * R, pl.y + Math.sin(ang) * R, L,
+      { tag, group: tag, mode: 'patrol', home: pl, homeR: R });
   }
 }
 
-// ---------------------------------------------------------------- quests (v1; phase 1 moves them to legacyquests.js)
-
-const SQUADS = [
-  ['scout'], ['scout', 'scout'], ['tri', 'scout'], ['destroyer', 'scout'],
-  ['destroyer', 'tri', 'scout'], ['destroyer', 'destroyer', 'scout'], ['destroyer', 'destroyer', 'tri', 'scout'],
-];
-export const squad = (lvl) => (lvl < 1 ? [] : SQUADS[Math.min(SQUADS.length, lvl) - 1]);
-
-const REWARD = { raid: 80, recon: 70, battle: 95, delivery: 55, bounty: 90, final: 400 };
-
-function mkQuest(w, type, pl, o = {}) {
-  const c = w.c;
-  const lvl = questLevel(c);
-  const rng = w.rng;
-  const giver = pl.faction;
-  let target = o.target;
-  if (!target) {
-    const pool = (giver === 'pirates' ? WAR_FACTIONS : WAR_FACTIONS.filter((f) => f !== giver));
-    target = type === 'bounty' || type === 'delivery' ? 'pirates' : rng.pick(pool);
-  }
-  if (giver === 'pirates' && target === 'pirates') target = rng.pick(WAR_FACTIONS);
-  const tPlanets = w.planets.filter((p) => p.faction === target);
-  const tp = rng.pick(tPlanets);
-  const ang = rng.range(0, TAU);
-  const q = {
-    id: c.qid++, type, giver, giverPlanet: pl.id, target, level: lvl, state: 'travel',
-    gold: Math.round(REWARD[type] * (1 + 0.2 * (lvl - 1))), wave: 0,
-  };
-  const F = FACTIONS[target].short, G = FACTIONS[giver].short;
-  if (type === 'raid') {
-    Object.assign(q, { anchor: tp.id, ...safeOffset(w, tp, 1500) });
-    q.title = `Raid: ${F} supply convoy`;
-    q.brief = `A ${F} convoy is hauling supplies near ${tp.name}. Destroy both freighters. The escorts are optional (and grumpy).`;
-    q.goal = 'Destroy the 2 freighters';
-  } else if (type === 'recon') {
-    q.anchor = tp.id;
-    q.beacons = [0, 1, 2].map((i) => ({ ...safeOffset(w, tp, 1000 + i * 250, ang + i * 2.1), prog: 0, done: false }));
-    q.title = `Recon: scan ${tp.name}`;
-    q.brief = `Sneak up on ${tp.name} and scan 3 listening posts. Park inside each ring with RADAR power at 2 or more. More radar scans faster!`;
-    q.goal = 'Scan the 3 listening posts';
-  } else if (type === 'battle') {
-    Object.assign(q, { anchor: pl.id, ...safeOffset(w, pl, 2300) });
-    q.title = `Battle: stop the ${F} fleet`;
-    q.brief = `A ${F} attack fleet is closing on ${pl.name}. Join the ${G} defenders and destroy every enemy ship.`;
-    q.goal = `Destroy the ${F} fleet`;
-  } else if (type === 'delivery') {
-    const dests = w.planets.filter((p) => p.id !== pl.id && p.faction !== 'pirates' && w.c.rep[p.faction] >= TUNE.hostileRep);
-    const dp = rng.pick(dests.length ? dests : w.planets.filter((p) => p.id !== pl.id));
-    q.dest = dp.id; q.cargo = rng.pick(CARGO);
-    q.title = `Delivery: ${dp.name}`;
-    q.brief = `Carry ${q.cargo} to ${dp.name} and hail the planet when you arrive. The cargo is too fragile for warp, so you will have to fly it there. Pirates have been sniffing around the cargo lanes.`;
-    q.goal = `Deliver ${q.cargo} to ${dp.name}`;
-  } else if (type === 'bounty') {
-    const hp = planetById(w, 'scallywag');
-    q.captain = rng.pick(PIRATE_NAMES);
-    if (target !== 'pirates') {
-      Object.assign(q, { anchor: tp.id, ...safeOffset(w, tp, 1700) });
-      q.captain = rng.pick(NPC_NAMES[target]);
-      q.title = `Grudge match: ${q.captain}`;
-      q.brief = `${q.captain} of the ${F} called our captain a "space potato". Find them near ${tp.name} and settle it.`;
-    } else {
-      Object.assign(q, { anchor: hp.id, ...safeOffset(w, hp, 1700) });
-      q.title = `Bounty: ${q.captain}`;
-      q.brief = `The pirate ${q.captain} has been stealing desserts across the galaxia. Hunt them down near ${hp.name}.`;
-    }
-    q.goal = `Defeat ${q.captain}`;
-  } else if (type === 'final') {
-    Object.assign(q, { anchor: tp.id, ...safeOffset(w, tp, 1900) });
-    q.title = `FINAL BATTLE: the ${F} dreadnought`;
-    q.brief = `This is it. The ${F} flagship is at ${tp.name}. Destroy the dreadnought and the galaxia belongs to ${FACTIONS[giver].name}. Bring snacks.`;
-    q.goal = `Destroy the ${F} dreadnought`;
-    q.level = Math.max(lvl, 5);
-  }
-  return q;
-}
-
-// Quest offers at a planet (cached in c.offers until a quest completes).
-export function genOffers(w, pl) {
-  const c = w.c;
-  const rng = w.rng;
-  // pirates mostly raid; everyone else has the full range. Captains are too tough for a fresh crew.
-  let pool = pl.faction === 'pirates' ? ['raid', 'raid', 'bounty', 'delivery'] : ['raid', 'recon', 'battle', 'delivery', 'bounty'];
-  if (c.questsDone < 2) pool = pool.filter((t) => t !== 'bounty');
-  const picks = [];
-  // early on, always offer something gentle
-  if (c.questsDone === 0 && pool.includes('delivery')) { picks.push('delivery'); pool.splice(pool.indexOf('delivery'), 1); }
-  while (picks.length < 3 && pool.length) picks.push(pool.splice(Math.floor(rng() * pool.length), 1)[0]);
-  const offers = picks.map((t) => mkQuest(w, t, pl, t === 'bounty' && pl.faction === 'pirates' ? { target: rng.pick(WAR_FACTIONS) } : {}));
-  if (c.rep[pl.faction] >= TUNE.alliedRep && c.doneBy[pl.faction] >= TUNE.finalQuests && !c.won) {
-    const rivals = pl.faction === 'pirates' ? WAR_FACTIONS : WAR_FACTIONS.filter((f) => f !== pl.faction);
-    let worst = rivals[0];
-    for (const f of rivals) if (c.rep[f] < c.rep[worst]) worst = f;
-    offers.unshift(mkQuest(w, 'final', pl, { target: worst }));
-  }
-  c.offers[pl.id] = offers;
-  return offers;
-}
-
-export function questPoint(w, q) {
-  if (!q) return null;
-  if (q.type === 'delivery') return planetById(w, q.dest);
-  const a = planetById(w, q.anchor);
-  if (q.type === 'recon') {
-    const b = q.beacons.find((k) => !k.done);
-    return b ? { x: a.x + b.ox, y: a.y + b.oy } : { x: a.x, y: a.y };
-  }
-  return { x: a.x + q.ox, y: a.y + q.oy };
-}
-
-function startQuestFight(w, q) {
+// Is a threat within r of the crew? 0: none; 1: only ships of other factions; -1: one of faction f is among them.
+function threatNear(w, r, f) {
   const p = w.player;
-  const pt = questPoint(w, q);
-  const lvl = q.level;
-  const ex = { questId: q.id, mode: 'patrol', home: () => questPoint(w, q), homeR: 420 };
-  q.state = 'active';
-  if (q.type === 'raid') {
-    spawnGroup(w, ['freighter', 'freighter'], q.target, 'E', pt.x, pt.y, lvl, { ...ex, tag: 'obj', homeR: 300 }, 200);
-    spawnGroup(w, squad(lvl), q.target, 'E', pt.x, pt.y, lvl, ex, 380);
-    say(w, 'Convoy sighted! Take out the freighters.', 'quest');
-  } else if (q.type === 'battle') {
-    const dx = pt.x - p.x, dy = pt.y - p.y, d = Math.hypot(dx, dy) || 1;
-    spawnGroup(w, [...squad(lvl + 1), 'scout'], q.target, 'E', pt.x + (dx / d) * 500, pt.y + (dy / d) * 500, lvl, ex, 300);
-    spawnGroup(w, lvl > 1 ? squad(lvl - 1) : ['scout'], q.giver, 'P', pt.x - (dx / d) * 300, pt.y - (dy / d) * 300, lvl + 1, { ...ex, dmgMul: 1.3 }, 220);
-    say(w, 'The fleets are engaging! Destroy every enemy ship.', 'quest');
-  } else if (q.type === 'bounty') {
-    const cap = spawnShip(w, 'destroyer', q.target, 'E', pt.x, pt.y, lvl, { ...ex, hpMul: 1.3, name: q.captain });
-    cap.boss = true; cap.bounty *= 2;
-    spawnGroup(w, squad(lvl - 2), q.target, 'E', pt.x, pt.y, lvl, ex, 320);
-    say(w, `${q.captain}: "You'll never take my desserts!"`, 'quest');
-  } else if (q.type === 'final') {
-    const dx = pt.x - p.x, dy = pt.y - p.y, d = Math.hypot(dx, dy) || 1;
-    const boss = spawnShip(w, 'dread', q.target, 'E', pt.x + (dx / d) * 500, pt.y + (dy / d) * 500, lvl, { ...ex, name: `${FACTIONS[q.target].short} Flagship` });
-    boss.tag = 'obj';
-    spawnGroup(w, ['destroyer', 'tri', 'scout'], q.target, 'E', pt.x + (dx / d) * 500, pt.y + (dy / d) * 500, lvl, ex, 420);
-    spawnGroup(w, ['destroyer', 'tri', 'tri', 'scout'], q.giver, 'P', pt.x - (dx / d) * 300, pt.y - (dy / d) * 300, lvl + 1, { ...ex, dmgMul: 1.3, hpMul: 1.5 }, 260);
-    say(w, 'DREADNOUGHT AHEAD! All hands to stations!', 'quest');
+  let res = 0;
+  for (const s of w.ships) {
+    if (!isThreat(s) || Math.abs(s.x - p.x) > r || Math.abs(s.y - p.y) > r || Math.hypot(s.x - p.x, s.y - p.y) > r) continue;
+    if (s.faction === f) return -1;
+    res = 1;
   }
-  emit(w, { type: 'ui', name: 'alarm' });
+  return res;
 }
 
-function questShips(w, q, pred) {
-  return w.ships.filter((s) => s.alive && s.questId === q.id && pred(s));
-}
-
-function updateQuest(w, dt) {
-  const c = w.c, q = c.quest, p = w.player;
-  if (!q || !p.alive) return;
-  const pt = questPoint(w, q);
-  const d = Math.hypot(pt.x - p.x, pt.y - p.y);
-  if (q.type === 'recon') {
-    const b = q.beacons.find((k) => !k.done);
-    if (!b) return completeQuest(w);
-    q.scanning = false;
-    if (d < 330) {
-      if (p.power.radar >= 2) {
-        q.scanning = true;
-        b.prog += (dt * p.power.radar) / 8;
-        if (b.prog >= 1) {
-          b.done = true; q.wave++;
-          emit(w, { type: 'ui', name: 'scan' });
-          const left = q.beacons.filter((k) => !k.done).length;
-          if (left) {
-            say(w, `Post scanned! ${left} to go. Uh oh, they noticed...`, 'quest');
-            const a = w.rng.range(0, TAU);
-            spawnGroup(w, squad(Math.max(1, q.level - 1)), q.target, 'E', p.x + Math.cos(a) * 1100, p.y + Math.sin(a) * 1100, q.level, { questId: q.id, mode: 'patrol', home: () => w.player, homeR: 400 });
-          }
-        }
-      } else if (!q.warnT || w.t - q.warnT > 6) {
-        q.warnT = w.t;
-        say(w, 'Radar too weak to scan. Engineer: give RADAR 2 or more power!', 'warn');
+// Patrol teams from the tiers, FRIENDLY backup, and the approach lines (every 2 s and after any tier change).
+function patrolTeams(w) {
+  const c = w.c, p = w.player, r = rt(w);
+  const live = p && p.alive;
+  for (const pl of w.planets) {
+    const f = pl.faction, tier = tierOf(c, f), F = FACTIONS[f].short;
+    const d = live ? Math.hypot(p.x - pl.x, p.y - pl.y) : Infinity;
+    const b = r.backup[pl.id] || (r.backup[pl.id] = { on: false, calm: 0 });
+    if (tier === 'FRIENDLY' && live) {
+      const th = threatNear(w, 1500, f);
+      if (!b.on && d < 2600 && th === 1) {
+        b.on = true; b.calm = 0;
+        say(w, `${F} patrol: "Friends in trouble! Moving to assist."`, 'good');
+      } else if (b.on) {
+        if (th === 0) { b.calm += 2; if (b.calm >= 6) b.on = false; } else b.calm = 0;
+      }
+    } else b.on = false;
+    if (live) {
+      if (d > 2500) r.armed[pl.id] = true;
+      else if (r.armed[pl.id] && d < pl.radius + 900) {
+        r.armed[pl.id] = false;
+        if (tier === 'WARY') say(w, `${F} patrol: "We are watching you. Keep your hands where our scanners can see them."`, 'warn');
+        else if (tier === 'ALLIED') say(w, `${F} patrol: "Welcome back, allies. The lane is clear."`, 'good');
       }
     }
-    return;
-  }
-  if (q.type === 'delivery') {
-    // one ambush on the way
-    if (!q.wave && d < 5200 && d > 2200 && !w.ships.some((s) => s.team === 'E' && Math.hypot(s.x - p.x, s.y - p.y) < 2500)) {
-      q.wave = 1;
-      const a = Math.atan2(pt.y - p.y, pt.x - p.x) + w.rng.range(-0.5, 0.5);
-      spawnGroup(w, squad(q.level), 'pirates', 'E', p.x + Math.cos(a) * 1300, p.y + Math.sin(a) * 1300, q.level, { tag: 'ambush', mode: 'patrol', home: () => w.player, homeR: 400 });
-      say(w, `Pirates! They want the ${q.cargo}!`, 'warn');
-      emit(w, { type: 'ui', name: 'alarm' });
+    const team = b.on ? 'P' : patrolTeam(c, f), tag = PTAG[pl.id];
+    for (const s of w.ships) {
+      if (s.tag !== tag || !s.alive || s.provoked) continue;
+      s.team = team;
+      if (s.ai) s.ai.home = b.on && live ? p : pl;
     }
-    return;
   }
-  if (q.state === 'travel') {
-    if (d < 1300) startQuestFight(w, q);
-    return;
-  }
-  w.questT -= dt;
-  if (w.questT > 0) return;
-  w.questT = 0.25;
-  const left = q.type === 'raid' || q.type === 'final'
-    ? questShips(w, q, (s) => s.tag === 'obj').length
-    : questShips(w, q, (s) => s.team === 'E').length;
-  q.left = left;
-  if (left === 0) completeQuest(w);
 }
 
-export function completeQuest(w) {
-  const c = w.c, q = c.quest;
-  if (!q) return;
-  c.gold += q.gold;
-  addRep(w, q.giver, TUNE.questRep);
-  if (q.target !== q.giver && q.type !== 'delivery') addRep(w, q.target, q.target === 'pirates' ? -4 : -TUNE.questRepPenalty);
-  c.questsDone++; c.doneBy[q.giver]++;
-  c.quest = null; c.offers = {};
+// Strays wander off (40 2.5): only ships nobody else looks after.
+function sweepStrays(w) {
+  const p = w.player;
   for (const s of w.ships) {
-    if (s.questId !== q.id || !s.alive) continue;
-    s.ai.mode = 'leave'; s.team = s.team === 'E' ? 'N' : s.team; s.questId = null;
-  }
-  emit(w, { type: 'questDone', quest: q });
-  say(w, `MISSION COMPLETE! +${q.gold} gold, ${FACTIONS[q.giver].short} like you more.`, 'good');
-  emit(w, { type: 'save' });
-  if (q.type === 'final') {
-    c.won = q.giver;
-    w.pendingDialog = { t: 2.5, make: () => victoryDialog(w, q) };
-  } else if (c.rep[q.giver] >= TUNE.alliedRep && c.doneBy[q.giver] >= TUNE.finalQuests && !c.won && !c.finalHint) {
-    c.finalHint = true;
-    say(w, `${FACTIONS[q.giver].name} trust you with something BIG. Visit one of their planets!`, 'quest');
+    if (s.isPlayer || s.missionId || s.immovable || isPatrol(s) || s.tag === 'wingman') continue;
+    if (s.ai && s.ai.mode === 'leave') continue;
+    if (Math.hypot(s.x - p.x, s.y - p.y) > 4200) s.gone = true;
   }
 }
 
-export function abandonQuest(w) {
-  const q = w.c.quest;
-  if (!q) return;
-  for (const s of w.ships) if (s.questId === q.id) s.gone = true;
-  w.c.quest = null;
+// ---------------------------------------------------------------- kills, provocations
+
+function handleProvoked(w) {
+  const c = w.c;
+  for (const s of w.provoked) {
+    if (s.team !== 'N' || !s.alive) continue;
+    const f = s.faction;
+    for (const o of w.ships) {
+      if (o.team !== 'N' || o.isPlayer || o.faction !== f || Math.hypot(o.x - s.x, o.y - s.y) >= 1600) continue;
+      o.team = 'E'; o.provoked = true;
+      if (o.ai && (o.ai.mode === 'leave' || o.ai.mode === 'follow')) { setMode(w, o, 'patrol'); o.ai.home = w.player; o.ai.homeR = 400; }
+    }
+    if (FACTIONS[f] && f !== c.ally) {
+      addRep(w, f, c.ally && rivalsOf(c.ally).includes(f) ? REP.provokeRival : REP.provoke, 'provoke');
+      say(w, `You attacked ${FACTIONS[f].name}! They will remember that.`, 'warn');
+    }
+  }
+  w.provoked.length = 0;
 }
 
-// ---------------------------------------------------------------- per-step update
+// Finders Keepers (20 1.3): one kill in three drops a supply into the hold.
+function keepers(w, s) {
+  const c = w.c;
+  let str;
+  if (heavyUsesOrdnance(c) && c.ordnance < ordnanceCap(cls(c))) { c.ordnance++; str = '+1 ordnance'; } else if (c.rations < rationCap(c)) { c.rations++; str = '+1 ration'; } else { c.gold += 5; c.stats.goldEarned += 5; str = '+5 gold'; }
+  floatText(w, s.x, s.y - 30, `FINDERS KEEPERS! ${str}`, 'perk', '#ffd34d');
+}
+
+function handleKills(w) {
+  const c = w.c, p = w.player;
+  for (const k of w.kills) {
+    const s = k.ship;
+    if (s.isPlayer) {
+      w.deadT = 3.2; c.deaths++; c.stats.tows++;
+      emit(w, { type: 'playerDead' });
+      continue;
+    }
+    if (s.tag === 'wingman') {
+      c.perk.wingDown = true;
+      say(w, `${s.name}: "A mere dent! I shall meet you at the next port!"`, 'warn');
+      continue;
+    }
+    if (!k.byPlayerTeam) continue;
+    if (s.team === 'E') {
+      c.kills++;
+      if (s.bounty > 0 && !s.noBounty) {
+        const plunder = c.ally === 'pirates';
+        const g = Math.round(s.bounty * (k.byPlayer ? 1 : 0.5) * (plunder ? 2 : 1));
+        c.gold += g; c.stats.goldEarned += g;
+        floatText(w, s.x, s.y, plunder ? `PLUNDER +${g}` : `+${g} gold`, 'gold', plunder ? '#ff5a4a' : '#ffd34d');
+        emit(w, { type: 'ui', name: 'coin' });
+        if (plunder) emit(w, { type: 'ui', name: 'coin' });
+      }
+      if (k.byPlayer && p && p.perk === 'keepers' && w.rng.chance(1 / 3)) keepers(w, s);
+    }
+    if (!s.missionId && FACTIONS[s.faction] && c.rep[s.faction] > REP.killFloor) addRep(w, s.faction, REP.kill, 'kill');
+  }
+  w.kills.length = 0;
+}
+
+// ---------------------------------------------------------------- per-step update (90 4.3 campaign order)
+
+const PERIOD = () => TUNE.rationSeconds || 100;
 
 export function updateCampaign(w, dt) {
   const c = w.c, p = w.player;
-  if (!c) return;
+  if (!c || !p) return;
   c.time += dt;
+  if (w.provoked.length) handleProvoked(w);
+  if (w.kills.length) handleKills(w);
 
-  // provoked neutrals turn on you (and bring friends)
-  if (w.provoked.length) {
-    for (const s of w.provoked) {
-      if (s.team !== 'N' || !s.alive) continue;
-      for (const o of w.ships) {
-        if (o.team === 'N' && o.faction === s.faction && Math.hypot(o.x - s.x, o.y - s.y) < 1600) { o.team = 'E'; o.provoked = true; if (o.ai.mode === 'leave') o.ai.mode = 'patrol'; }
-      }
-      if (FACTIONS[s.faction]) { addRep(w, s.faction, -6); say(w, `You attacked ${FACTIONS[s.faction].name}! They will remember that.`, 'warn'); }
-    }
-    w.provoked.length = 0;
+  // Emergency Stuffing used up (D12: read from the ship, not the event)
+  if (c.ally === 'plush' && c.perk.stuffing > 0 && p.lastStand < c.perk.stuffing) {
+    c.perk.stuffing = 0;
+    say(w, 'POOF! Emergency stuffing! We are still here. Dock anywhere to re-stuff.', 'warn');
   }
-  // kills -> bounty gold
-  if (w.kills.length) {
-    for (const k of w.kills) {
-      const s = k.ship;
-      if (s.isPlayer) { w.deadT = 3.2; c.deaths++; emit(w, { type: 'playerDead' }); continue; }
-      if (s.team === 'E' && k.byPlayerTeam && s.bounty) {
-        const g = k.byPlayer ? s.bounty : Math.round(s.bounty / 2);
-        c.gold += g; c.kills++;
-        emit(w, { type: 'text', x: s.x, y: s.y, str: `+${g} gold`, color: '#ffd34d' });
-        emit(w, { type: 'ui', name: 'coin' });
-      }
-    }
-    w.kills.length = 0;
-  }
+
   if (!p.alive) {
     w.deadT -= dt;
-    if (w.deadT <= 0) respawn(w);
+    if (w.deadT <= 0) tow(w);
     return;
   }
+  syncHull(c, p);
+
   if (w.pendingDialog) {
     w.pendingDialog.t -= dt;
-    if (w.pendingDialog.t <= 0) { const m = w.pendingDialog.make; w.pendingDialog = null; w.dialog = m(); return; }
+    if (w.pendingDialog.t <= 0) { const make = w.pendingDialog.make; w.pendingDialog = null; w.dialog = make(); return; }
   }
 
-  // rations
+  // rations (Feast Hall hulls eat half as often)
   c.rationT += dt;
-  if (c.rationT >= TUNE.rationSeconds) {
+  if (c.rationT >= PERIOD() * (p.perk === 'feast' ? 2 : 1)) {
     c.rationT = 0;
-    if (c.rations > 0) { c.rations--; if (c.rations === 0) say(w, 'Out of rations! The crew is hungry: repairs are slow.', 'warn', 'eng'); }
+    if (c.rations > 0 && --c.rations === 0) say(w, 'ENGINEER: out of rations! Repairs are slow until we restock.', 'warn', 'eng');
   }
 
-  // nearest planet for hailing
-  let near = null;
+  // the planet in hail range, and threats near the crew (the planet's own patrol never blocks a hail)
+  let near = null, best = Infinity;
   for (const pl of w.planets) {
-    if (Math.hypot(pl.x - p.x, pl.y - p.y) < pl.radius + 520) near = pl;
+    const d = Math.hypot(pl.x - p.x, pl.y - p.y);
+    if (d < pl.radius + 520 && d < best) { best = d; near = pl; }
   }
   w.nearPlanet = near;
-  w.hostilesNear = w.ships.some((s) => s.team === 'E' && Math.hypot(s.x - p.x, s.y - p.y) < 1500);
+  const own = near ? PTAG[near.id] : null;
+  let hn = false;
+  for (const s of w.ships) {
+    if (!isThreat(s) || s.tag === own || Math.abs(s.x - p.x) > 1500 || Math.abs(s.y - p.y) > 1500) continue;
+    if (Math.hypot(s.x - p.x, s.y - p.y) < 1500) { hn = true; break; }
+  }
+  w.hostilesNear = hn;
 
-  // patrol upkeep
+  // patrol upkeep, strays, the wingman
   w.patrolT -= dt;
   if (w.patrolT <= 0) {
     w.patrolT = 6;
     for (const pl of w.planets) fillPatrols(w, pl, false);
-    for (const s of w.ships) {
-      if (s.tag && s.tag.startsWith('patrol:') && !s.provoked) s.team = patrolTeam(c, s.faction);
-      // strays (old ambushers etc.) wander off
-      if (!s.isPlayer && !s.questId && !(s.tag && s.tag.startsWith('patrol:')) && s.ai.mode !== 'leave' && Math.hypot(s.x - p.x, s.y - p.y) > 4200) s.gone = true;
-    }
+    sweepStrays(w);
+    const wing = findWingman(w);
+    if (wing && wing.ai && !wing.ai.target && Math.hypot(wing.x - p.x, wing.y - p.y) > 2500) besidePlayer(w, wing);
   }
+  w.patrolTeamT -= dt;
+  if (w.patrolTeamT <= 0) { w.patrolTeamT = 2; patrolTeams(w); }
 
-  updateQuest(w, dt);
+  if (c.quest && updateQuest(w, dt)) completeQuest(w);
   updateMission(w, dt);
   tipsTick(w, dt);
 
-  // random encounters out in open space
-  const calm = !w.hostilesNear && !near && !(c.quest && c.quest.state === 'active') && !w.pendingDialog && Math.hypot(p.x, p.y) > 1500 && !missionBusy(w);
+  // random encounters out in calm open space (40 §6)
+  const calm = !w.hostilesNear && !near && !w.pendingDialog && !w.dialog && Math.hypot(p.x, p.y) > 1500 && !missionBusy(w) && !questBusy(c.quest);
   if (calm) {
     c.encT -= dt;
     if (c.encT <= 0) { c.encT = w.rng.range(80, 130); startEncounter(w); }
   }
+
+  // the first step after loading a migrated v1 save (D26)
+  if (c.flags.migrated === 1 && !w.dialog) {
+    c.flags.migrated = 2;
+    w.dialog = welcomeNode(w, planetById(w, c.lastPlanet));
+  }
 }
 
-function respawn(w) {
-  const c = w.c;
-  const lost = Math.round(c.gold * TUNE.deathGoldLoss);
-  c.gold -= lost;
-  // the sweep (40 §8 step 8): non-patrol ships, every transient list, then the mission's own rewind
-  for (const s of w.ships) if (!s.isPlayer && (s.questId || !(s.tag && s.tag.startsWith('patrol:')))) s.gone = true;
-  pruneShips(w, (s) => !s.gone);
-  clearTransients(w);
-  missionOnRespawn(w);
-  let eased = false;
-  if (c.quest) {
-    const q = c.quest;
-    q.state = 'travel'; q.wave = 0;
-    if (q.beacons) for (const b of q.beacons) { b.prog = 0; }
-    // rubber band: every wipe-out makes the same mission a notch easier
-    const floor = q.type === 'final' ? 3 : 1;
-    if (q.level > floor) { q.level--; eased = true; }
+// ---------------------------------------------------------------- death and rescue (40 §8)
+
+// Where the tow truck goes: the last planet unless it is hostile, else home, else the nearest friendly face.
+export function towDestination(c, w = null) {
+  if (tierOf(c, PLANET_FACTION[c.lastPlanet]) !== 'HOSTILE') return c.lastPlanet;
+  if (c.ally && c.homePort) return c.homePort;
+  if (w) {
+    const at = w.player || planetById(w, c.lastPlanet);
+    let best = null, bd = Infinity;
+    for (const pl of w.planets) {
+      if (tierOf(c, pl.faction) === 'HOSTILE') continue;
+      const d = Math.hypot(pl.x - at.x, pl.y - at.y);
+      if (d < bd) { bd = d; best = pl.id; }
+    }
+    if (best) return best;
+  } else {
+    for (const p of PLANETS) if (tierOf(c, p.faction) !== 'HOSTILE') return p.id;
   }
-  const pl = planetById(w, c.lastPlanet);
-  makePlayerShip(w, pl);
-  w.player.invuln = 3;
+  return c.lastPlanet;
+}
+
+const EASE = 'Word is the enemy got cocky and sent a ship home. Try that mission again!';
+
+function tow(w) {
+  const c = w.c;
+  const pl = planetById(w, towDestination(c, w));
+  const P = pl.name;
+  let fee = 0, line;
+  if (c.stats.tows <= 1) line = `Rescued and patched up at ${P}. First tow is free! (The driver is a fan.)`;
+  else if (c.boost.insured) { c.boost.insured = 0; line = `Rescued at ${P}. Destiny Insurance paid the tow truck. Form 88-Q: approved.`; } else if (c.ally && pl.faction === c.ally) line = `Your ${FACTIONS[c.ally].short} friends towed you home to ${P}. No charge for family.`;
+  else {
+    fee = c.ally ? Math.min(TOW.pledgedCap, Math.round(c.gold * TOW.pledgedRate)) : Math.min(TOW.cap, Math.round(c.gold * TOW.rate));
+    line = `Rescued and patched up at ${P}. The tow truck cost ${fee} gold.`;
+  }
+  c.gold = Math.max(0, c.gold - fee);
+  c.boost.overclock = 0; c.boost.fed = 0; c.boost.glitter = 0;
+  if (c.ally === 'plush') c.perk.stuffing = 1;
+  c.perk.wingDown = false;
+  sweepWorld(w);
+  missionOnRespawn(w);
+  dropMissionProps(w);
+  const finale = (c.mission && c.mission.story === 3) || (c.quest && c.quest.type === 'final');
+  const eased = c.quest ? questRespawn(c.quest) : false;
+  c.lastPlanet = pl.id;
+  c.ships[c.hull].hp = 1;
+  makePlayerShip(w, pl, { invuln: 3 });
+  w.player.warp = 0;
   c.rations = Math.max(c.rations, 3);
-  say(w, lost ? `Rescued and patched up at ${pl.name}. The tow truck cost ${lost} gold.` : `Rescued and patched up at ${pl.name}.`, 'warn');
-  if (eased) say(w, 'Word is the enemy got cocky and sent a ship home. Try that mission again!', 'quest');
+  c.cells = Math.max(c.cells, 1);
+  topUpOrdnance(c);
+  say(w, line, 'warn');
+  if (finale && cls(c) < 3) say(w, 'That flagship is a monster. Your allies\' shipyard has one of your own...', 'info');
+  if (eased) say(w, EASE, 'quest');
   emit(w, { type: 'respawn' });
+  emit(w, { type: 'save' });
+  if (tierOf(c, pl.faction) === 'HOSTILE') w.dialog = fineNode(w, pl, 'The tow truck dumps you here and leaves, quickly.');
+}
+
+// ---------------------------------------------------------------- docking (40 5.2), launch, warp
+
+export function canHail(w) {
+  return !!w.nearPlanet && !w.hostilesNear && !!w.player && w.player.alive && !w.dialog;
+}
+
+// Docking bookkeeping: everything but the menu.
+export function dock(w, pl) {
+  const c = w.c, p = w.player, r = rt(w);
+  c.lastPlanet = pl.id;
+  c.visits[pl.id] = (c.visits[pl.id] || 0) + 1;
+  c.visitsTotal++;
+  fillShields(p); clearStatuses(p);
+  for (const st of p.stations) { st.integ = 100; st.offline = false; }
+  const alt = clamp(Math.hypot(p.x - pl.x, p.y - pl.y) - pl.radius, 260, 500);
+  parkInOrbit(w, p, pl, p.x - pl.x, p.y - pl.y, alt);
+  // one-shot facts for the hub's notices (40 5.3), so building the hub has no side effects
+  const f = pl.faction, tier = tierOf(c, f);
+  r.dock = { planet: pl.id, repaired: false, topped: 0, mk2: false, migrated: false };
+  if ((tier === 'FRIENDLY' || tier === 'ALLIED') && !(c.flags.mk2 && c.flags.mk2[f])) { c.flags.mk2 = { ...c.flags.mk2, [f]: 1 }; r.dock.mk2 = true; }
+  if (c.flags.migrated && !c.flags.migratedDock) { c.flags.migratedDock = 1; r.dock.migrated = true; }
+  if (c.ally === 'plush') c.perk.stuffing = 1;
+  if (c.ally === 'fantasy') c.perk.wingDown = false;
+  if (pl.id === c.homePort) {
+    if (p.hp < p.maxHp) { p.hp = p.maxHp; r.dock.repaired = true; }
+    if (c.rations < 6) c.rations = 6;
+    if (c.cells === 0) c.cells = 1;
+  }
+  r.dock.topped = topUpOrdnance(c);
+  applyCrewPerks(w);
+  p.gadget.charge = p.gadget.cooldown * p.gadget.charges; // gadget and maneuver are full after docking (10 5.1)
+  p.maneuver.charge = p.maneuver.cooldown * p.maneuver.charges;
+  syncHull(c, p);
+  emit(w, { type: 'dock', planet: pl.id, home: pl.id === c.homePort });
+  if (c.ally && rivalsOf(c.ally).includes(f)) tip(w, 'rival', 'all', 'Rivals still trade with you, but reputation with them is slow to earn and tops out early.');
+}
+
+export function hail(w) {
+  const pl = w.nearPlanet, p = w.player, c = w.c;
+  if (!pl || !p || !p.alive) return false;
+  if (w.hostilesNear) { say(w, "Can't dock while enemies are near!", 'warn'); return false; }
+  emit(w, { type: 'ui', name: 'hail' });
+  if (tierOf(c, pl.faction) === 'HOSTILE') { w.dialog = fineNode(w, pl); return true; }
+  dockAndOpen(w, pl);
+  return true;
+}
+
+// The docking half of a hail: bookkeeping, then a mission's own node or the hub (also after a fine is paid).
+export function dockAndOpen(w, pl) {
+  dock(w, pl);
+  const node = missionOnHail(w, pl) || deliverQuest(w, pl); // only here: past the HOSTILE check, after the dock
+  emit(w, { type: 'save' });
+  w.dialog = node || hubNode(w, pl);
+}
+
+// Leaving the hub: the wingman forms up, the nudge clears, the save is written.
+export function launch(w) {
+  const c = w.c;
+  w.dialog = null;
+  c.flags.swapNudge = 0;
+  ensureWingman(w, true);
+  syncHull(c, w.player);
   emit(w, { type: 'save' });
 }
 
-// ---------------------------------------------------------------- warp + hail
+export function swapNudgeSeen(w) {
+  if (w.c) w.c.flags.swapNudge = 0;
+}
 
 export function warpBlocked(w) {
   const p = w.player, c = w.c;
-  if (!p.alive) return 'Ship destroyed';
+  if (!p || !p.alive) return 'Ship destroyed';
+  if (!c) return 'No warp here'; // the firing range and other worlds with no campaign
   if (p.warp < 100) return 'Warp drive charging';
   if (c.cells <= 0) return 'No energy cells';
   if (w.hostilesNear) return 'Enemies too close';
-  if (c.quest && c.quest.type === 'delivery') return 'Cargo too fragile to warp';
-  if (p.stations.find((s) => s.kind === 'engine').offline) return 'Engine offline';
+  const q = questWarpBlock(c.quest);
+  if (q) return q;
+  if (stationOff(p, 'engine')) return 'Engine offline';
   return missionWarpBlock(w);
 }
 
@@ -503,42 +698,197 @@ export function warpTo(w, pl) {
   const p = w.player, c = w.c;
   c.cells--; p.warp = 0;
   const from = { x: p.x, y: p.y };
-  const dx = p.x - pl.x, dy = p.y - pl.y;
-  parkInOrbit(w, p, pl, dx, dy, 400);
+  parkInOrbit(w, p, pl, p.x - pl.x, p.y - pl.y, 400);
+  clearStatuses(p); // statuses clear on a warp, and the arrival is safe for 1 s (10 §2, 1.8)
+  p.invuln = Math.max(p.invuln || 0, 1);
+  if (w.counters) w.counters.warps++;
+  const wing = findWingman(w);
+  if (wing) besidePlayer(w, wing);
   emit(w, { type: 'warp', from, to: { x: p.x, y: p.y } });
   say(w, `Warped to ${pl.name}!`, 'good');
   return true;
 }
 
-export function canHail(w) {
-  return w.nearPlanet && !w.hostilesNear && w.player.alive && !w.dialog;
+// ---------------------------------------------------------------- settlement (40 10.3)
+
+// What settlement reads from a template; a legacy quest carries its own.
+function templateOf(m) {
+  if (m.legacy) return m.legacy;
+  const T = MISSIONS[m.tpl];
+  if (!T) return { repGiver: 1, repTarget: 0, shine: [], deliver: false };
+  const last = T.stages && T.stages[T.stages.length - 1];
+  return { repGiver: T.repGiver ?? 1, repTarget: T.repTarget ?? 0, shine: T.shine || [], deliver: !!last && last.obj === 'deliver' };
 }
 
-export function hail(w) {
-  if (!w.nearPlanet || !w.player.alive) return false;
-  if (w.hostilesNear) { say(w, "Can't dock while enemies are near!", 'warn'); return false; }
-  const pl = w.nearPlanet, c = w.c, p = w.player;
-  emit(w, { type: 'ui', name: 'hail' });
-  let node = null;
-  if (c.rep[pl.faction] >= TUNE.hostileRep) {
-    c.lastPlanet = pl.id;
-    p.shield = p.maxShield;
-    // settle into a parking orbit at the current altitude while the crew chats
-    const alt = Math.max(260, Math.min(500, Math.hypot(p.x - pl.x, p.y - pl.y) - pl.radius));
-    parkInOrbit(w, p, pl, p.x - pl.x, p.y - pl.y, alt);
-    node = missionOnHail(w, pl); // only here: past the HOSTILE check, after the dock bookkeeping (40 5.2)
-    emit(w, { type: 'save' });
+export function settleMission(w, m, { bonus = false } = {}) {
+  const c = w.c, T = templateOf(m);
+  // 1 pay
+  const gold = (m.gold || 0) + (bonus ? m.bonusGold || 0 : 0);
+  c.gold += gold; c.stats.goldEarned += gold;
+  // 2 reputation (40 2.4)
+  let up = addRep(w, m.giver, REP.mission * T.repGiver, 'mission');
+  if (bonus) up += addRep(w, m.giver, REP.bonus, 'bonus');
+  if (m.story) { if (c.story.enemy) addRep(w, c.story.enemy, REP.storyEnemy, 'story'); } else if (T.repTarget > 0 && FACTIONS[m.target] && m.target !== m.giver) addRep(w, m.target, (m.target === 'pirates' ? REP.victimPirates : REP.victim) * T.repTarget, 'target');
+  const dest = m.vars ? m.vars.dest : m.dest;
+  if (T.deliver && PLANET_FACTION[dest] && PLANET_FACTION[dest] !== m.giver) addRep(w, PLANET_FACTION[dest], REP.deliverTo, 'deliver');
+  // 3 counters
+  c.missionsDone++;
+  c.doneBy[m.giver]++;
+  if (c.ally) c.doneSince[m.giver]++;
+  if (m.tpl) c.missionBag.mdone[m.tpl] = (c.missionBag.mdone[m.tpl] || 0) + 1;
+  // 4 rank: one step per mission, waiting one step above the hull's cap
+  const cap = CLASS.levelCap[cls(c) - 1];
+  if (c.rank <= cap) c.rank = Math.min(8, c.rank + 1);
+  // 5 story
+  if (m.story) { c.story.chapter = m.story; c.story.sideSince = 0; } else if (storyOpen(c)) c.story.sideSince++;
+  // 6 clean up
+  c.boost.overclock = 0; c.boost.fed = 0;
+  if (m.legacy) c.quest = null; else c.mission = null;
+  c.offers = {};
+  applyCrewPerks(w);
+  // 7 tell everyone
+  say(w, `MISSION COMPLETE! +${gold} gold.${up > 0 ? ` ${FACTIONS[m.giver].short} like you more.` : ''}`, 'good');
+  emit(w, {
+    type: 'missionDone', tpl: m.tpl || m.kind, giver: m.giver, giverPlanet: m.giverPlanet, target: m.target,
+    repGiver: T.repGiver, repTarget: T.repTarget, story: m.story || 0, gold, bonusWon: !!bonus, repUp: up > 0,
+  });
+  nudgeSwap(w, T.shine);
+  pledgeTip(w, m.giver);
+  if (c.rank > cap) {
+    if (cls(c) === 1) tip(w, 'bigger1', 'all', 'The jobs have stopped getting bigger. Ask a shipyard about a frigate!');
+    else if (cls(c) === 2) tip(w, 'bigger2', 'all', c.ally ? 'The jobs have stopped getting bigger. Ask your allies about their flagship!' : 'The jobs have stopped getting bigger. Flagships are for sworn allies: take an oath!');
   }
-  if (node) { w.dialog = node; return true; }
-  const q = c.quest;
-  if (q && q.type === 'delivery' && q.dest === pl.id) {
-    const cargo = q.cargo, gold = q.gold;
-    completeQuest(w);
-    w.dialog = talk(w, pl, 'happy', `The ${cargo}! Finally! Here is ${gold} gold. You have no idea how long we have waited for this.`, [
-      { label: 'Happy to help', act: () => { w.dialog = planetDialog(w, pl); } },
-    ]);
-    return true;
-  }
-  w.dialog = planetDialog(w, pl);
+  // 8 the end of the war
+  if (m.story === 3) win(w);
+  emit(w, { type: 'save' });
+}
+
+export function dropMission(w, m) {
+  const c = w.c;
+  addRep(w, m.giver, REP.abandon, 'abandon');
+  c.boost.overclock = 0; c.boost.fed = 0;
+  if (m.legacy) c.quest = null; else c.mission = null;
+  c.offers = {};
+  applyCrewPerks(w);
+  say(w, m.giver === c.ally ? 'Mission abandoned.' : `Mission abandoned. ${FACTIONS[m.giver].name} trust you a little less.`, 'warn');
+  emit(w, { type: 'save' });
+}
+
+// A legacy quest as settlement sees it.
+const questAsMission = (q) => ({
+  legacy: questTemplate(q), tpl: null, kind: `legacy:${q.type}`, uid: q.id, giver: q.giver, giverPlanet: q.giverPlanet,
+  target: q.target, gold: q.gold, bonusGold: 0, story: q.type === 'final' ? 3 : 0, dest: q.dest || null,
+});
+
+export function completeQuest(w) {
+  const q = w.c.quest;
+  if (!q) return;
+  releaseQuestShips(w, q);
+  settleMission(w, questAsMission(q), { bonus: false });
+}
+
+export function abandonQuest(w) {
+  const q = w.c.quest;
+  if (!q) return;
+  dropQuestShips(w, q);
+  dropMission(w, questAsMission(q));
+}
+
+// A delivery handed in at its planet (the hail completes it).
+function deliverQuest(w, pl) {
+  const q = w.c.quest;
+  if (!q || q.type !== 'delivery' || q.dest !== pl.id) return null;
+  const cargo = q.cargo, gold = q.gold;
+  completeQuest(w);
+  const what = cargo ? cargo[0].toUpperCase() + cargo.slice(1) : 'The cargo';
+  return talkNode(w, pl, 'happy', `${what}! Finally! Here is ${gold} gold. You have no idea how long we have waited for this.`, 'Happy to help');
+}
+
+// ---------------------------------------------------------------- the pledge (40 3.2) and the win (§11)
+
+export function pledge(w, f, planet) {
+  const c = w.c;
+  if (!FACTIONS[f] || c.ally) return false;
+  const pl = typeof planet === 'string' ? planetById(w, planet) : planet;
+  const t0 = tierOf(c, f);
+  c.ally = f;
+  c.homePort = pl && pl.faction === f ? pl.id : FACTIONS[f].yard;
+  c.livery = f;
+  c.pledgeT = c.time;
+  setRep(w, f, 100, 'pledge', true);
+  emit(w, { type: 'repTier', faction: f, from: t0, to: 'ALLIED' });
+  for (const r of rivalsOf(f)) setRep(w, r, c.rep[r] + REP.pledgeHit, 'pledge', true);
+  for (const g of FACTION_IDS) if (g !== f && c.rep[g] > REP.capPledged) setRep(w, g, REP.capPledged, 'pledge', true);
+  c.story = { chapter: 0, sideSince: 0, enemy: storyEnemyOf(c), rs: null, dockAng: 0 };
+  storyInit(w);
+  c.perk = { stuffing: f === 'plush' ? 1 : 0, wingName: f === 'fantasy' ? w.rng.pick(NPC_NAMES.fantasy) : null, wingDown: false };
+  c.doneSince = { men: 0, plush: 0, fantasy: 0, pirates: 0 };
+  applyCrewPerks(w);
+  ensureWingman(w, false);
+  patrolTeams(w);
+  c.offers = {};
+  emit(w, { type: 'pledge', faction: f });
+  emit(w, { type: 'save' });
   return true;
 }
+
+// The ally's other planet becomes home (40 3.4).
+export function setHomePort(w, pl) {
+  const c = w.c;
+  if (c.ally !== pl.faction || c.homePort === pl.id) return false;
+  c.homePort = pl.id;
+  emit(w, { type: 'homePort', planet: pl.id });
+  emit(w, { type: 'save' });
+  say(w, `Home port moved to ${pl.name}. The pantry and the free repairs come with it.`, 'good');
+  return true;
+}
+
+export function win(w) {
+  const c = w.c;
+  if (!c.ally) return;
+  c.won = c.ally;
+  c.flags.crown = 1;
+  for (const f of FACTION_IDS) if (c.rep[f] < -10) setRep(w, f, -10, 'peace', true);
+  c.offers = {};
+  applyCrewPerks(w);
+  patrolTeams(w);
+  emit(w, { type: 'trophy', faction: c.ally });
+  w.pendingDialog = { t: 2.5, make: () => victoryNode(w, planetById(w, c.homePort)) };
+}
+
+// ---------------------------------------------------------------- the view-model the HUD and menus draw (40 3.6)
+
+const BANNER = {
+  ally: { men: 'CREW OF DESTINY', plush: 'HONORARY PLUSHIES', fantasy: 'CHAMPIONS OF THE FREE', pirates: 'CREW OF THE ROCK' },
+  won: { men: 'RULERS OF THE GALAXIA (TIDILY)', plush: 'HUGGERS OF THE GALAXIA', fantasy: 'HEROES OF THE FREE GALAXIA', pirates: 'PIRATE KINGS' },
+};
+
+export function allegianceView(c) {
+  const ally = c.ally, cap = ally && !c.won ? REP.capPledged : REP.capFree;
+  const rivals = ally ? rivalsOf(ally) : [];
+  const roleOf = (f) => (f === ally ? 'ally' : ally && f === c.story.enemy ? 'enemy' : rivals.includes(f) ? 'rival' : null);
+  const chips = FACTION_IDS.map((f) => {
+    const tier = tierOf(c, f);
+    return {
+      faction: f, short: FACTIONS[f].short, tier, tierIndex: TIERS.indexOf(tier), rep: c.rep[f], bar: (c.rep[f] + 100) / 200,
+      cap: f === ally ? null : (cap + 100) / 200, locked: !!ally && f !== ally, role: roleOf(f), pledgeReady: pledgeReady(c, f),
+    };
+  });
+  const planets = {};
+  for (const p of PLANETS) {
+    const tier = tierOf(c, p.faction), role = roleOf(p.faction), home = p.id === c.homePort;
+    planets[p.id] = { label: `${FACTIONS[p.faction].short} · ${tier}${home ? ' · HOME' : ''}${role === 'rival' || role === 'enemy' ? ' · RIVAL' : ''}`, tier, home, role };
+  }
+  const boosts = [];
+  if (ally === 'plush') boosts.push({ id: 'stuffing', on: c.perk.stuffing > 0 });
+  if (ally === 'fantasy') boosts.push({ id: 'wingman', on: !c.perk.wingDown });
+  if (c.boost.overclock) boosts.push({ id: 'overclock', on: true });
+  if (c.boost.fed) boosts.push({ id: 'fed', on: true });
+  if (c.boost.glitter > 0) boosts.push({ id: 'glitter', on: true });
+  if (c.boost.insured) boosts.push({ id: 'insured', on: true });
+  const banner = c.won ? BANNER.won[c.won] : ally ? BANNER.ally[ally] : c.origin === 'pirates' ? 'FREELANCE SCOUNDRELS' : 'FREE AGENTS';
+  return { banner, ally, homePort: c.homePort, crown: !!c.won, chips, planets, boosts };
+}
+
+// Lines on the ship being flown that hold an item (the stock gun does not count).
+export const fittedLines = (c) => LINES.reduce((n, l) => n + (c.ships[c.hull].tech[l] ? 1 : 0), 0);

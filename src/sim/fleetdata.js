@@ -1,8 +1,11 @@
-// Enemy presets: archetypes, fleet factors, level scaling, which tech each fleet carries (20 §3, §4).
-// Phase 0 copies the spec tables; phase 1 wires them into spawnShip and fills in fleetTech (20 4.1).
+// Enemy presets: archetypes, fleet factors, level scaling, and which tech each fleet carries (20 §3, §4).
+// Pure data plus one pure function; spawnShip (enemies.js), the art's bake prewarm and the gallery read them.
+import { TECH_GRID } from './techdata.js';
 
 const small = (type, o) => ({ type, model: 'small', cls: 0, structure: false, flags: {}, heavyMul: 1, ramMul: 1, ...o });
 
+// Level 1 values before fleet and level factors (20 3.2). model: 'class2' -> `${faction}2`, 'class3' -> `${faction}3`,
+// 'small' -> `${type}_${faction}`, anything else is the literal model id. gun / heavy: 'plasma' | 'faction' | 'none'.
 export const ARCH = {
   scout: small('scout', { radius: 15, K: 1, hp: 34, shield: 16, armor: 0, accel: 300, turn: 3.6, vmax: 340,
     gun: 'plasma', heavy: 'none', dmgMul: 1, ai: { style: 'strafe', burst: [0.7, 1.4], err: 0.17 }, bounty: 8, threat: 1 }),
@@ -28,6 +31,8 @@ export const ARCH = {
     gun: 'none', heavy: 'none', dmgMul: 1, heavyMul: 1, ramMul: 1, ai: null, bounty: 8, threat: 1, structure: true, flags: {} },
 };
 
+// What makes the four fleets feel different before any tech (20 3.4). style replaces 'faction' on fighters,
+// frigates and flagships only.
 export const FLEET = {
   men: { hp: 0.85, shield: 1.40, armor: 0, dmg: 0.90, accel: 1, turn: 1, vmax: 1, err: 0.85, bounty: 1, style: 'kite' },
   plush: { hp: 1.20, shield: 0.80, armor: 0, dmg: 1.15, accel: 1, turn: 1.15, vmax: 1, err: 1.15, bounty: 1, style: 'mob' },
@@ -45,10 +50,37 @@ export const FLEET_TECH = { gunFrom: 3, heavyFrom: 6, trickFrom: 7, gadgetFrom: 
 
 export const THREAT = { scout: 1, fighter: 2, frigate: 4, bulwark: 4, freighter: 1, turret: 2, gen: 1, outpost: 4, captain: 6, flagship: 16 };
 
-// Placeholder: stock plasma and nothing else. Phase 1 implements 20 4.1.
-export function fleetTech() {
-  return { gun: { id: 'plasma', mk: 1 }, heavy: null, defense: null, drive: null };
+// The loadout an enemy of this type flies at this level (20 4.1, D5). Mk I only; the AI never gets perks or
+// passives. Tricks and maneuvers ride on `drive`; gadgets and the Pirates' SMOKESCREEN trick on `defense`.
+// The flagship carries its whole kit at every level (its phases switch parts of it on, 20 5.8).
+const item = (id) => ({ id, mk: 1 });
+export function fleetTech(type, faction, level, captain = false) {
+  const out = { gun: item('plasma'), heavy: null, defense: null, drive: null };
+  const A = ARCH[type];
+  if (!A || !TECH_GRID.gun[faction]) return out;
+  const L = Math.min(8, Math.max(1, (level | 0) || 1));
+  const T = FLEET_TECH;
+  if (type === 'flagship') {
+    out.gun = item(TECH_GRID.gun[faction]); out.heavy = item(TECH_GRID.heavy[faction]);
+    out.defense = item(TECH_GRID.defense[faction]); out.drive = item(TECH_GRID.drive[faction]);
+    return out;
+  }
+  if (A.gun === 'faction' && L >= T.gunFrom) out.gun = item(TECH_GRID.gun[faction]);
+  if (type === 'frigate') {
+    if (L >= T.heavyFrom) out.heavy = item(TECH_GRID.heavy[faction]);
+    if (captain && L >= T.gadgetFrom) out.defense = item(TECH_GRID.defense[faction]);
+    if (L >= T.trickFrom) {
+      if (faction === 'pirates') out.defense = item('smoke');
+      else out.drive = item(TECH_GRID.drive[faction]);
+    }
+  }
+  if (type === 'fighter' && faction === 'fantasy' && L >= T.fighterRamFrom) out.drive = item('ram');
+  return out;
 }
 
-// Static tables are frozen (90 §2).
-for (const t of [ARCH, FLEET, LEVEL, FLEET_TECH, THREAT]) Object.freeze(t);
+// Static tables are frozen all the way down (90 §2).
+const deepFreeze = (o) => {
+  for (const v of Object.values(o)) if (v && typeof v === 'object' && !Object.isFrozen(v)) deepFreeze(v);
+  return Object.freeze(o);
+};
+for (const t of [ARCH, FLEET, LEVEL, FLEET_TECH, THREAT]) deepFreeze(t);

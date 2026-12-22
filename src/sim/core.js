@@ -1,6 +1,6 @@
-// Shared low-level helpers every sim module uses: events, teams, stations, ship lookup, anchors.
-// Body motion, gravity and the power formulas live here too (world.js and ships.js re-export them),
-// so ships, collisions and weapons can use them without an import cycle through world.js or ships.js.
+// Shared low-level helpers every sim module uses: events, teams, arcs, stations, ship lookup, anchors.
+// Body motion, gravity and the power formulas live here too (world.js and ships.js re-export them), so
+// ships, damage, collisions, weapons and gadgets can use them without an import cycle.
 import { clamp, angDiff } from './util.js';
 import { SUN, TUNE } from './data.js';
 
@@ -18,10 +18,12 @@ export function hostile(a, b) {
   return (a === 'P' && b === 'E') || (a === 'E' && b === 'P') || a === 'X' || b === 'X';
 }
 
+// The single who-can-hit-whom test for every weapon, area effect and status (10 0.2).
 export function canAffect(team, fromPlayer, target) {
   return hostile(team, target.team) || (fromPlayer && target.team === 'N');
 }
 
+// D14: the only "is there a threat?" test in the game.
 export function isThreat(s) {
   return s.alive && s.team === 'E' && !s.harmless && !s.asleep && !s.disabled && !s.yielded;
 }
@@ -32,12 +34,11 @@ export function arcOf(s, x, y) {
   return s.oneArc ? 'fore' : Math.abs(angDiff(s.a, Math.atan2(y - s.y, x - s.x))) <= Math.PI / 2 ? 'fore' : 'aft';
 }
 
-// v1 lookup by station kind (v1 ships have one helm, engine and reactor; weapon stations share kind 'weapon').
-export function station(s, kind) {
-  return s.stations.find((st) => st.kind === kind);
-}
+// Stations are found by id only, never by index; a missing station is undefined (structures have fewer).
 export function stationOf(s, id) {
-  return s.stations.find((st) => st.id === id);
+  const sts = s.stations;
+  for (let i = 0; i < sts.length; i++) if (sts[i].id === id) return sts[i];
+  return undefined;
 }
 export function stationOff(s, id) {
   const st = stationOf(s, id);
@@ -45,7 +46,7 @@ export function stationOff(s, id) {
 }
 
 export const radarPips = (s) => Math.min(4, s.power.radar + (s.radarBonus || 0));
-export const K = (s) => s.K ?? 1; // 0 is real (a shield generator); v1 ships have no K and count as 1
+export const K = (s) => s.K ?? 1; // 0 is real (a shield generator)
 export const heft = (s) => clamp(s.radius / 26, 0.6, 3.5);
 
 export function shipById(w, id) { return w.byId.get(id); }
@@ -59,7 +60,7 @@ export function removeShip(w, s) {
 
 // ---------------------------------------------------------------- bodies
 
-// out defaults to a fresh object for v1 render callers; sim code passes one (D31).
+// out defaults to a fresh object for v1 render callers; sim code always passes one (D31).
 export function bodyPosAt(b, t, out = {}) {
   if (!b.orbitR) { out.x = 0; out.y = 0; return out; }
   const a = b.ang0 + b.w * t;
@@ -125,23 +126,21 @@ export function anchorPos(w, an, out) {
   return out;
 }
 
-// ---------------------------------------------------------------- power formulas (ships.js re-exports these)
+// ---------------------------------------------------------------- power formulas (10 §3; ships.js re-exports them)
+// Per pip, whatever the hull's total. AI ships carry neutral pips and use their own branches where 10 gives one.
 
-export const gunsRegen = (s) => 6 + 9 * s.power.guns;
-export const gunsDmgMul = (s) => 0.7 + 0.15 * s.power.guns;
-export const engineMul = (s) => 0.55 + 0.225 * s.power.engines;
-export const shieldPowerMul = (s) => 0.6 + 0.2 * s.power.shields;
-export const shieldRegen = (s) => 2 + 4 * s.power.shields;
-export const radarRange = (s) => 1300 + 600 * s.power.radar;
-export const warpRate = (s) => 1.5 + 1.5 * s.power.engines;
-// v2 names (10 §3). v1 equivalents where v1 has one; phase 1 replaces them with 10's formulas.
-export const thrustMul = (s) => engineMul(s);
-export const topSpeed = (s) => s.vmax * (0.7 + 0.3 * engineMul(s));
-export const shieldRegenRate = (s) => shieldRegen(s);
+export const gunsRegen = (s) => 6 + 9 * s.power.guns; // gun energy per second
+export const gunsDmgMul = (s) => 0.7 + 0.15 * s.power.guns; // main gun, heavy and the burn they apply (player)
+export const thrustMul = (s) => 0.55 + 0.225 * s.power.engines;
+export const topSpeed = (s) => s.vmax * (0.7 + 0.3 * thrustMul(s));
+export const shieldPowerMul = (s) => 0.6 + 0.2 * s.power.shields; // capacity
+export const shieldRegenRate = (s) => (s.isPlayer ? s.shCapBase * (0.035 + 0.065 * s.power.shields) : 3 + 0.02 * s.shCap);
 export const shieldDelayFor = (s) => (s.isPlayer ? 3 - 0.5 * s.power.shields : 3);
+export const radarRange = (s) => 1300 + 600 * radarPips(s); // scope range
 export const lockRange = (s) => Math.min(2400, radarRange(s));
-export const maneuverRate = () => 1;
-export const gadgetRate = () => 1;
-export const pathSeconds = (s) => 6 + 5 * s.power.radar;
-export const hullRepairRate = () => TUNE.hullRepair;
-export const hullPerRation = () => TUNE.hullPerRation;
+export const warpRate = (s) => (1.5 + 1.5 * s.power.engines) * (s.pass ? s.pass.warpMul || 1 : 1); // % per second
+export const maneuverRate = (s) => (s.isPlayer ? 0.5 + 0.25 * s.power.engines : 1);
+export const gadgetRate = (s) => (s.isPlayer ? 0.5 + 0.25 * s.power.shields : 1);
+export const pathSeconds = (s) => 6 + 5 * radarPips(s); // trajectory line length
+export const hullRepairRate = (s) => TUNE.hullRepair * K(s) * (s.repairMul || 1); // hp per second
+export const hullPerRation = (s) => TUNE.hullPerRation * K(s) * (s.perk === 'feast' ? 2 : 1);

@@ -1,6 +1,213 @@
-// Reference fights and debug starts shared by tests and main.js (90 8.9): raid, finale, range, tpl.
-// Phase 2 builds LOADOUT (20 8.2) and the scenarios; until then these do nothing.
+// Reference fights and debug starts shared by the tests, the fight sweep and main.js's ?scenario= (90 8.9):
+// the reference loadouts (LOADOUT, 20 8.2), applyLoadout, and buildScenario for 'raid', 'finale' and 'range'.
+// 'tpl' (a mission template) arrives with the mission framework in phase 3.
+import { TAU, clamp } from './util.js';
+import { FACTION_IDS, WAR_FACTIONS, LINES, SUN } from './data.js';
+import { bodyPosAt } from './core.js';
+import { HULLS } from './hulldata.js';
+import { TECH, TECH_GRID, techPrice, ordnanceCap } from './techdata.js';
+import { MT } from './missiondata.js';
+import { REP } from './campdata.js';
+import { makeShip } from './ships.js';
+import { planetById, removeShip, clearTransients } from './world.js';
+import { spawnShip, spawnGroup, buildSquad } from './enemies.js';
+import { newCampaign, startCampaign, makePlayerShip, setRep } from './campaign.js';
 
-export const LOADOUT = {};
-export function buildScenario() { return null; }
-export function applyLoadout() {}
+const KITS = ['men', 'plush', 'fantasy', 'pirates'];
+const FINALE_LEVEL = [5, 7, 8]; // the finale flown in a class 1 / 2 / 3 hull uses that level's row (20 8.2)
+
+// ---------------------------------------------------------------- reference loadouts (20 8.2)
+
+// LOADOUT[level][kit] = { hull, tech: { gun, heavy, defense, drive } }, each line { id, mk } (paid 0 when free)
+// or null (a null gun is stock plasma). Kit = hull and every item from that faction's column. The pirate kit
+// flies the Rustbucket with its free Getaway Boosters I in class 1, as the pirate origin starts.
+const item = (line, kit) => ({ id: TECH_GRID[line][kit], mk: 1 });
+function refRow(L, kit) {
+  const t = { gun: null, heavy: null, defense: null, drive: null };
+  if (L <= 5) {
+    if (kit === 'pirates') t.drive = { id: 'boosters', mk: 1, paid: 0 };
+    if (L >= 2) t.defense = item('defense', kit);
+    if (L >= 3) t.gun = item('gun', kit);
+    if (L >= 4) t.heavy = item('heavy', kit);
+    return { hull: kit === 'pirates' ? 'rustbucket' : 'tricannon', tech: t };
+  }
+  if (L >= 7) { t.defense = item('defense', kit); t.gun = item('gun', kit); t.heavy = item('heavy', kit); }
+  return { hull: `${kit}${L >= 8 ? 3 : 2}`, tech: t };
+}
+const freeze = (o) => { for (const v of Object.values(o)) if (v && typeof v === 'object') freeze(v); return Object.freeze(o); };
+const rows = {};
+for (let L = 1; L <= 8; L++) { rows[L] = {}; for (const kit of KITS) rows[L][kit] = refRow(L, kit); }
+export const LOADOUT = freeze(rows);
+
+// What the crew paid for a line: every mark up to mk, at the hull's class price.
+function paidFor(line, mk, cls) {
+  let n = 0;
+  for (let m = 1; m <= mk; m++) n += techPrice(line, m, cls);
+  return n;
+}
+
+// Sets c.rank, c.hull, c.ships (one hull, that tech), full ordnance, cells and rations, FRIENDLY standing with
+// the kit's faction, and rebuilds the crew's ship where it is (20 9.4). over: { hull, tech } replaces the row's
+// hull or tech (buildScenario's tech, item and hull options).
+export function applyLoadout(w, c, level, kit = 'men', over = null) {
+  const L = clamp((level | 0) || 1, 1, 8);
+  const ref = LOADOUT[L][kit] || LOADOUT[L].men;
+  const hullId = (over && over.hull) || ref.hull, h = HULLS[hullId];
+  const src = (over && over.tech) || ref.tech;
+  const tech = { gun: null, heavy: null, defense: null, drive: null };
+  for (const line of LINES) {
+    const t = src[line];
+    if (!t || (line === 'gun' && t.id === 'plasma')) continue;
+    const mk = clamp(t.mk || 1, 1, 3);
+    tech[line] = { id: t.id, mk, paid: t.paid ?? paidFor(line, mk, h.cls) };
+  }
+  c.hull = hullId;
+  c.ships = { [hullId]: { tech, hp: 1, paid: h.price } };
+  c.rank = L;
+  c.ordnance = ordnanceCap(h.cls);
+  c.cells = Math.max(c.cells || 0, h.cls > 1 ? 3 : 2);
+  c.rations = Math.max(c.rations || 0, 6);
+  if (w.c === c) {
+    if (c.rep && kit in c.rep && c.rep[kit] < REP.friendly) setRep(w, kit, REP.friendly, 'loadout', true);
+    const old = w.player && w.player.alive ? w.player : null;
+    makePlayerShip(w, old ? null : planetById(w, c.lastPlanet) || w.planets[0]);
+  }
+  return w.player;
+}
+
+// ---------------------------------------------------------------- quiet space
+
+// A point well clear of the sun, the belt and every planet's sphere of influence for the next five minutes
+// (planets drift 9 u/s), so a fight is only the fight. Deterministic: depends on w.t only.
+const RADII = [3500, 4900, 8100, 9350, 10850, 12600];
+const BP = { x: 0, y: 0 };
+function quietPoint(w, out = { x: 0, y: 0 }) {
+  let best = -Infinity;
+  for (const R of RADII) {
+    for (let i = 0; i < 32; i++) {
+      const a = (i / 32) * TAU, x = Math.cos(a) * R, y = Math.sin(a) * R;
+      let m = R - SUN.heatR;
+      for (const p of w.planets) {
+        for (let t = 0; t <= 300 && m > best; t += 20) {
+          bodyPosAt(p, w.t + t, BP);
+          m = Math.min(m, Math.hypot(BP.x - x, BP.y - y) - p.soi);
+        }
+      }
+      if (m > best) { best = m; out.x = x; out.y = y; }
+    }
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------- scenarios
+
+// opts (numbers may come as strings from the URL): kind 'raid' | 'finale' | 'range'; level 1..8 (raid, range);
+// cls 1..3 (finale); kit 'men' | 'plush' | 'fantasy' | 'pirates'; fleet (the enemy faction); tech:
+//   'full' (default): the level's hull with Mk `mk` of the kit's item on all four lines, so every button works
+//   'ref':  exactly the 20 8.2 row (what the fight sweep measures)
+//   'none': the hull with nothing fitted
+// item + mk: just that item fitted (the firing range). hull: another player hull.
+// → { kind, level, cls, kit, fleet, tech, point, foes: [ids], allies: [ids], boss } or null for an unknown kind.
+export function buildScenario(w, opts = {}) {
+  const o = readOpts(w, opts);
+  if (o.kind === 'range') return range(w, o);
+  if (o.kind === 'raid' || o.kind === 'finale') return fight(w, o);
+  return null;
+}
+
+function readOpts(w, opts) {
+  const num = (v, d) => (v == null || v === '' || !Number.isFinite(Number(v)) ? d : Number(v));
+  const kit = KITS.includes(opts.kit) ? opts.kit : 'men';
+  const kind = opts.kind || opts.scenario || 'raid';
+  const war = kind === 'finale';
+  const foes = war ? WAR_FACTIONS : FACTION_IDS;
+  const fleet = foes.includes(opts.fleet) && opts.fleet !== kit ? opts.fleet : foes.find((f) => f !== kit);
+  return {
+    kind, kit, fleet,
+    level: clamp(Math.round(num(opts.level, 3)), 1, 8),
+    cls: clamp(Math.round(num(opts.cls, 3)), 1, 3),
+    tech: opts.tech || 'full',
+    mk: clamp(Math.round(num(opts.mk, 1)), 1, 3),
+    item: TECH[opts.item] ? opts.item : null,
+    hull: HULLS[opts.hull] ? opts.hull : null,
+  };
+}
+
+// The loadout override for applyLoadout (null = the reference row).
+function techFor(o, L) {
+  const hull = o.hull || LOADOUT[L][o.kit].hull;
+  if (o.item) return { hull, tech: { [TECH[o.item].line]: { id: o.item, mk: o.mk } } };
+  if (o.tech && typeof o.tech === 'object') return { hull, tech: o.tech };
+  if (o.tech === 'none') return { hull, tech: {} };
+  if (o.tech === 'ref') return o.hull ? { hull, tech: LOADOUT[L][o.kit].tech } : null;
+  const t = {};
+  for (const line of LINES) t[line] = { id: TECH_GRID[line][o.kit], mk: o.mk };
+  return { hull, tech: t };
+}
+
+// The side of the fight's centre the crew starts on: sunward when the centre is far out, so nobody starts near
+// the world edge.
+const crewSide = (P) => Math.atan2(P.y, P.x) + (Math.hypot(P.x, P.y) > 8000 ? Math.PI : 0);
+
+// The crew at rest, nose on to the fight's centre.
+function place(s, x, y, a) {
+  s.x = x; s.y = y; s.vx = 0; s.vy = 0; s.a = a; s.rawAim = a;
+  if (s.ctl) s.ctl.aim = a;
+}
+
+// The raid (std(L) plus two freighters of one fleet, at level L, with MT.scrap as missions spawn them) or the
+// finale core (30 4.1: the flagship and its frigate, fighter, scout at the class factor, and the crew's allies
+// one level up), around a crew with the level's loadout (20 8.4, 9.4).
+function fight(w, o) {
+  if (!w.c) startCampaign(w, newCampaign(o.kit === 'pirates' ? 'pirates' : 'adventurers'));
+  const c = w.c;
+  c.encT = 1e9; // no random encounters in a reference fight
+  const finale = o.kind === 'finale';
+  const L = finale ? FINALE_LEVEL[o.cls - 1] : o.level;
+  applyLoadout(w, c, L, o.kit, techFor(o, L));
+  const P = quietPoint(w), dir = crewSide(P);
+  const home = { x: P.x, y: P.y }, ux = Math.cos(dir), uy = Math.sin(dir);
+  const D = finale ? 1300 : 1100;
+  place(w.player, P.x + ux * D, P.y + uy * D, dir + Math.PI);
+  const info = { kind: o.kind, level: L, cls: HULLS[c.hull].cls, kit: o.kit, fleet: o.fleet, tech: typeof o.tech === 'string' ? o.tech : 'custom', point: home, foes: [], allies: [], boss: null };
+  if (!finale) {
+    const scrap = MT.scrap[L - 1] || 1;
+    for (const s of spawnGroup(w, buildSquad('std', L, o.fleet), o.fleet, 'E', P.x, P.y, L, { mode: 'patrol', home, homeR: 420, dmgMul: scrap, a: dir })) info.foes.push(s.id);
+    for (const s of spawnGroup(w, ['freighter', 'freighter'], o.fleet, 'E', P.x, P.y, L, { mode: 'patrol', home, homeR: 600, dmgMul: scrap, a: dir }, 180)) info.foes.push(s.id);
+    return info;
+  }
+  const f = MT.finaleClass[info.cls - 1];
+  const mul = { hpMul: f, shieldMul: f, dmgMul: f, a: dir };
+  const boss = spawnShip(w, 'flagship', o.fleet, 'E', P.x, P.y, L, { tag: 'boss', mode: 'guard', home, homeR: 300, ...mul });
+  info.boss = boss.id; info.foes.push(boss.id);
+  for (const s of spawnGroup(w, ['frigate', 'fighter', 'scout'], o.fleet, 'E', P.x - ux * 500, P.y - uy * 500, L, { tag: 'obj', mode: 'patrol', home, homeR: 500, ...mul }, 160)) info.foes.push(s.id);
+  const ax = P.x + ux * (D - 300), ay = P.y + uy * (D - 300);
+  for (const s of spawnGroup(w, ['frigate', 'fighter', 'fighter', 'scout'], o.kit, 'P', ax, ay, Math.min(8, L + 1), { tag: 'ally', mode: 'follow', home: w.player, homeR: 220, hpMul: 1.5, dmgMul: 1.3, a: dir + Math.PI }, 140)) info.allies.push(s.id);
+  return info;
+}
+
+// The firing range: no campaign (w.c null, w.range true), the crew's ship alone in quiet space, and a row of
+// target dummies of one fleet that never move or shoot back.
+function range(w, o) {
+  for (let i = w.ships.length - 1; i >= 0; i--) removeShip(w, w.ships[i]);
+  clearTransients(w);
+  w.c = null; w.range = true; w.dialog = null; w.pendingDialog = null;
+  const over = techFor(o, o.level) || { hull: LOADOUT[o.level][o.kit].hull, tech: LOADOUT[o.level][o.kit].tech };
+  const h = HULLS[over.hull], tech = { gun: { id: 'plasma', mk: 1 }, heavy: null, defense: null, drive: null };
+  for (const line of LINES) { const t = over.tech[line]; if (t) tech[line] = { id: t.id, mk: clamp(t.mk || 1, 1, 3) }; }
+  const P = quietPoint(w), dir = crewSide(P);
+  const s = makeShip(w, {
+    type: 'player', model: h.id, hull: h, cls: h.cls, K: h.K, team: 'P', name: h.name, isPlayer: true,
+    x: P.x, y: P.y, a: dir + Math.PI, radius: h.radius, tech, perk: h.perk, radarBonus: h.perk === 'computer' ? 1 : 0,
+  });
+  w.player = s; w.lock = null; w.lockPoint = null;
+  place(s, P.x + Math.cos(dir) * 500, P.y + Math.sin(dir) * 500, dir + Math.PI);
+  const info = { kind: 'range', level: o.level, cls: h.cls, kit: o.kit, fleet: o.fleet, tech: o.item || o.tech, point: { x: P.x, y: P.y }, foes: [], allies: [], boss: null };
+  const nx = -Math.sin(dir), ny = Math.cos(dir);
+  ['fighter', 'frigate', 'bulwark'].forEach((type, i) => {
+    const d = spawnShip(w, type, o.fleet, 'E', P.x + nx * (i - 1) * 220, P.y + ny * (i - 1) * 220, o.level, { a: dir, mode: 'park' });
+    d.ai = null; // a dummy: it holds still and never fires
+    info.foes.push(d.id);
+  });
+  return info;
+}

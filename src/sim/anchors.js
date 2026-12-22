@@ -78,6 +78,10 @@ export const ANCHORS = {
   // outpost: its two built-in guns sit on pads 0 and 3 of the ring; shield generators and extra turrets are separate entities
   outpost: { R0: 70, cls: 0, m: 1.6, guns: [[47, 4.3, 0], [-47, 4.3, 0]], engines: [], stations: { reactor: [0, 0], guns: [47, 0] }, dome: [64, 30, 64] },
 };
+// Frozen all the way down (90 §2): render code reads these too, and nothing may move a station by accident.
+const freeze = (v) => { if (v && typeof v === 'object' && !Object.isFrozen(v)) { for (const k of Object.keys(v)) freeze(v[k]); Object.freeze(v); } return v; };
+freeze(ANCHORS);
+
 // stationsOf(id): the station points the sim, the HUD and the effects all use, as [x, z] in design units (scale by radius / R0).
 // A model without a stations entry gets the fractions of R0 below. Any point farther than 0.8 * R0 from the centre is then
 // pulled in along its own direction to 0.8 * R0. It allocates: call it once per model and keep the result.

@@ -1,6 +1,8 @@
 // Browser smoke: node tests/smoke/run.mjs <phase> [scenario-name-filter]
 // Serves the repo on a free port, runs the phase's scenarios through shot.mjs (headless Chrome), and fails on
 // any page exception, any console error, or any check that is not true. Screenshots go to tests/smoke/out/<phase>/.
+// { keep: 'name', eval } stores an eval's JSON value across scenarios; { after: (kept) => bool, label } checks
+// those values in Node (it fails when a value it needs was not kept, e.g. its scenario was filtered out).
 import { spawn } from 'node:child_process';
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
@@ -32,12 +34,13 @@ function runShot(url, steps, size, pads) {
 const server = await serve(ROOT);
 console.log(`smoke ${phase}: serving the repo at ${server.url}`);
 let failed = 0;
+const kept = {};
 try {
   for (const sc of list) {
     if (filter && !sc.name.includes(filter)) continue;
     const t0 = Date.now();
-    const checks = [];
-    const steps = sc.steps.map((st) => {
+    const checks = [], after = [];
+    const steps = sc.steps.filter((st) => (st.after ? (after.push(st), false) : true)).map((st) => {
       if (st.check != null) { checks.push(st.label || st.check); return { eval: `!!(${st.check})`, check: true }; }
       if (st.shot) return { shot: join(OUT, st.shot) };
       return st;
@@ -50,11 +53,20 @@ try {
     steps.forEach((st) => {
       if (st.eval == null) return;
       const line = evals.shift() || 'EVAL ERROR: no result';
-      if (!st.check) { if (line.startsWith('EVAL ERROR')) problems.push(line); return; }
+      if (!st.check) {
+        if (line.startsWith('EVAL ERROR')) problems.push(line);
+        else if (st.keep) { try { kept[st.keep] = JSON.parse(line.slice(5)); } catch { problems.push(`keep ${st.keep}: ${line}`); } }
+        return;
+      }
       const label = checks[k++];
       if (line !== 'EVAL: true') problems.push(`check failed: ${label} (${line})`);
     });
     for (const l of lines) if (/^\[(exception|console\.error|log\.error)\]/.test(l)) problems.push(l);
+    for (const a of after) {
+      let ok = false;
+      try { ok = !!a.after(kept); } catch (e) { problems.push(`check threw: ${a.label} (${e.message})`); continue; }
+      if (!ok) problems.push(`check failed: ${a.label} (${JSON.stringify(kept)})`);
+    }
     if (code !== 0 && !problems.length) problems.push(`shot.mjs exited with ${code}`);
     const ok = !problems.length;
     if (!ok) failed++;

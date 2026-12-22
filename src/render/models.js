@@ -1,5 +1,9 @@
-// Low-poly cartoon models built from primitives. Ships point along +X; sim (x, y) maps to three (x, 0, y).
+// Low-poly cartoon models built from primitives (the v1 look until the ship kit lands). Ships point along +X;
+// sim (x, y) maps to three (x, 0, y), so hull-local (lx, ly) is model (x, z). Ships are built in their model's
+// design units (ANCHORS: guns, engines, sockets, dome) and scaled by radius / R0, so every part sits where the
+// sim says it is. Shape by class and archetype; tech is visible as simple parts on the sockets.
 import * as THREE from '../../vendor/three.module.min.js';
+import { ANCHORS } from '../sim/anchors.js';
 
 const grad = new THREE.DataTexture(new Uint8Array([70, 140, 205, 255]), 4, 1, THREE.RedFormat);
 grad.minFilter = grad.magFilter = THREE.NearestFilter;
@@ -16,8 +20,13 @@ export function toon(color, emissive = 0) {
   }
   return m;
 }
-export function glow(color, opacity = 1) {
-  return new THREE.MeshBasicMaterial({ color, transparent: opacity < 1, opacity, blending: opacity < 1 ? THREE.AdditiveBlending : THREE.NormalBlending, depthWrite: opacity >= 1 });
+const glows = new Map();
+export function glow(color, opacity = 1, shared = false) {
+  const key = color + ':' + opacity;
+  if (shared && glows.has(key)) return glows.get(key);
+  const m = new THREE.MeshBasicMaterial({ color, transparent: opacity < 1, opacity, blending: opacity < 1 ? THREE.AdditiveBlending : THREE.NormalBlending, depthWrite: opacity >= 1 });
+  if (shared) glows.set(key, m);
+  return m;
 }
 
 export const GEO = {
@@ -28,8 +37,16 @@ export const GEO = {
   coneX: new THREE.ConeGeometry(1, 1, 12).rotateZ(-Math.PI / 2),
   pyrX: new THREE.ConeGeometry(1, 1, 4).rotateY(Math.PI / 4).rotateZ(-Math.PI / 2),
   cone: new THREE.ConeGeometry(1, 1, 10),
+  cyl: new THREE.CylinderGeometry(1, 1, 1, 14),
   rock: new THREE.DodecahedronGeometry(1, 0),
   torus: new THREE.TorusGeometry(1, 0.12, 6, 20),
+  ring: new THREE.TorusGeometry(1, 0.018, 4, 64).rotateX(Math.PI / 2), // flat on the flight plane
+  disc: new THREE.CircleGeometry(1, 32).rotateX(-Math.PI / 2),
+  // shield half-domes: fore covers +X, aft covers -X (phi runs round +Y)
+  domeFore: new THREE.SphereGeometry(1, 18, 10, Math.PI / 2, Math.PI),
+  domeAft: new THREE.SphereGeometry(1, 18, 10, -Math.PI / 2, Math.PI),
+  // a flame cone: apex at the origin, opening along +X, unit length and unit half-width
+  fan: new THREE.ConeGeometry(1, 1, 16, 1, true).rotateZ(Math.PI / 2).translate(0.5, 0, 0),
 };
 
 function add(g, geo, mat, x, y, z, sx, sy, sz, rx = 0, ry = 0, rz = 0) {
@@ -46,67 +63,197 @@ function shade(hex, k) {
 }
 
 export const SHIP_COLORS = {
-  men: '#4aa8ff', plush: '#ff7ac8', fantasy: '#6fe36a', pirates: '#ff5a4a', adv: '#ffd34d',
+  men: '#4aa8ff', plush: '#ff7ac8', fantasy: '#6fe36a', pirates: '#ff5a4a', adv: '#ffd34d', neutral: '#aab3c5',
 };
+// Tech colours by the item's faction (stock plasma is warm white).
+const TECH_FACTION = {
+  plasma: null, disint: 'men', bubble: 'plush', storm: 'fantasy', scrap: 'pirates',
+  singularity: 'men', swarm: 'plush', dragonfire: 'fantasy', kegs: 'pirates',
+  aegis: 'men', nanostitch: 'plush', plate: 'fantasy', smoke: 'pirates',
+  blink: 'men', springy: 'plush', ram: 'fantasy', boosters: 'pirates',
+};
+const techCol = (id) => SHIP_COLORS[TECH_FACTION[id]] || '#fff2c2';
 
-// Returns { group, engines: [[x, z, size]...] } in hull-local units.
-export function buildShip(hullId, faction, scale = 1) {
+// The anchor record a ship is drawn with (v1 hull ids map onto the nearest v2 model while the sim moves over).
+const V1_MODEL = { tri: 'fighter', destroyer: '2', dreadnought: '3' };
+export function modelOf(s) {
+  const f = s.faction && SHIP_COLORS[s.faction] && s.faction !== 'adv' ? s.faction : 'men';
+  let id = s.model || s.hullId || 'scout';
+  if (!ANCHORS[id]) {
+    const v = V1_MODEL[id];
+    if (v === '2' || v === '3') id = `${f}${v}`;
+    else if (v) id = `${v}_${f}`;
+    else if (ANCHORS[`${id}_${f}`]) id = `${id}_${f}`;
+    else if (s.cls >= 2 && ANCHORS[`${f}${s.cls}`]) id = `${f}${s.cls}`;
+    else id = 'scout_men';
+  }
+  return id;
+}
+
+// desc: { model, faction (paint colour key), tech: { gun, heavy, defense, drive } as { id, mk } | null }
+// → { group, engines: [[x, z, r]] in design units, scale (radius / R0 is applied by the caller), A }
+export function buildShip(desc) {
+  const id = desc.model, A = ANCHORS[id] || ANCHORS.scout_men;
   const g = new THREE.Group();
-  const col = SHIP_COLORS[faction] || '#cccccc';
+  const col = SHIP_COLORS[desc.faction] || SHIP_COLORS.neutral;
   const main = toon(col), dark = toon(shade(col, 0.45)), light = toon(shade(col, 1.25));
-  const metal = toon('#c9d2e3'), gun = toon('#3a4156'), glass = toon('#9ff3ff', 0.5);
+  const metal = toon('#c9d2e3'), gunM = toon('#3a4156'), glass = toon('#9ff3ff', 0.5);
+  const [dx, dy, dz] = A.dome || [A.R0, A.R0 * 0.4, A.R0];
+  const L = dx * 0.85, Wd = dz * 0.85, Ht = Math.max(4, dy * 0.55);
   const engines = [];
-  const eng = (x, z, r, len = 8) => {
-    add(g, GEO.cylX, gun, x, 0, z, len, r, r);
-    const fl = add(g, GEO.coneX, glow('#ffc76b'), x - len / 2 - r, 0, z, -r * 2.6, r * 0.75, r * 0.75);
-    fl.userData.flame = r;
-    engines.push([x - len / 2, z, r]);
-  };
-  const pod = (x, z, len = 12, r = 2.4) => { add(g, GEO.cylX, gun, x, 2, z, len, r, r); add(g, GEO.sph, metal, x - len * 0.35, 2, z, r * 1.5, r * 1.5, r * 1.5); };
+  const kind = id.split('_')[0];
+  const fac = id.includes('_') ? id.split('_')[1] : (id.match(/^(men|plush|fantasy|pirates)/) || [])[1] || desc.faction;
 
-  if (hullId === 'destroyer') {
-    add(g, GEO.box, main, -4, 0, 0, 36, 9, 17);
-    add(g, GEO.pyrX, main, 25, 0, 0, 24, 9, 12);
-    add(g, GEO.coneX, metal, 41, 0, 0, 16, 2.8, 2.8); // ram
-    add(g, GEO.box, dark, 5, -1, 0, 12, 5, 40); // front wings
-    add(g, GEO.box, dark, -12, -1, 0, 10, 5, 46); // rear wings
-    pod(8, -17); pod(8, 17); pod(-9, -21); pod(-9, 21);
-    add(g, GEO.sph, glass, 14, 5, 0, 7, 4, 5); // helm
-    add(g, GEO.sph, light, -10, 6, -4.5, 5, 5, 5); add(g, GEO.sph, light, -10, 6, 4.5, 5, 5, 5); // fuel + storage
-    eng(-25, -6, 3.6); eng(-25, 0, 3.6); eng(-25, 6, 3.6);
-  } else if (hullId === 'dreadnought') {
-    add(g, GEO.box, main, -10, 0, 0, 80, 14, 30);
-    add(g, GEO.pyrX, main, 48, 0, 0, 38, 14, 21);
-    add(g, GEO.pyrX, metal, 58, -2, 0, 24, 6, 26); // ram chevron
-    add(g, GEO.box, dark, -14, 9, 0, 26, 8, 18); // stores / engineering castle
-    add(g, GEO.box, light, -14, 15, 0, 14, 5, 10);
-    for (const z of [-10, 0, 10]) add(g, GEO.box, dark, -24 + z * 0, 14, z * 0.8, 3, 4, 3);
-    add(g, GEO.sph, glass, 36, 8, 0, 9, 5, 7); // helm
-    add(g, GEO.box, dark, 6, -2, 0, 14, 6, 56); add(g, GEO.box, dark, -24, -2, 0, 14, 6, 56);
-    pod(8, -26, 16, 3.2); pod(8, 26, 16, 3.2); pod(-22, -26, 16, 3.2); pod(-22, 26, 16, 3.2); pod(28, 0, 16, 3.2);
-    eng(-54, -10, 5.5, 12); eng(-54, 0, 5.5, 12); eng(-54, 10, 5.5, 12);
-  } else if (hullId === 'tricannon') {
+  if (id === 'tricannon') {
     add(g, GEO.sph, main, -2, 0, 0, 20, 9, 19);
     add(g, GEO.sph, dark, -2, -3, 0, 23, 5, 22);
-    add(g, GEO.sph, glass, 3, 7, 0, 8, 6, 8); // command center
-    add(g, GEO.cylX, gun, 20, 1, 0, 16, 2.6, 2.6); add(g, GEO.cylX, gun, 15, 1, -11, 14, 2.4, 2.4); add(g, GEO.cylX, gun, 15, 1, 11, 14, 2.4, 2.4);
-    add(g, GEO.sph, light, -12, 5, 0, 5, 4, 5); // stores / energy
-    eng(-20, 0, 5.5, 8);
-  } else if (hullId === 'scout') {
-    add(g, GEO.pyrX, main, 2, 0, 0, 26, 5, 7);
-    add(g, GEO.box, dark, -5, -1, 0, 7, 2.5, 22);
-    add(g, GEO.sph, glass, 2, 3, 0, 4, 2.5, 3);
-    eng(-9, 0, 2.6, 5);
-  } else if (hullId === 'freighter') {
+    add(g, GEO.sph, glass, 3, 7, 0, 8, 6, 8);
+    add(g, GEO.box, dark, 8, 0.5, 0, 10, 3, 32); // the wing that carries the fan cannons
+    add(g, GEO.sph, light, -12, 5, 0, 5, 4, 5);
+  } else if (id === 'rustbucket') {
+    add(g, GEO.box, main, -2, 0, 0, 40, 10, 22);
+    add(g, GEO.pyrX, main, 20, 0, 0, 12, 9, 14);
+    add(g, GEO.box, dark, -6, 5, -6, 14, 4, 8); add(g, GEO.box, light, 6, 4, 6, 8, 3, 7); // patches
+    add(g, GEO.box, dark, -10, -2, 0, 12, 4, 40);
+    add(g, GEO.sph, glass, 6, 6, 0, 5, 3.5, 4);
+  } else if (kind === 'scout') {
+    add(g, GEO.pyrX, main, 2, 0, 0, L * 1.6, Ht * 1.2, Wd * 0.5);
+    add(g, GEO.box, dark, -L * 0.3, -1, 0, L * 0.4, 2.5, Wd * 1.6);
+    add(g, GEO.sph, glass, L * 0.15, Ht * 0.6, 0, L * 0.2, Ht * 0.5, Wd * 0.2);
+  } else if (kind === 'fighter') {
+    add(g, GEO.pyrX, main, 0, 0, 0, L * 1.7, Ht * 1.1, Wd * 0.45);
+    add(g, GEO.pyrX, dark, -L * 0.25, -1, 0, L * 0.8, 3, Wd * 1.9);
+    add(g, GEO.sph, glass, L * 0.2, Ht * 0.6, 0, L * 0.22, Ht * 0.45, Wd * 0.18);
+    if (fac === 'fantasy') add(g, GEO.coneX, metal, L * 0.95, 0, 0, L * 0.4, 3, 3); // the rammer's horn
+  } else if (kind === 'bulwark') {
+    add(g, GEO.box, main, -L * 0.25, 0, 0, L * 1.1, Ht * 1.2, Wd * 0.7);
+    add(g, GEO.box, light, L * 0.55, Ht * 0.2, 0, L * 0.18, Ht * 2.2, Wd * 1.9); // the big front plate it hides behind
+    add(g, GEO.sph, glass, -L * 0.1, Ht * 0.9, 0, L * 0.2, Ht * 0.5, Wd * 0.2);
+  } else if (kind === 'freighter') {
     add(g, GEO.box, main, 26, 1, 0, 14, 12, 16);
     add(g, GEO.sph, glass, 30, 6, 0, 6, 4, 6);
     const crates = ['#e8c170', '#7fb7be', '#d98880'];
     for (let i = 0; i < 3; i++) add(g, GEO.box, toon(crates[i]), 10 - i * 14, 0, 0, 12, 13, 22);
     add(g, GEO.box, dark, -4, -6, 0, 50, 3, 10);
-    eng(-32, -7, 4, 8); eng(-32, 7, 4, 8);
+  } else if (id === 'turret') {
+    add(g, GEO.cyl, dark, 0, -2, 0, 14, 4, 14);
+    add(g, GEO.sph, main, 0, 2, 0, 10, 6, 10);
+  } else if (id === 'outpost') {
+    add(g, GEO.torus, main, 0, 0, 0, 52, 52, 40, Math.PI / 2, 0, 0);
+    add(g, GEO.cyl, dark, 0, 0, 0, 26, 12, 26);
+    add(g, GEO.sph, light, 0, 8, 0, 18, 12, 18);
+    for (let i = 0; i < 4; i++) { const a = (i / 4) * Math.PI * 2; add(g, GEO.box, metal, Math.cos(a) * 26, 0, Math.sin(a) * 26, 30, 3, 4, 0, -a, 0); }
+  } else if (id === 'shieldgen') {
+    add(g, GEO.cone, dark, 0, 0, 0, 8, 14, 8);
+    add(g, GEO.sph, glow('#9ff3ff', 0.9, true), 0, 9, 0, 5, 5, 5);
+  } else {
+    // class 2 and 3 hulls: a body, a nose, wings and a bridge, flavoured by faction
+    const big = (A.cls || 2) >= 3;
+    if (fac === 'plush') {
+      add(g, GEO.sph, main, -L * 0.1, 0, 0, L * 0.75, Ht * 1.3, Wd * 0.55);
+      for (const s of [-1, 1]) add(g, GEO.sph, light, -L * 0.05, Ht * 0.6, s * Wd * 0.62, L * 0.3, Ht * 0.8, Wd * 0.3); // round side pods
+    } else if (fac === 'fantasy') {
+      add(g, GEO.box, main, -L * 0.1, 0, 0, L * 1.5, Ht * 1.1, Wd * 0.45);
+      add(g, GEO.pyrX, main, L * 0.75, 0, 0, L * 0.4, Ht * 1.1, Wd * 0.4);
+      for (const s of [-1, 1]) add(g, GEO.cone, metal, L * 0.55, Ht * 1.2, s * Wd * 0.18, 3, 10 * (big ? 1.6 : 1), 3, 0, 0, -0.5); // horns
+    } else if (fac === 'pirates') {
+      add(g, GEO.box, main, -L * 0.1, 0, 0, L * 1.45, Ht * 1.2, Wd * 0.55);
+      add(g, GEO.pyrX, dark, L * 0.75, -1, 0, L * 0.45, Ht, Wd * 0.6);
+      for (const s of [-1, 1]) add(g, GEO.pyrX, dark, -L * 0.5, 0, s * Wd * 0.55, L * 0.5, 3, Wd * 0.25); // jagged fins
+    } else {
+      add(g, GEO.box, main, -L * 0.15, 0, 0, L * 1.3, Ht, Wd * 0.32);
+      add(g, GEO.pyrX, main, L * 0.7, 0, 0, L * 0.6, Ht, Wd * 0.3);
+    }
+    add(g, GEO.box, dark, -L * 0.25, -1, 0, L * 0.4, 3, Wd * 1.95); // wings
+    add(g, GEO.sph, glass, L * 0.3, Ht * 0.8, 0, L * 0.16, Ht * 0.6, Wd * 0.12); // bridge
+    if (big) add(g, GEO.box, light, -L * 0.35, Ht * 0.9, 0, L * 0.4, Ht * 0.8, Wd * 0.3);
   }
-  g.scale.setScalar(scale);
-  return { group: g, engines };
+
+  // guns on their mounts (the tricannon's fan cannons too); the main gun's faction tints the muzzles
+  const gun = desc.tech && desc.tech.gun, gmk = gun ? gun.mk || 1 : 1;
+  const tip = glow(techCol(gun ? gun.id : 'plasma'), 1, true);
+  const barrel = (p, len) => {
+    const s = 1 + (gmk - 1) * 0.15;
+    add(g, GEO.sph, gunM, p[0], p[1], p[2], 2.6 * s, 2.2 * s, 2.6 * s);
+    add(g, GEO.cylX, gunM, p[0] + len / 2, p[1], p[2], len, 1.3 * s, 1.3 * s);
+    add(g, GEO.sph, tip, p[0] + len, p[1], p[2], 1.4 * s, 1.4 * s, 1.4 * s);
+  };
+  for (const p of A.guns || []) barrel(p, id === 'outpost' ? 14 : Math.max(6, A.R0 * 0.35));
+  if (A.fan) for (const p of A.fan) barrel([p[0] - 8, p[1], p[2]], 8);
+
+  // engines: a nozzle and a flame cone (scaled by thrust each frame)
+  const flameMat = glow('#ffc76b', 1, true);
+  for (const e of A.engines || []) {
+    const [x, y, z, r] = e;
+    add(g, GEO.cylX, gunM, x + 2, y, z, 5, r, r);
+    const fl = add(g, GEO.coneX, flameMat, x - r, y, z, -r * 2.6, r * 0.75, r * 0.75);
+    fl.userData.flame = r;
+    engines.push([x, z, r]);
+  }
+
+  // visible tech: a launcher on the heavy socket, a module on the defense socket, pods on the drive sockets, a prow
+  const T = desc.tech || {};
+  const mkS = (t) => 1 + ((t && t.mk) || 1) * 0.18;
+  if (T.heavy && A.heavy) {
+    const s = mkS(T.heavy), p = A.heavy;
+    add(g, GEO.box, toon(techCol(T.heavy.id)), p[0], p[1] + 1.5 * s, p[2], 7 * s, 3 * s, 5 * s);
+    add(g, GEO.cylX, gunM, p[0] + 4 * s, p[1] + 2 * s, p[2], 4 * s, 1.6 * s, 1.6 * s);
+  }
+  if (T.defense && A.defense) {
+    const s = mkS(T.defense), p = A.defense;
+    add(g, GEO.sph, toon(techCol(T.defense.id), 0.35), p[0], p[1] + 1, p[2], 4 * s, 2.6 * s, 4 * s);
+  }
+  if (T.drive && A.drive) {
+    const s = mkS(T.drive);
+    for (const p of A.drive) add(g, GEO.cylX, toon(techCol(T.drive.id), 0.3), p[0], p[1], p[2], 7 * s, 2.2 * s, 2.2 * s);
+  }
+  if (T.drive && T.drive.id === 'ram' && A.prow) {
+    const p = A.prow, s = mkS(T.drive);
+    add(g, GEO.pyrX, metal, p[0] + 3 * s, p[1], p[2], 8 * s, Math.max(3, p[4] * 2) * s, Math.max(4, p[3] * 2.4) * s);
+  }
+  mergeByMaterial(g);
+  return { group: g, engines, A };
+}
+
+// Bake a model's static meshes into one mesh per material (a ship costs a handful of draw calls, not dozens).
+// Flames stay separate (their scale follows thrust). Merged geometry belongs to the ship: userData.own.
+export function mergeByMaterial(g) {
+  g.updateMatrix();
+  const byMat = new Map();
+  for (const m of g.children) {
+    if (!m.isMesh || m.userData.flame) continue;
+    let list = byMat.get(m.material);
+    if (!list) byMat.set(m.material, (list = []));
+    list.push(m);
+  }
+  for (const [mat, list] of byMat) {
+    if (list.length < 2) continue;
+    const parts = [];
+    let n = 0;
+    for (const m of list) {
+      m.updateMatrix();
+      const geo = m.geometry.index ? m.geometry.toNonIndexed() : m.geometry.clone();
+      geo.applyMatrix4(m.matrix);
+      parts.push(geo);
+      n += geo.attributes.position.count;
+      g.remove(m);
+    }
+    const pos = new Float32Array(n * 3), nor = new Float32Array(n * 3);
+    let o = 0;
+    for (const geo of parts) {
+      pos.set(geo.attributes.position.array, o * 3);
+      if (geo.attributes.normal) nor.set(geo.attributes.normal.array, o * 3);
+      o += geo.attributes.position.count;
+      geo.dispose();
+    }
+    const out = new THREE.BufferGeometry();
+    out.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+    out.setAttribute('normal', new THREE.BufferAttribute(nor, 3));
+    out.computeBoundingSphere();
+    const mesh = new THREE.Mesh(out, mat);
+    mesh.userData.own = true;
+    g.add(mesh);
+  }
 }
 
 // ---------------------------------------------------------------- planets

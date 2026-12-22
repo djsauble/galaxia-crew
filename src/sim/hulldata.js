@@ -1,4 +1,5 @@
-// Player hulls and hull classes (20 1.1 to 1.5). Phase 0 copies the spec tables; phase 1 owns and wires them.
+// Player hulls and hull classes (20 1.1 to 1.5): stats, prices, perks and shipyard text. Part positions are
+// derived from anchors.js at load and ride on each record read-only.
 import { ANCHORS, stationsOf } from './anchors.js';
 
 export const CLASS = { K: [1, 2, 4], gunMul: [1, 1.25, 1.5], pips: [6, 7, 8], levelCap: [5, 7, 8], bankMax: [0.6, 0.42, 0.22] };
@@ -50,7 +51,9 @@ export function partsOf(modelId, radius) {
   const key = `${modelId}|${radius}`;
   let p = PARTS.get(key);
   if (p) return p;
-  const A = ANCHORS[modelId], s = radius / A.R0;
+  const A = ANCHORS[modelId];
+  if (!A) throw new Error(`partsOf: no ANCHORS entry for model '${modelId}'`);
+  const s = radius / A.R0;
   const xy = (v) => Object.freeze([v[0] * s, v[2] * s]);
   const st = stationsOf(modelId);
   p = Object.freeze({
