@@ -225,7 +225,9 @@ function refitNode(pl) {
   const options = LINES.map((l) => stripOpt(pl, l, 'refit'));
   options.push(opt('back', 'Back', { act: () => { w.dialog = yardNode(pl); } }));
   return { id: 'refit', kind: 'refit', planet: pl.id, title: 'Refit', text: `Pick a line to strip. You get ${Math.round(rate * 100)}% of what you paid back, and the line is free again.`,
-    speaker: { faction: pl.faction, name: PLANET_INFO[pl.id].leader.name, v: 0, mood: 'neutral' }, options, back: options.length - 1, data: { rate, lines } };
+    speaker: { faction: pl.faction, name: PLANET_INFO[pl.id].leader.name, v: 0, mood: 'neutral' }, options, back: options.length - 1,
+    // the ship as fitted, an empty gun line flying the stock plasma (shopnodes.preview(c, pl, c.hull, techOf(rec)))
+    data: { rate, lines, preview: { ...pv(c.hull), tech: { ...tech, gun: tech.gun || { id: 'plasma', mk: 1 } } } } };
 }
 function refitConfirmNode(pl, line, from) {
   const h = rec().tech[line], refund = Math.floor((h.paid || 0) * refitRate(pl)), back = () => (from === 'tech' ? techNode(pl) : refitNode(pl));

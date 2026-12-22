@@ -103,6 +103,8 @@ const blink = (t, hz) => (t * hz * 2) % 2 < 1;
 const fade = (t, t0, dur) => { const a = t - t0; return a >= 0 && a < dur ? 1 - a / dur : 0; };
 const shakeX = (t, t0) => { const a = t - t0; return a >= 0 && a < 0.3 ? Math.sin(a * 70) * 3.5 * (1 - a / 0.3) : 0; };
 const clamp01 = (v) => (v > 1 ? 1 : v > 0 ? v : 0);
+// A tech name that does not fit its room (DRAGONFIRE, OVERCHARGE) steps down to 13u, then 12u, before it is cut.
+const nameSize = (kit, str, room) => (kit.measure(str, 14, 700) <= room ? 14 : kit.measure(str, 13, 700) <= room ? 13 : 12);
 const angDiff = (a, b) => { let d = (a - b) % (Math.PI * 2); if (d > Math.PI) d -= Math.PI * 2; if (d < -Math.PI) d += Math.PI * 2; return d; };
 
 function stationOf(s, id) {
@@ -253,7 +255,7 @@ export class Dock {
   _helm(kit, w, s, ui, P, L, t) {
     const c = kit.ctx, X = P.x, Y = P.y, hints = ui.hints, h = ui.hint;
     // SPEED
-    const sp = Math.hypot(s.vx || 0, s.vy || 0), top = Math.max(1, ui.topSpeed ? ui.topSpeed(s) : s.vmax || 400);
+    const sp = s.alive === false ? 0 : Math.hypot(s.vx || 0, s.vy || 0), top = Math.max(1, ui.topSpeed ? ui.topSpeed(s) : s.vmax || 400);
     let match = false;
     if (h && h.speedMax > 0 && h.point && Number.isFinite(h.point.x)) match = Math.hypot(s.x - h.point.x, s.y - h.point.y) <= (h.radius || 0);
     const bx = match ? X + 104 : X + 62, bw = match ? 128 : 170;
@@ -291,7 +293,8 @@ export class Dock {
     this._flash(kit, X + 4, Y + 94, 292, 22, fade(t, this.fl.maneuver, 0.45));
     kit.techIcon(dr.id, X + 18, yc, 20);
     if (eOff) kit.icon('cross', X + 18, yc, 18, '#ff5a4a');
-    kit.text(kit.fit(maneuverOf(dr.id), 98, 14, 700), X + 34, yc + 0.5, 14, eOff ? '#8a90a8' : '#ffffff', 'left', 700);
+    const mn = maneuverOf(dr.id), ms = nameSize(kit, mn, 98);
+    kit.text(kit.fit(mn, 98, ms, 700), X + 34, yc + 0.5, ms, eOff ? '#8a90a8' : '#ffffff', 'left', 700);
     const ready = m.charge >= m.cooldown;
     if (eOff) kit.wordBar(X + 136, Y + 97, 110, 16, m.charge / (m.cooldown || 1), '#4d5370', 'OFFLINE', undefined, '#ff7a66');
     else if (m.activeT > 0) kit.wordBar(X + 136, Y + 97, 110, 16, m.activeT / (m.activeMax || 1), '#ffffff', 'GO!');
@@ -326,7 +329,8 @@ export class Dock {
     if (gOff) { st = 'OFFLINE'; sc = blink(t, 2) ? COL.offline : '#9a5048'; }
     else if (safety) { st = 'HOLD FIRE'; sc = COL.warn; }
     else if ((s.energy || 0) < 4) { st = 'no energy'; sc = COL.warn; }
-    else if (s.gun && (s.gun.on || s.gun.beamOn)) { st = 'firing'; sc = COL.energy; }
+    // gun.on is true only on the tick a shot leaves, so "firing" follows the held trigger (or a lit beam)
+    else if ((s.ctl && s.ctl.fire) || (s.gun && (s.gun.on || s.gun.beamOn))) { st = 'firing'; sc = COL.energy; }
     kit.text(st, X + 42, Y + 74.5, 14, sc, 'left', 600);
     if (hints) {
       if (safety) kit.holdChip(L.fire, X + 194, Y + 64, hold.safeFire || 0, RED_RING);
@@ -345,7 +349,7 @@ export class Dock {
       let cl = X + 194;
       if (hints) cl -= kit.chipWidth(L.heavy);
       this._nameMk(kit, hv.mk || 1, shortOf(hv.id), X + 42, Y + 95, cl - 6, hOff, hcol);
-      const ord = usesOrdnance(hv.id), have = ord && w.c ? w.c.ordnance || 0 : 0;
+      const ord = usesOrdnance(hv.id) && !!w.c, have = ord ? w.c.ordnance || 0 : 0;   // no campaign (the range): no count
       let x = X + 42;
       const yy = Y + 112.5;
       if (hOff) { kit.text('OFFLINE', x, yy, 14, blink(t, 2) ? COL.offline : '#9a5048', 'left', 700); x += kit.measure('OFFLINE', 14, 700); }
@@ -397,11 +401,12 @@ export class Dock {
   }
   // Item name (capitals, cut to fit) and its mark as three 6u pips after it.
   _nameMk(kit, mk, name, x, y, right, off, col) {
-    const c = kit.ctx, pipsW = mk ? 26 : 0;
-    const nm = kit.fit(name, Math.max(16, Math.min(92, right - x - pipsW)), 14, 700);
-    kit.text(nm, x, y + 0.5, 14, off ? '#8a90a8' : '#ffffff', 'left', 700);
+    const c = kit.ctx, pipsW = mk ? 26 : 0, room = Math.max(16, Math.min(96, right - x - pipsW));
+    const sz = nameSize(kit, name, room);
+    const nm = kit.fit(name, room, sz, 700);
+    kit.text(nm, x, y + 0.5, sz, off ? '#8a90a8' : '#ffffff', 'left', 700);
     if (!mk) return;
-    let px = x + kit.measure(nm, 14, 700) + 9;
+    let px = x + kit.measure(nm, sz, 700) + 9;
     for (let i = 0; i < 3; i++, px += 8) {
       c.beginPath(); c.arc(px, y + 0.5, 3, 0, Math.PI * 2);
       if (i < mk) { c.fillStyle = off ? '#8a90a8' : col; c.fill(); } else { c.lineWidth = 1.2; c.strokeStyle = 'rgba(255,255,255,0.4)'; c.stroke(); }
@@ -643,7 +648,8 @@ export class Dock {
     kit.techIcon(df.id, X + 353, gy, 18);
     let cr = X + 492;
     if (hints) cr -= kit.chip(L.gadget, X + 492, gy, gd.charge >= gd.cooldown && !(rOff && df.id !== 'nanostitch') ? R : RDIM) + 5;
-    kit.text(kit.fit(gadgetOf(df.id), cr - (X + 366), 14, 700), X + 366, gy + 0.5, 14, '#ffffff', 'left', 700);
+    const gn = gadgetOf(df.id), gs = nameSize(kit, gn, cr - (X + 366));
+    kit.text(kit.fit(gn, cr - (X + 366), gs, 700), X + 366, gy + 0.5, gs, '#ffffff', 'left', 700);
     if (rOff && df.id !== 'nanostitch') kit.wordBar(X + 344, Y + 99, 148, 14, gd.charge / (gd.cooldown || 1), '#4d5370', 'OFFLINE', undefined, '#ff7a66');
     else if (gd.activeT > 0) kit.wordBar(X + 344, Y + 99, 148, 14, gd.activeT / (gd.activeMax || 1), '#ffffff', activeS(gd.activeT));
     else if (gd.charge >= gd.cooldown) { kit.wordBar(X + 344, Y + 99, 148, 14, 1, COL.eng, 'READY'); shine(c, X + 344, Y + 99, 148, 14, t, 2); }

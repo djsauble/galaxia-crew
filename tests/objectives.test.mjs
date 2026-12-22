@@ -262,3 +262,95 @@ test('retry: a forced fail removes nothing of ours that lingers; ease rises; bon
   assert.equal(m.ease, 1); assert.equal(m.bonus, 'lost');
 });
 
+
+// ---------------------------------------------------------------- the mission events (90 6.6)
+
+// Steps and keeps every event (the helper above clears them).
+function stepKeep(w, n, out, c = blankControls()) { for (let i = 0; i < n; i++) { simStep(w, c, DT); out.push(...w.events); w.events.length = 0; } }
+const holdAt = (w, q) => { const p = w.player; p.x = q.x; p.y = q.y; p.vx = q.vx || 0; p.vy = q.vy || 0; };
+const fin = (...v) => v.every((x) => Number.isFinite(x));
+
+test('events: gate, scanTick, scanDone, pickup, disabled, boardTick and boarded fire with the 90 6.6 payloads', () => {
+  // gates (c_patrol): one gate event per ring, numbered, with of and the ring's point
+  {
+    const { w, m } = mission('c_patrol', { level: 1 }), ev = [];
+    teleport(w, m, m.rt.at);
+    stepKeep(w, 3, ev);
+    assert.equal(m.rt.state, 'active');
+    const gates = missionHint(w).markers.filter((k) => k.kind === 'gate').map((k) => ({ x: k.x, y: k.y, n: k.n }));
+    assert.ok(gates.length >= 2, 'rings to fly through');
+    for (const g of gates) { const h = missionHint(w), k = h.markers.find((x) => x.kind === 'gate' && x.n === g.n); holdAt(w, k); stepKeep(w, 2, ev); }
+    const ge = ev.filter((e) => e.type === 'gate');
+    assert.deepEqual(ge.map((e) => e.n), gates.map((g) => g.n));
+    assert.ok(ge.every((e) => e.of === gates.length && fin(e.x, e.y)), JSON.stringify(ge));
+  }
+  // scan points (men_survey): scanTick every 0.5 s while it rises, then scanDone at the point
+  {
+    const { w, m } = mission('men_survey', { level: 1 }), ev = [];
+    teleport(w, m, m.rt.at);
+    stepKeep(w, 3, ev);
+    assert.equal(m.rt.state, 'active');
+    power(w.player, 1, 1, 1, 3);
+    const pt = { ...missionHint(w).point };
+    for (let i = 0; i < 60 * 20 && !ev.some((e) => e.type === 'scanDone'); i++) { holdAt(w, pt); stepKeep(w, 1, ev); }
+    const ticks = ev.filter((e) => e.type === 'scanTick'), done = ev.find((e) => e.type === 'scanDone');
+    assert.ok(ticks.length >= 2 && ticks.every((e) => fin(e.x, e.y, e.prog) && e.prog > 0 && e.prog <= 1), `scanTick ${ticks.length}`);
+    assert.ok(ticks[ticks.length - 1].prog >= ticks[0].prog, 'the progress rises');
+    assert.ok(done && Math.hypot(done.x - pt.x, done.y - pt.y) < 400, 'scanDone at the point');
+  }
+  // pickups (c_salvage): the skin and where it was picked up
+  {
+    const { w, m } = mission('c_salvage', { level: 1 }), ev = [];
+    teleport(w, m, m.rt.at);
+    stepKeep(w, 3, ev);
+    assert.equal(m.rt.state, 'active');
+    const q = w.props.find((p) => p.kind === 'pickup' && p.missionId === m.uid);
+    assert.ok(q, 'a pickup to collect');
+    for (let i = 0; i < 10 && !ev.some((e) => e.type === 'pickup'); i++) { holdAt(w, q); stepKeep(w, 1, ev); }
+    const pe = ev.find((e) => e.type === 'pickup');
+    assert.ok(pe && typeof pe.skin === 'string' && fin(pe.x, pe.y), JSON.stringify(pe));
+  }
+  // disable and board (pir_heist): the mark latches DISABLED, then boarding ticks name it and end in boarded
+  {
+    const { w, m } = mission('pir_heist', { level: 1 }), ev = [];
+    teleport(w, m, m.rt.at, 900, 0);
+    stepKeep(w, 3, ev);
+    assert.equal(m.rt.state, 'active');
+    const mark = w.byId.get(missionHint(w).marks[0]);
+    assert.ok(mark && mark.alive, 'the mark');
+    for (const st of mark.stations) { st.offline = true; st.integ = 0; }
+    for (let i = 0; i < 5 && !ev.some((e) => e.type === 'disabled'); i++) stepKeep(w, 1, ev);
+    const de = ev.find((e) => e.type === 'disabled');
+    assert.ok(de && de.ship === mark && mark.disabled, 'disabled names the mark');
+    for (let i = 0; i < 60 * 20 && !ev.some((e) => e.type === 'boarded'); i++) { holdAt(w, { x: mark.x + mark.radius + 40, y: mark.y, vx: mark.vx, vy: mark.vy }); stepKeep(w, 1, ev); }
+    const bt = ev.filter((e) => e.type === 'boardTick'), bd = ev.find((e) => e.type === 'boarded');
+    assert.ok(bt.length >= 2, `boardTick ${bt.length}`);
+    assert.ok(bt.every((e) => fin(e.prog, e.left) && e.prog > 0 && e.prog <= 1 && e.left >= 0 && e.ship === mark), JSON.stringify(bt.map((e) => [e.prog, e.left])));
+    assert.ok(bt[bt.length - 1].left < bt[0].left, 'the seconds left count down');
+    assert.ok(bd && bd.ship === mark, 'boarded names the mark');
+  }
+});
+
+test('scan rings: the ring reads its noun, and SCANNING only while it fills; a lamp stage never queues the RADAR tip', () => {
+  const tipSeen = (w, m, k) => m.rt.tips.includes(k) || !!(w.c.tips && w.c.tips[k]);
+  {
+    const { w, m } = mission('men_survey', { level: 1 });
+    teleport(w, m, m.rt.at);
+    step(w, 3);
+    assert.equal(m.rt.state, 'active');
+    const rings = missionHint(w).markers.filter((k) => k.kind === 'ring');
+    assert.ok(rings.length >= 1 && rings.every((k) => k.label === 'SCAN' && k.word === 'SCANNING'), JSON.stringify(rings.map((k) => [k.label, k.word])));
+    assert.ok(tipSeen(w, m, 'obj:scan'), 'a radar scan queues the RADAR tip');
+    assert.ok(missionHint(w).markers.filter((k) => k.kind !== 'ring').every((k) => k.word == null), 'only scan rings carry a word');
+  }
+  {
+    const { w, m } = mission('quill_lamp', { level: 2 });
+    teleport(w, m, m.rt.at);
+    step(w, 3);
+    assert.equal(m.rt.state, 'active');
+    assert.equal(m.rt.stageObj.obj, 'scan');
+    const rings = missionHint(w).markers.filter((k) => k.kind === 'ring');
+    assert.ok(rings.length >= 1 && rings.every((k) => k.label === 'LIGHTHOUSE' && k.word === null), JSON.stringify(rings.map((k) => [k.label, k.word])));
+    assert.ok(!tipSeen(w, m, 'obj:scan'), 'no "scans need RADAR" tip on a SHIELDS lamp');
+  }
+});

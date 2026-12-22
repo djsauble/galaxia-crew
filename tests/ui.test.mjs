@@ -329,11 +329,22 @@ test('crewControls: seats split the stations between devices (players hold seats
   assert.ok(r2.c.helm.sx === 0 && !r2.act.hail && !r2.c.weapons.fire && r2.c.weapons.ax === 1, 'the pad now aims, the keyboard flies');
 });
 
-test('crewControls: the warp map blanks helm only; a gunner on the helm arrows keeps the last aim', () => {
+test('crewControls: the warp map blanks helm, and the D-pad power cursor on the seat that flies; a gunner on the helm arrows keeps the last aim', () => {
   const pad = new I.Device('pad0', 'pad', 'pad');
   pad.lx = 1; pad.rx = 1; pad.b.y = pad.p.y = true; pad.b.rt = true; pad.rt = 1; pad.b.b = true;
   let r = I.crewControls([{ device: pad, roles: ['helm', 'weapons', 'eng'] }], null, false, true);
   assert.ok(r.c.helm.sx === 0 && !r.act.warp && r.c.weapons.fire && r.c.weapons.ax === 1 && r.c.eng.repair);
+  // the map's D-pad (70 6.6): no power moves on a captain's or a helm + engineering pad; a dedicated engineer keeps it
+  for (const k of ['up', 'right']) { pad.b[k] = pad.p[k] = true; pad.flick[k] = true; }
+  for (const roles of [['helm', 'weapons', 'eng'], ['helm', 'eng']]) {
+    r = I.crewControls([{ device: pad, roles }], null, false, true);
+    assert.ok(!(r.c.eng.up || r.c.eng.down || r.c.eng.left || r.c.eng.right), `${roles}: the map's D-pad moved power`);
+    r = I.crewControls([{ device: pad, roles }], null, false, false);
+    assert.ok(r.c.eng.up && r.c.eng.right, `${roles}: in flight the D-pad is the power cursor`);
+  }
+  r = I.crewControls([{ device: pad, roles: ['eng'] }], null, false, true);
+  assert.ok(r.c.eng.up && r.c.eng.right, 'a dedicated engineer keeps the cursor while the helm has the map');
+  for (const k of ['up', 'right']) { pad.b[k] = pad.p[k] = false; pad.flick[k] = false; }
   const kb2 = new I.Device('kb2', 'kb2', 'kb2');
   kb2.lx = -1; kb2.b.Enter = true;
   r = I.crewControls([{ device: kb2, roles: ['helm', 'weapons'] }], null, false, true);

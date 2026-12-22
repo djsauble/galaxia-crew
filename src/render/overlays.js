@@ -290,7 +290,7 @@ export class Overlays {
           if (pr > 0) this.ring(ctx, m.x, m.y, r * 0.9, OBJ, 5, null, 1, -Math.PI / 2, -Math.PI / 2 + TAU * pr);
           if (seen) {
             const up = i < 32 && this.rising[i];
-            const lbl = up ? this.dlabelPct(i, m.label || 'SCAN', pr) : m.label || 'SCAN';
+            const lbl = up ? this.dlabelPct(i, m.word || m.label || 'SCANNING', pr) : m.label || 'SCAN';
             ctx.globalAlpha = up ? 0.75 + 0.25 * Math.sin(t * 8) : 1;
             this.label(ctx, m.x, m.y, r, lbl, OBJ);
             ctx.globalAlpha = 1;
@@ -872,8 +872,11 @@ export class Overlays {
         this.labelAt(a, this.T.x, this.T.y);
         if (this.free(a, this.T.x, this.T.y, ord, i)) { a.x = this.T.x; a.y = this.T.y; placed = true; }
       }
-      // no free spot along the edge: step inward a little (keeps the objective clear of a 28u slot), else dim it
-      for (let d = 10; d <= 40 && !placed; d += 10) {
+      // no free spot along the edge: step inward a little (keeps the objective clear of a 28u slot); the objective
+      // steps on past a busy lane (a top-edge arrow clears the stack lane at about 130u, D44 puts more objectives off
+      // view), so its "VERB 2.4k" never draws over a banner or a crew message; else dim it underneath (70 3.6.2)
+      const far = a.kind === 'obj' ? 160 : 40;
+      for (let d = 10; d <= far && !placed; d += 10) {
         const x = a.x + this.inX(a.x) * d, y = a.y + this.inY(a.y) * d;
         this.labelAt(a, x, y);
         if (this.free(a, x, y, ord, i)) { a.x = x; a.y = y; placed = true; }

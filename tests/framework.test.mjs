@@ -2,7 +2,7 @@
 // and anchors, intel, the busy flag, hail deliveries, save helpers, the effective level, failure and wipe-out
 // rewinds, approach vars, props, spawn specs, carry and clear. Run: node tests/framework.test.mjs
 import { test, equal, ok, deepEqual } from './lib/harness.mjs';
-import { missionWorld } from './lib/worlds.mjs';
+import { missionWorld, missionShips, atMission } from './lib/worlds.mjs';
 import { newWorld, newGame, simStep, DT } from '../src/sim/game.js';
 import * as M from '../src/sim/missions.js';
 import * as S from '../src/sim/spawns.js';
@@ -10,6 +10,7 @@ import * as P from '../src/sim/props.js';
 import { MISSIONS, MT } from '../src/sim/missiondata.js';
 import { blankControls } from '../src/sim/crew.js';
 import { planetById } from '../src/sim/world.js';
+import { PLANETS } from '../src/sim/data.js';
 import { setRep, pledge, tierOf } from '../src/sim/campaign.js';
 import { killShip } from '../src/sim/damage.js';
 
@@ -33,6 +34,25 @@ test('a new crew\'s first board: c_delivery, nothing at heat 3, plain JSON, uniq
     ok(!/\{(hello|giver|F|E|planet|tp|dest|Es|cargo|callsign|captain|captainShort|gold|par)\}/.test(o.title + o.brief), `${o.tpl}: ${o.brief}`);
     equal(o.gold, Math.round(MISSIONS[o.tpl].gold * (1 + 0.2 * (o.level - 1))));
   }
+});
+
+test('offersFor and resolveVars read the live planet whatever they are handed: an id, the world\'s planet or a static row', () => {
+  for (const id of ['whiskeron', 'hopperion', 'grizzelda', 'vulpina', 'bambu', 'quillhaven']) {
+    const boards = ['live', 'id', 'row'].map((how) => {
+      const w = fresh('adventurers', 9);
+      return M.offersFor(w, how === 'live' ? planetById(w, id) : how === 'id' ? id : PLANETS.find((p) => p.id === id));
+    });
+    ok(boards[0].length > 0, `${id}: a board`);
+    deepEqual(boards[1], boards[0], `${id}: by id`);
+    deepEqual(boards[2], boards[0], `${id}: by the static row`);
+  }
+  const w = fresh('adventurers', 9), row = PLANETS.find((p) => p.id === 'bambu');
+  for (const id of ['c_patrol', 'c_salvage', 'men_survey']) {
+    const T = MISSIONS[id], a = S.resolveVars(w, T, row, w.rng);
+    if (a == null) continue;
+    for (const v of Object.values(a)) if (v && typeof v === 'object' && 'ox' in v) ok(Number.isFinite(v.ox) && Number.isFinite(v.oy), `${id}: a finite anchor from a static row`);
+  }
+  ok(S.safeOffset(w, { x: NaN, y: NaN, radius: 100 }, 500, 0) !== null, 'safeOffset never returns null');
 });
 
 test('boards are deterministic for a seed', () => {
@@ -365,4 +385,61 @@ test('a carried stage keeps its cast and relabels it; a cleared one sends ships 
   equal(w.c.mission, null, 'settled');
   ok(guards.filter((g) => g.alive && !g.gone).every((g) => g.team === 'N' && g.ai.mode === 'leave' && g.missionId === null));
   ok(!w.ships.some((s) => s.type === 'turret' && s.missionId === m.uid), 'turrets removed at once');
+});
+
+// 30 1.9: a notch of ease makes the friends sturdier (+25% hull), never a lower level's smaller ship or level gate.
+// Every convoy and ward of every template, at each level of its range, spawned after a tow at ease 0 and ease 1.
+const isFriendSpec = (sp) => sp && sp.team === 'P' && [].concat(sp.tag || []).some((t) => t === 'convoy' || t === 'ward');
+function friendHp(T, i, L, ease) {
+  const { w, m } = missionWorld(T.id, { seed: 5, level: L });
+  m.cp = i; m.stage = i;
+  M.missionOnRespawn(w);
+  m.ease = ease;
+  w.events.length = 0;
+  for (let k = 0; k < 120 && m.rt.state !== 'active'; k++) { atMission(w, m); simStep(w, blankControls(), DT); w.events.length = 0; w.dialog = null; }
+  const fr = missionShips(w, m).filter((s) => s.team === 'P' && (s.tags.includes('convoy') || s.tags.includes('ward')));
+  return { hp: fr.reduce((a, s) => a + s.maxHp, 0), n: fr.length, L: m.rt.L, active: m.rt.state === 'active' };
+}
+test('helping hand: one notch of ease gives every convoy and ward 25% more hull at its own level (30 1.9)', () => {
+  const bad = [];
+  let seen = 0;
+  for (const T of Object.values(MISSIONS)) {
+    const stages = T.stages.map((st, i) => ([...(st.spawn || []), ...(st.respawn || [])].some(isFriendSpec) ? i : -1)).filter((i) => i >= 0);
+    if (!stages.length) continue;
+    const [lo, hi] = T.lv || [T.level || 3, T.level || 3];
+    for (const i of stages) {
+      for (let L = Math.max(2, lo); L <= hi; L++) {
+        const a = friendHp(T, i, L, 0), b = friendHp(T, i, L, 1);
+        if (!a.active || !b.active || !a.n) { bad.push(`${T.id} stage ${i} L${L}: no friend (${a.n}/${b.n}, ${a.active}/${b.active})`); continue; }
+        seen++;
+        if (b.hp < 1.25 * a.hp - 1.01 * a.n) bad.push(`${T.id} stage ${i} L${L}: ${Math.round(a.hp)} -> ${Math.round(b.hp)} at ease 1 (L${a.L} -> L${b.L})`);
+      }
+    }
+  }
+  ok(seen >= 10, `${seen} cases`);
+  deepEqual(bad, []);
+});
+
+// After the tow (30 1.9) the mission rewinds to its checkpoint; a stage the crew had already done comes back done at
+// once and says nothing: no banner and no intro line for it, only the stage the crew was on.
+test('a tow back to the checkpoint replays a finished stage without its banner or lines', () => {
+  const { w, m } = tplWorld('c_patrol', { seed: 11, level: 2 });
+  const T = MISSIONS.c_patrol, evs = [];
+  const run = (secs, place) => { for (let k = 0, n = Math.round(secs / DT); k < n; k++) { if (place) atMission(w, m); simStep(w, blankControls(), DT); evs.push(...w.events); w.events.length = 0; w.dialog = null; } };
+  m.keep.rings = { g: 4 }; // every ring flown (sticky)
+  for (let k = 0; k < 10 && m.stage < 1; k++) run(0.5, true);
+  equal(m.stage, 1, 'on to the nibblers');
+  run(0.5, true);
+  equal(m.rt.state, 'active');
+  equal(m.cp, 0, 'the nibblers are no checkpoint');
+  evs.length = 0;
+  killShip(w, w.player, {});
+  for (let k = 0; k < 40 && m.stage !== 0; k++) run(0.25, false);
+  for (let k = 0; k < 40 && !(m.stage === 1 && m.rt.state === 'active'); k++) run(0.25, true);
+  equal(m.stage, 1); equal(m.rt.state, 'active'); equal(m.ease, 1);
+  const stages = evs.filter((e) => e.type === 'missionStage').map((e) => e.idx);
+  deepEqual(stages, [1], 'only the stage the crew was on gets its banner again');
+  const lines = evs.filter((e) => e.type === 'msg').map((e) => e.text);
+  ok(!lines.includes(T.stages[0].say.start), `the rings line is not said again: ${JSON.stringify(lines)}`);
+  ok(lines.includes(T.stages[1].say.start), 'the nibblers line is');
 });

@@ -7,9 +7,8 @@
 //   input(node, menuInput, frame) once per frame with the MERGED menu input of 90 5.3 (up down left right ok back;
 //                                 Esc already folded into back). Returns true when it called an option's act().
 //   Modes, from the node: `board` with data.offers (cards + a preview briefing that follows the cursor), `board` with
-//   data.active (one IN PROGRESS card; the options back / abandon as buttons under the briefing; active.stage is
-//   1-based, as missionHint gives it, and the plan, bonus text and shine come from frame.w.c.mission when its uid
-//   matches, read only), `brief` (the briefing
+//   data.active (one IN PROGRESS card with its plan, bonus text and shine; the options back / abandon as buttons under
+//   the briefing; active.stage is 1-based, as missionHint gives it), `brief` (the briefing
 //   in a gold frame, the brief typing on, accept / back as buttons; the cursor starts on accept; a first ok while the
 //   text types finishes it instead of accepting). Board: up/down pick a card, ok calls `offer:<i>` (disabled: deny and
 //   a shake), back calls node.back. Buttons: any direction moves, ok picks, back calls node.back; the button under the
@@ -383,7 +382,7 @@ function drawScreen(node, kit, frame) {
 
   // the list: the board's cards, the one IN PROGRESS card, or (brief) the last board with the briefed card picked
   let list, sel, focus;
-  if (mode === 'active') { list = null; focus = activeOf(d.active, frame); }
+  if (mode === 'active') { list = null; focus = d.active; }
   else if (mode === 'board') { list = offersOf(node); sel = S.sel; focus = list[sel] || null; }
   else {
     focus = d.offer || null;
@@ -439,21 +438,6 @@ function notes(kit, text, yEnd) {
 // ------------------------------------------------------------------ cards
 
 // The held mission (40 5.4): data.active.stage is 1-based (missionHint's), so the current stage's index is stage - 1.
-// data.active has no plan, bonus text or shine; they are read (never written) from the instance itself, w.c.mission
-// (90 3.7), when its uid matches. The merged copy is made once per data.active object.
-const ACTIVE = new WeakMap();
-function activeOf(a, frame) {
-  if (!a || (a.plan && a.shine)) return a;
-  const m = frame && frame.w && frame.w.c && frame.w.c.mission;
-  const live = m && m.uid === a.uid ? m : null;
-  let o = ACTIVE.get(a);
-  if (!o || o.src !== live) {
-    o = { ...a, src: live };
-    if (live) for (const k of ['plan', 'bonusText', 'shine']) if (o[k] == null && live[k] != null) o[k] = live[k];
-    ACTIVE.set(a, o);
-  }
-  return o;
-}
 const stageAt = (o) => Math.max(0, (o.stage | 0) - 1);
 
 function tagOf(o, active) {

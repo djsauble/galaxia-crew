@@ -226,15 +226,14 @@ function briefNode(pid, variant, o) {
   return node('brief', 'brief', pid, o.brief, opts, { back: 'back', mood: 'neutral', data: { offer: JSON.parse(JSON.stringify(o)) } });
 }
 // The held mission as dialogs.js boardNode builds it (40 5.4): stage is 1-based (missionHint's), goal is that stage's
-// objective; plan, bonusText and shine live on the instance (w.c.mission, 90 3.7), which LIVE stands in for.
-let LIVE = null;
+// objective; plan, bonusText, shine and legend are copied from the instance (w.c.mission, 90 3.7) into the node.
 // the held mission of the staged board: the planet's first offer with more than one stage
 const heldOffer = (pid) => { const L = OFFERS[pid] ? OFFERS[pid]() : OFFERS.hopperion(); return L.find((x) => x.plan.length > 1) || L[1]; };
 function activeNode(pid, stage = 2) {
   const o = heldOffer(pid), at = Math.min(stage, o.plan.length) - 1;
   const active = { uid: o.uid, tpl: o.tpl, title: o.title, giver: o.giver, giverPlanet: o.giverPlanet, target: o.target, gold: o.gold, bonusGold: o.bonusGold, bonus: 'open', level: o.level, story: 0,
-    stage: at + 1, stages: o.plan.length, goal: o.plan[at].text };
-  LIVE = { uid: o.uid, plan: o.plan, bonusText: o.bonusText || null, shine: o.shine || null };
+    stage: at + 1, stages: o.plan.length, goal: o.plan[at].text,
+    plan: o.plan, bonusText: o.bonusText || null, shine: o.shine || [], legend: !!o.legend };
   const opts = [
     opt('back', 'Back', { act: () => hub('back') }),
     opt('abandon', 'Abandon this mission', { sub: 'no reward, and they will trust you a little less', act: () => go(abandonNode(pid), 'abandon') }),
@@ -397,7 +396,7 @@ const fakeView = () => {
   const tier = SCREEN === 'board' && VAR === 'wary' ? 'WARY' : ['ally', 'locked', 'final', 'legend'].includes(VAR) ? 'ALLIED' : 'FRIENDLY';
   return { chips: FACTION_IDS.map((x) => ({ faction: x, tier: x === f ? tier : 'NEUTRAL' })) };
 };
-const fr = { t: 0, dt: 0, w: { c: { gold: +(q.get('gold') || 340), get mission() { return LIVE; } } }, view: null, players: null, menuOf: (d) => input.menuOf(d), sfx: (n) => { dev.sfx.push(n); if (dev.sfx.length > 50) dev.sfx.shift(); }, preview: null };
+const fr = { t: 0, dt: 0, w: { c: { gold: +(q.get('gold') || 340), mission: null } }, view: null, players: null, menuOf: (d) => input.menuOf(d), sfx: (n) => { dev.sfx.push(n); if (dev.sfx.length > 50) dev.sfx.shift(); }, preview: null };
 let last = performance.now(), realT = 0;
 function frame(now) {
   const dt = Math.max(0, Math.min(0.05, (now - last) / 1000)); last = now; realT += dt;
@@ -535,10 +534,10 @@ function runChecks() {
   };
   for (const st of [1, 2]) {
     Board.reset();
-    const live = fk({ t: 9, w: { c: { gold: 100, get mission() { return LIVE; } } } }), nd0 = activeNode('hopperion', st), T = texts(nd0, live), A0 = nd0.data.active;
+    const live = fk({ t: 9, w: { c: { gold: 100, mission: null } } }), nd0 = activeNode('hopperion', st), T = texts(nd0, live), A0 = nd0.data.active;
     ok(`active stage ${st}: a 1-based stage ${st} of ${A0.stages}`, A0.stage === st && A0.stages >= 2, JSON.stringify(A0));
     ok(`active stage ${st}: "Stage ${st} of ${A0.stages}"`, T.includes(`Stage ${st} of ${A0.stages}`), T.slice(0, 160));
-    ok(`active stage ${st}: the plan rows come from the instance`, T.includes(LIVE.plan[LIVE.plan.length - 1].text) && !T.includes('Still to come'), T.slice(0, 160));
+    ok(`active stage ${st}: the plan rows come from the node`, T.includes(A0.plan[A0.plan.length - 1].text) && !T.includes('Still to come'), T.slice(0, 160));
     ok(`active stage ${st}: the bonus row says something`, /BONUS \| [^|]*\w/.test(T), T.slice(0, 200));
   }
   // 4a'. the oath without a ship clears frame.preview (a stale ship would render under the emblem)

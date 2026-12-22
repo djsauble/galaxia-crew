@@ -1,6 +1,8 @@
-// Browser smoke: node tests/smoke/run.mjs <phase> [scenario-name-filter]
-// Serves the repo on a free port, runs the phase's scenarios through shot.mjs (headless Chrome), and fails on
+// Browser smoke: node tests/smoke/run.mjs <phase | all> [scenario-name-filter]
+// Serves the repo on a free private port, runs the phase's scenarios through shot.mjs (headless Chrome), and fails on
 // any page exception, any console error, or any check that is not true. Screenshots go to tests/smoke/out/<phase>/.
+// `all` runs every phase list once (scenarios deduplicated by name, so p5's copy of the ui.mjs runs is the only one),
+// then tests/smoke/ui.mjs's Node stage (the swap screen, the title picker and the menus router driven headless).
 // { keep: 'name', eval } stores an eval's JSON value across scenarios; { after: (kept) => bool, label } checks
 // those values in Node (it fails when a value it needs was not kept, e.g. its scenario was filtered out).
 import { spawn } from 'node:child_process';
@@ -8,20 +10,24 @@ import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { serve } from './serve.mjs';
-import { SCENARIOS } from './scenarios.mjs';
+import { SCENARIOS, allScenarios } from './scenarios.mjs';
 
 const ROOT = fileURLToPath(new URL('../..', import.meta.url));
 const SHOT = fileURLToPath(new URL('./shot.mjs', import.meta.url));
+const UI = fileURLToPath(new URL('./ui.mjs', import.meta.url));
 const phase = process.argv[2] || 'p0';
 const filter = process.argv[3];
-const list = SCENARIOS[phase];
-if (!list) { console.error(`unknown phase "${phase}" (known: ${Object.keys(SCENARIOS).join(', ')})`); process.exit(1); }
+const list = phase === 'all' ? allScenarios() : SCENARIOS[phase];
+if (!list) { console.error(`unknown phase "${phase}" (known: ${Object.keys(SCENARIOS).join(', ')}, all)`); process.exit(1); }
 const OUT = join(ROOT, 'tests/smoke/out', phase);
 mkdirSync(OUT, { recursive: true });
 
 function runShot(url, steps, size, pads) {
   const args = [SHOT, url, JSON.stringify(steps), '--size', size];
   if (pads) args.push('--pads', String(pads));
+  return runNode(args);
+}
+function runNode(args) {
   return new Promise((ok) => {
     const child = spawn(process.execPath, args, { stdio: ['ignore', 'pipe', 'pipe'] });
     let out = '';
@@ -76,6 +82,13 @@ try {
   }
 } finally {
   await server.close();
+}
+if (phase === 'all' && (!filter || 'logic'.includes(filter))) {
+  const t0 = Date.now(), { code, out } = await runNode([UI, '--logic']);
+  const ok = code === 0;
+  if (!ok) failed++;
+  console.log(`${ok ? 'ok  ' : 'FAIL'} ui.mjs --logic (${Math.round((Date.now() - t0) / 1000)} s)`);
+  for (const l of out.split('\n')) if (/^(ok|FAIL) /.test(l) || /^ {6}/.test(l)) console.log(`      ${l.trim()}`);
 }
 console.log(`\nsmoke ${phase}: ${failed ? `${failed} failed` : 'all passed'}; screenshots in ${OUT}`);
 process.exit(failed ? 1 : 0);

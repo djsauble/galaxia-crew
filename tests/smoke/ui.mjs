@@ -7,14 +7,21 @@
 //   browser  serves the repo on a private free port (serve.mjs), runs each scenario through shot.mjs (headless Chrome,
 //            fake pads), and fails on any page exception, console error or check that is not true (console warnings
 //            are listed, not failed: the main, HUD, scene and screen error arrays are the checks). Screenshots go to
-//            tests/smoke/out/ui/. Scenarios: title-Np-{720,1080} (pads join and claim stations, launch, one shared view),
-//            autoN (60 s of the autopilot: ppu, ship size, draw calls, overlaps, every layer drew, dock containment),
-//            hud-WxH (70 8.10's ultrawide and 4:3 sizes), ship-size, finale-cls3 (draw calls), hub-screens[-1080]
-//            (every planet node on its screen, Back returns), swap-routes[-1080] (flight, pause and planet routes, a
-//            take retags the dock, a hidden window over the hub), pause-warp[-1080] (How to play, warp map, Tab, rail
-//            clicks), warp-threat (the map over close hostiles), flows (idle controller
-//            toast and join, a lost controller, warp jump, losing the ship, save and quit, Continue), gallery-*,
-//            v1-migrate.
+//            tests/smoke/out/ui/. Scenarios: title-Np-{720,1080} (pads join and claim stations, launch, one shared view,
+//            the drawn owner tags), autoN (60 s of the autopilot: ppu, D44 ship size, draw calls, overlaps, every layer
+//            drew, dock containment, the drawn HUD three times), hud-WxH (70 8.10's ultrawide and 4:3 sizes), ship-size,
+//            finale-cls3 (draw calls), hub-screens[-1080] (the hail prompt, every planet node on its screen with its
+//            content, Back returns), swap-routes[-1080] (flight, pause and planet routes, a take retags the drawn dock,
+//            a hidden window over the hub), pause-warp[-1080] (How to play, warp map, Tab, rail clicks), warp-threat
+//            (the map over close hostiles), flows (idle controller toast and join, a lost controller, warp jump, losing
+//            the ship, save and quit, Continue), walk-3p (90 10.7 p5's walk with three pads: hail, tech bay buy and
+//            confirm, the board and brief, accept, launch, the shipyard, the oath held by all three), gallery-* (hulls
+//            under their caps, grey 128 +- 2), v1-migrate. Exported for `npm run smoke -- p6` (not run here): P6, the
+//            title, autopilot, screens, swap, pause and walk runs at 2560 x 1080 and 1024 x 768, and range-items (each of
+//            the 17 tech items at Mk III on the firing range: its button, its event and its sound).
+//            Drawn checks (hudCheck, screenCheck below) read the text the HUD canvas actually drew against the world's
+//            own state: the objective strip, the stage count, the marker or edge arrow, the hail prompt, the owner tags
+//            and each screen's header and content.
 // Scenario steps are shot.mjs steps plus: { check: 'expr', label } (must be true), { until: 'expr', timeout: ms, label }
 // (polls in the page until true; fails on timeout), { padTap: [i, 'a'] } (held until the game has seen it, so a slow
 // headless frame never drops a press), { keyTap: 'KeyF' } (waits until a poll has read it), { shot: 'name.png' }. The
@@ -40,6 +47,21 @@ let failed = 0;
 const say = (ok, name, extra = '') => { if (!ok) failed++; console.log(`${ok ? 'ok  ' : 'FAIL'} ${name}${extra ? ' ' + extra : ''}`); };
 
 // ======================================================================= stage 1: logic (Node)
+
+// The times ppu turned round (70 11.10), counting a turn once it has moved back more than eps from the extreme (a hold
+// at the extreme counts as still there, so the turn is when it starts back). ts and ps: times (s) and ppu.
+export function zoomTurns(ts, ps, eps = 0.02) {
+  const turns = [];
+  let dir = 0, ext = ps[0], extT = ts[0];
+  for (let i = 1; i < ps.length; i++) {
+    const p = ps[i];
+    if (dir >= 0 && p >= ext) { ext = p; extT = ts[i]; if (dir === 0 && p - ps[0] > eps) dir = 1; }
+    else if (dir <= 0 && p <= ext) { ext = p; extT = ts[i]; if (dir === 0 && ps[0] - p > eps) dir = -1; }
+    if (dir === 1 && ext - p > eps) { turns.push(extT); dir = -1; ext = p; extT = ts[i]; }
+    else if (dir === -1 && p - ext > eps) { turns.push(extT); dir = 1; ext = p; extT = ts[i]; }
+  }
+  return turns;
+}
 
 async function logic() {
   const S = await import('../../src/seats.js');
@@ -135,6 +157,9 @@ async function logic() {
     const P = [{ x: 0, y: 0 }, { x: 3000, y: 0 }, { x: 2000 * Math.cos(0.96), y: 2000 * Math.sin(0.96) }, { x: -500, y: 0 }, { x: 0, y: -4000 }];
     ok(MN.pickToward(P, 0, 1, 0) === 2, 'warp map: the nearer planet at 55 degrees beats a farther one dead ahead');
     ok(MN.pickToward(P, 0, -1, 0) === 3 && MN.pickToward(P, 0, 0, -1) === 4 && MN.pickToward(P, 0, Math.cos(2.04), Math.sin(2.04)) === -1, 'warp map: nothing outside 60 degrees');
+    // about as near (up to 30% farther): the straighter wins (pushing at a planet 16 degrees off never lands 43 degrees off)
+    const Q = [{ x: 0, y: 0 }, { x: 146 * Math.cos(-0.75), y: 146 * Math.sin(-0.75) }, { x: 157 * Math.cos(-0.28), y: 157 * Math.sin(-0.28) }];
+    ok(MN.pickToward(Q, 0, 1, 0) === 2, 'warp map: of two planets about as near, the one nearer the push wins');
     const GM = await import('../../src/sim/game.js'), IN = await import('../../src/input.js'), CORE = await import('../../src/sim/core.js');
     const ANY = new Proxy(function () {}, { get: (t, k) => (k === Symbol.toPrimitive ? () => 0 : k === 'then' ? undefined : ANY), apply: () => ANY, set: () => true });
     const w = GM.newWorld(5); GM.newGame(w, 'adventurers');
@@ -149,8 +174,41 @@ async function logic() {
       put(5000); ok(mn.warpMap(w, pl, null, 1.1) === false, 'warp map: open with the hostile gone');
       put(900); ok(mn.warpMap(w, pl, null, 1.15) === true, 'warp map: a hostile coming within 1500 wu closes it');
     }
+    // a pad's D-pad picks a planet too (a solo captain's D-pad is engineering's power cursor in flight; crewControls
+    // drops it while the map is open)
+    const w2 = GM.newWorld(11); GM.newGame(w2, 'adventurers');
+    const pad = new IN.Device('pad0', 'pad', 'Controller 1'), pl2 = { device: pad, roles: ['helm', 'weapons', 'eng'] };
+    let moved = 0;
+    for (const k of ['up', 'down', 'left', 'right']) {
+      const mn2 = new MN.Menus({ kit: ANY, ctx: ANY, W: 1280, H: 720, dpr: 1, k: 1 }, null);
+      mn2.warpMap(w2, pl2, null, 1, true);
+      const s0 = mn2.warpSel;
+      pad.b[k] = true; mn2.warpMap(w2, pl2, null, 1.05); pad.b[k] = false;
+      if (mn2.warpSel !== s0) moved++;
+    }
+    ok(moved >= 2, `warp map: the D-pad picks planets (${moved} of 4 directions moved the pick)`);
   }
-  say(problems.length === 0, 'logic: swap screen, title picker, menus router', problems.length ? '\n      ' + problems.slice(0, 10).join('\n      ') : '');
+  // --- the camera over bot fights (70 3.0, 11.10): ppu stays within 0.5 to 1.6 and never reverses direction (by more
+  // than 0.02) more than once in any 2 s (five raids flown by the ok bot, the camera at 60 fps at 1280 x 720)
+  {
+    const GM = await import('../../src/sim/game.js'), SC = await import('../../src/sim/scenarios.js'), BO = await import('../../src/sim/bots.js');
+    const MS = await import('../../src/sim/missions.js'), CM = await import('../../src/render/camera.js');
+    for (const [level, seed, cls] of [[3, 5, 1], [5, 7, 1], [2, 11, 1], [4, 3, 1], [6, 25, 2]]) {
+      const w = GM.newWorld(seed);
+      SC.buildScenario(w, { kind: 'raid', level, cls, kit: 'men', tech: 'ref' });
+      const bot = BO.makeBot('ok', seed), cam = CM.makeCamera(), ts = [], ps = [];
+      for (let i = 0; i < 45 / GM.DT && w.player.alive; i++) {
+        GM.simStep(w, BO.botControls(w, bot, GM.DT), GM.DT); w.events.length = 0;
+        if (i % 2) continue;
+        CM.updateCamera(cam, w, MS.missionHint(w), 2 * GM.DT, 1, 1280, 720);
+        ts.push(w.t); ps.push(cam.ppu);
+      }
+      const turns = zoomTurns(ts, ps), close = turns.filter((t, i) => i > 0 && t - turns[i - 1] < 2).length;
+      ok(turns.length > 0 && !close, `camera: raid L${level} seed ${seed}: ${turns.length} zoom reversals, ${close} within 2 s of the last`);
+      ok(Math.min(...ps) >= 0.5 - 1e-6 && Math.max(...ps) <= 1.6 + 1e-6, `camera: raid L${level} seed ${seed}: ppu ${Math.min(...ps).toFixed(2)} to ${Math.max(...ps).toFixed(2)}`);
+    }
+  }
+  say(problems.length === 0, 'logic: swap screen, title picker, menus router, warp map, camera', problems.length ? '\n      ' + problems.slice(0, 10).join('\n      ') : '');
 }
 
 // ======================================================================= stage 2: the browser
@@ -171,7 +229,7 @@ const keyTo = (code, cond, max = 3, gap = 400) => `(async () => { const q = ${JS
   for (let n = 0; n < ${max}; n++) { if (${cond}) return true; window.dispatchEvent(new KeyboardEvent('keydown', { code: q })); await frames(1); window.dispatchEvent(new KeyboardEvent('keyup', { code: q }));
     const t0 = performance.now(); while (performance.now() - t0 < ${gap}) { if (${cond}) return true; await new Promise((r) => setTimeout(r, 60)); } }
   return !!(${cond}); })()`;
-const SAMPLER = `(window.__smp = window.__smp || [], window.__smpT || (window.__smpT = setInterval(() => { try { const g = ${G}; if (g.mode !== 'play' || !g.world) return; const s = g.world.player, c = g.cam, f = g.scene.poolStats(), sc = g.scene; window.__smp.push({ ppu: c.ppu, px: s ? 2 * s.radius * c.pxPerUnit / (g.hud.k || 1) : 0, calls: g.stats.drawCalls, ov: g.hud.overlaps().length, alive: !!(s && s.alive), dialog: !!g.world.dialog, views: sc.ships.views.size, ships: g.world.ships.reduce((n, x) => n + (x.alive !== false && !x.gone ? 1 : 0), 0), why: c.why, domes: f.domes[0], parts: f['P+'][0] + f['P~'][0] + f['Q+ over'][0] + f['Q~'][0], bolts: f.bolts[0], arrows: g.hud.overlays.nArrows }); } catch (e) {} }, 250)), true)`;
+const SAMPLER = `(window.__smp = window.__smp || [], window.__smpT || (window.__smpT = setInterval(() => { try { const g = ${G}; if (g.mode !== 'play' || !g.world) return; const s = g.world.player, c = g.cam, f = g.scene.poolStats(), sc = g.scene; window.__smp.push({ ppu: c.ppu, want: c.want, px: s ? 2 * s.radius * c.pxPerUnit / (g.hud.k || 1) : 0, calls: g.stats.drawCalls, ov: g.hud.overlaps().length, alive: !!(s && s.alive), dialog: !!g.world.dialog, views: sc.ships.views.size, ships: g.world.ships.reduce((n, x) => n + (x.alive !== false && !x.gone ? 1 : 0), 0), why: c.why, domes: f.domes[0], parts: f['P+'][0] + f['P~'][0] + f['Q+ over'][0] + f['Q~'][0], bolts: f.bolts[0], arrows: g.hud.overlays.nArrows }); } catch (e) {} }, 250)), true)`;
 // The layers all drew over the run: every sim ship has a view, the planets, sun, belt and sky are built, shield domes and
 // particles were seen, the dock has its three panels and the overlays queued edge arrows.
 const DRAWN = { check: `(() => { const S = window.__smp, sc = ${G}.scene, w = ${W}, d = ${G}.hud.dock; const max = (k) => Math.max(...S.map((s) => s[k])); return S.length > 20 && S.every((s) => s.views >= s.ships) && sc.bodies.planets.size === w.planets.length && !!sc.bodies.sun && (!w.asteroids || !w.asteroids.length || !!sc.bodies.rocks) && !!sc.sky && max('domes') > 0 && max('parts') > 0 && max('arrows') > 0 && d.helm.w > 0 && d.weapons.w > 0 && d.eng.w > 0; })()`, label: 'ships, planets, sun, sky, shield domes, particles, the dock and edge arrows all drew' };
@@ -180,11 +238,199 @@ const NO_ERRORS = { check: `${G}.errors.length === 0 && ${G}.hud.errors.length =
 // 70 11.4 plus dock containment: for 3 s every piece the dock draws must stay inside its own panel (hudkit's probe).
 const DOCK_PROBE = { check: `new Promise((res) => { const hud = ${G}.hud, d = hud.dockView, bad = []; let seen = 0; hud.kit.probe = (x, y, w, h) => { const z = d.zone; if (!z) return; seen++; if (x < z.x - 1 || y < z.y - 1 || x + w > z.x + z.w + 1 || y + h > z.y + z.h + 1) bad.push(1); }; setTimeout(() => { hud.kit.probe = null; res(seen > 50 && bad.length === 0); }, 3000); })`, label: 'every dock piece stays inside its panel (3 s)' };
 const errorsEval = { eval: `({ main: ${G}.errors, hud: ${G}.hud.errors, scene: ${G}.scene.errors })` };
+// A scenario name's size suffix: none at 1280 x 720, '-1080' at 1920 x 1080, else '-WxH' (70 8.10's other sizes).
+const sfxOf = (size) => (size === '1280x720' ? '' : size === '1920x1080' ? '-1080' : `-${size}`);
 const inPlay = (n) => ({ until: `${G}.mode === 'play' && ${G}.roleCardsT <= 0 && ${G}.players.length === ${n}`, timeout: 40000, label: `in flight with ${n} player${n > 1 ? 's' : ''}` });
+
+// ======================================================================= what the player SEES
+// The checks below read what was drawn, not only the state behind it (the lesson of the HUD that said "No mission"
+// during missions while every state check passed). installSee() runs in the page once: it records every fillText on
+// the HUD canvas (text and CSS-px position) and a snapshot of what that frame was drawn from. Then:
+//   __see.hud()    the next hud.draw: { txt, hint, canHail, near, alive, owner, objArrow, pointInView, board, rects, dock }
+//   __see.frame()  one whole frame from that hud.draw to the next (the HUD, then the planet screens on top): { txt, node, sel }
+// hudSeen(opts) and screenSeen(opts) check a record in the page and return true, or throw with every reason (the runners
+// print the reason with the check's label).
+function installSee() {
+  if (window.__see) return true;
+  const G = window.__game;
+  if (!G || !G.hud || !G.hud.ctx) return false;
+  const hud = G.hud, ctx = hud.ctx, fill = ctx.fillText, draw = hud.draw;
+  let hudRec = null, frameRec = null, hudWant = null, frameWant = null;
+  ctx.fillText = function (s, x, y, mw) {
+    if (hudRec || frameRec) {
+      const m = this.getTransform(), d = hud.dpr || 1, t = { s: String(s), x: (m.a * x + m.c * y + m.e) / d, y: (m.b * x + m.d * y + m.f) / d };
+      if (hudRec) hudRec.txt.push(t);
+      if (frameRec) frameRec.txt.push(t);
+    }
+    return mw === undefined ? fill.call(this, s, x, y) : fill.call(this, s, x, y, mw);
+  };
+  const box = (r) => ({ x: r.x, y: r.y, w: r.w, h: r.h });
+  // what the overlays drew for the objective this frame (u): rings of the markers pass and the protect rings, and the
+  // target brackets; markersOk: the markers pass ran to its end
+  const o = hud.overlays, ring = o.ring, brackets = o.brackets, markers = o.markers, protect = o.protectRings;
+  const Pm = { x: 0, y: 0, ok: false }, Pr = { x: 0, y: 0, ok: false };
+  let marks = null, inMark = false, markersOk = false;
+  o.markers = function (...a) { inMark = true; try { const v = markers.apply(this, a); markersOk = true; return v; } finally { inMark = false; } };
+  o.protectRings = function (...a) { inMark = true; try { return protect.apply(this, a); } finally { inMark = false; } };
+  o.ring = function (cx, x, y, rr, ...rest) {
+    if (marks && inMark) { this.pr(x, y, 0, Pm); this.pr(x + rr, y, 0, Pr); if (Pm.ok) marks.push({ k: 'ring', x: Pm.x, y: Pm.y, r: Math.hypot(Pr.x - Pm.x, Pr.y - Pm.y) }); }
+    return ring.call(this, cx, x, y, rr, ...rest);
+  };
+  o.brackets = function (cx, x, y, rr, col) { if (marks) marks.push({ k: 'brackets', x, y, r: rr }); return brackets.call(this, cx, x, y, rr, col); };
+  const nodeOf = (n) => (n ? { id: n.id, kind: n.kind, title: n.title, options: (n.options || []).map((o) => ({ key: o.key, label: o.label, disabled: !!o.disabled })), data: JSON.parse(JSON.stringify(n.data || {})) } : null);
+  hud.draw = function (fr) {
+    const w = fr && fr.w;
+    if (frameRec) { const r = frameRec; frameRec = null; r.done(r); }
+    if (frameWant) {
+      const n = w && w.dialog;
+      frameRec = { txt: [], frame: G.frame, node: nodeOf(n), sel: n && G.menus.sel ? G.menus.sel.get(n.id || n.kind) : null, done: frameWant };
+      frameWant = null;
+    }
+    let r = null, h = null;
+    if (hudWant) {
+      // the truth comes from the world, not from the frame main.js handed the HUD (a frame field that never got set
+      // once showed "No mission" during missions and no hail prompt, and every state check still passed)
+      const m = w && w.c && w.c.mission, s = w && w.player;
+      h = m && m.rt ? m.rt.hint : null;
+      r = hudRec = { txt: [], frame: G.frame, done: hudWant, alive: !!(s && s.alive), owner: { ...G.crew.owner },
+        hint: h ? { text: h.text, stage: h.stage, stages: h.stages, verb: h.verb, point: h.point ? { x: h.point.x, y: h.point.y } : null } : null,
+        canHail: !!(w && w.nearPlanet && !w.hostilesNear && s && s.alive && !w.dialog), near: w && w.nearPlanet ? w.nearPlanet.name : null,
+        dialog: w && w.dialog ? w.dialog.id : null };
+      hudWant = null;
+    }
+    const e0 = hud._errN | 0;
+    if (r) { marks = []; markersOk = false; }
+    try { return draw.call(this, fr); } finally {
+      if (r) {
+        hudRec = null;
+        r.objArrow = (o.count && o.count.obj) | 0; r.board = !!o.board; r.pointInView = false;
+        r.arrows = []; r.obj = null;
+        for (let i = 0; i < o.nArrows; i++) {
+          const a = o.arrows[i];
+          r.arrows.push(`${a.kind}:${a.label}:${a.alpha}`);
+          if (a.kind === 'obj') r.obj = { label: a.label, alpha: a.alpha, lx: a.lx, ly: a.ly, tw: a.tw };
+        }
+        r.blocks = (hud.blocks || []).map(box);
+        r.errors = hud.errors.slice(-3); r.errNew = (hud._errN | 0) - e0;
+        r.marks = marks; r.markersOk = markersOk; marks = null;
+        if (r.hint && r.hint.point && r.alive) {
+          const P = { x: 0, y: 0, ok: false }; o.pr(r.hint.point.x, r.hint.point.y, 0, P); r.pointInView = o.inView(P, -10); r.P = { x: Math.round(P.x), y: Math.round(P.y), ok: P.ok };
+          // what the sim puts at the objective point (in view): its markers, its tagged targets and marks, its protected ships
+          const Q = { x: 0, y: 0, ok: false }, near = (x, y) => Math.hypot(x - P.x, y - P.y) <= 60;
+          r.want = [];
+          if (r.pointInView) {
+            for (const mk of h.markers || []) {
+              if (!mk || !Number.isFinite(mk.x) || !Number.isFinite(mk.y) || mk.kind === 'incoming' || mk.kind === 'mine') continue;
+              o.pr(mk.x, mk.y, 0, Q); if (Q.ok && near(Q.x, Q.y)) r.want.push(mk.kind);
+            }
+            const objN = Number.isFinite(h.objN) ? h.objN : (h.targets || []).length;
+            for (const id of [...(h.targets || []).slice(0, objN), ...(h.marks || []), ...(h.protect || [])]) {
+              const sh = w.byId && w.byId.get(id);
+              if (sh && sh.alive && !sh.gone) { o.pr(sh.x, sh.y, 0, Q); if (Q.ok && near(Q.x, Q.y)) r.want.push('ship'); }
+            }
+          }
+        }
+        r.rects = { top: box(hud.rects.top), prompt: box(hud.rects.prompt) };
+        r.dock = { helm: box(hud.dock.helm), weapons: box(hud.dock.weapons), eng: box(hud.dock.eng) };
+        r.done(r);
+      }
+    }
+  };
+  const wait = (set, ms) => new Promise((res) => { const t = setTimeout(() => res(null), ms); set((r) => { clearTimeout(t); res(r); }); });
+  window.__see = { hud: (ms = 10000) => wait((f) => { hudWant = f; }, ms), frame: (ms = 10000) => wait((f) => { frameWant = f; }, ms) };
+  return true;
+}
+
+// One HUD frame against 70 3.2, 3.14 and 3.3: the objective strip shows the hint's text (or its fitted prefix) and the
+// stage count, or the no-mission line; the objective is in view (its marker or brackets) or has its edge arrow with the
+// verb; the prompt lane shows "hail <planet>" exactly when a hail would work (BOARDING wins while boarding); each dock
+// panel carries its owner's seat tag. opts: { mission: a mission must be held, hail: the hail prompt must show }.
+async function hudSeen(opts) {
+  const r = await window.__see.hud();
+  if (!r) throw new Error('no HUD frame was drawn');
+  const T = r.txt, bad = [];
+  const inR = (t, R, pad) => t.x >= R.x - pad && t.x <= R.x + R.w + pad && t.y >= R.y - pad && t.y <= R.y + R.h + pad;
+  const shows = (L, want) => L.some((t) => t.s === want || (t.s.length > 1 && t.s.endsWith('…') && want.startsWith(t.s.slice(0, -1))));
+  const top = T.filter((t) => inR(t, r.rects.top, 2));
+  if (r.hint) {
+    if (r.hint.text && !shows(top, r.hint.text)) bad.push(`the strip does not show the hint "${r.hint.text}"`);
+    if (r.hint.stages > 0 && !top.some((t) => t.s === `${r.hint.stage}/${r.hint.stages}`)) bad.push(`no stage count ${r.hint.stage}/${r.hint.stages}`);
+    // in view: whatever the sim puts at the point (a marker, a tagged ship, a protected one) was drawn there (a ring or
+    // brackets within 60u), and the markers pass ran to its end. Off view: the objective edge arrow, with its "VERB 2.4k"
+    // label clear of every busy block and lane (70 3.6.2, 8 rule 4), or with no free spot on the frame dimmed underneath
+    // without a label
+    if (r.alive && r.hint.point && r.pointInView) {
+      if (!r.markersOk) bad.push(`the markers pass did not finish (errors ${JSON.stringify(r.errors)})`);
+      else if (r.want.length && !r.marks.some((q) => Math.hypot(q.x - r.P.x, q.y - r.P.y) <= 60 + q.r)) bad.push(`the objective is in view at ${JSON.stringify(r.P)} (${r.want.join(', ')}) with nothing drawn on it (${JSON.stringify(r.marks.slice(0, 6).map((q) => [q.k, Math.round(q.x), Math.round(q.y)]))})`);
+    }
+    if (r.alive && r.hint.point && !r.pointInView && !(r.objArrow > 0 && r.obj)) bad.push(`the objective is off view with no edge arrow (at ${JSON.stringify(r.P)}; arrows ${r.arrows.join(' ')}; errors ${JSON.stringify(r.errors)})`);
+    if (r.obj && r.obj.alpha === 1 && !r.obj.label) bad.push(`the objective arrow lost its label (${JSON.stringify(r.obj)})`);
+    if (r.obj && r.obj.alpha !== 1 && (r.obj.label || r.obj.alpha < 0.5 - 1e-6)) bad.push(`a dimmed objective arrow is not the 50% one underneath (${JSON.stringify(r.obj)})`);
+    if (r.obj && r.obj.label) {
+      const L = { x: r.obj.lx - r.obj.tw / 2, y: r.obj.ly - 9, w: r.obj.tw, h: 18 };
+      const hit = r.blocks.find((b) => L.x < b.x + b.w && L.x + L.w > b.x && L.y < b.y + b.h && L.y + L.h > b.y);
+      if (hit) bad.push(`the objective arrow's label "${r.obj.label}" at ${Math.round(r.obj.lx)},${Math.round(r.obj.ly)} sits in a busy block ${JSON.stringify(hit)}`);
+    }
+    if (r.obj && r.obj.label && !T.some((t) => t.s === r.obj.label)) bad.push(`the objective arrow's label "${r.obj.label}" was not drawn`);
+    if (r.obj && r.obj.label && !r.obj.label.startsWith(`${r.hint.verb || 'GO'} `)) bad.push(`the objective arrow reads "${r.obj.label}", not the verb ${r.hint.verb}`);
+  } else if (!top.some((t) => t.s.startsWith('No mission'))) bad.push('no mission held and no "No mission" line');
+  if (r.errNew > 0) bad.push(`the HUD logged ${r.errNew} draw error${r.errNew > 1 ? 's' : ''} in this frame (${JSON.stringify(r.errors)})`);
+  if (opts.mission && !r.hint) bad.push('no mission is held');
+  const pl = T.filter((t) => inR(t, r.rects.prompt, 40)).map((t) => t.s).join('');
+  const hailShown = /hail/.test(pl) && !!r.near && pl.includes(r.near.split(' ')[0]);
+  if (r.alive && r.board) { if (!pl.startsWith('BOARDING')) bad.push(`boarding without its prompt (${JSON.stringify(pl)})`); }
+  else if (r.alive && r.canHail && !hailShown) bad.push(`no hail prompt near ${r.near} (${JSON.stringify(pl)})`);
+  else if (!r.canHail && /to hail|Ready to hail/.test(pl)) bad.push(`a hail prompt while a hail would not work (${JSON.stringify(pl)})`);
+  if (opts.hail && !(r.canHail && hailShown)) bad.push(`expected the hail prompt (canHail ${r.canHail}, near ${r.near}, dialog ${r.dialog})`);
+  for (const role of ['helm', 'weapons', 'eng']) {
+    const tag = `P${r.owner[role] + 1}`;
+    if (!T.some((t) => t.s === tag && inR(t, r.dock[role], 2))) bad.push(`the ${role} panel does not show its owner ${tag}`);
+  }
+  if (bad.length) throw new Error(bad.join('; '));
+  return true;
+}
+
+// One whole frame with a planet screen open: the screen drew its header and the node's content (90 7.2, 70 §4 to §6).
+// opts: { id: the node that must be open }.
+async function screenSeen(opts) {
+  const r = await window.__see.frame();
+  if (!r) throw new Error('no frame was drawn');
+  const n = r.node;
+  if (!n) throw new Error('no planet screen is open');
+  if (opts.id && n.id !== opts.id) throw new Error(`the open node is ${n.id}, not ${opts.id}`);
+  const T = r.txt, d = n.data || {}, bad = [];
+  const shows = (want) => T.some((t) => t.s === want || (t.s.length > 1 && t.s.endsWith('…') && want.startsWith(t.s.slice(0, -1))));
+  const need = (s, what) => { if (s && !shows(String(s))) bad.push(`${what} "${s}"`); };
+  const labels = (skip) => { for (const o of n.options) if (!skip.includes(o.key)) need(o.label, `the ${o.key} button`); };
+  switch (n.kind) {
+    case 'tech': need('TECH BAY', 'header'); for (const l of d.lines || []) if (!(l.cells || []).some((c) => shows(c.name))) bad.push(`no item of the ${l.line} line`); break;
+    case 'refit': need('REFIT', 'header'); labels(['back']); break;
+    case 'yard': need('SHIPYARD', 'header'); for (const e of [...(d.sale || []), ...(d.hangar || [])].slice(0, 3)) need(e.name, 'hull'); break;
+    case 'board': need('MISSIONS', 'header'); if (d.active) need('IN PROGRESS', 'the held mission card'); else for (const o of (d.offers || []).slice(0, 4)) need(o.title, 'offer'); break;
+    case 'brief': need('MISSIONS', 'header'); need('THE PLAN', 'the plan'); need(d.offer && d.offer.title, 'offer'); labels([]); break;
+    case 'confirm': need(n.title, 'title'); labels([]); break;
+    case 'pledge': if (n.id === 'pledge1') need('ALL HANDS:', 'the all-hands hold'); else labels(['back']); break;
+    default: { // the talk renderer shows a window of rows around the cursor: the cursor's row and at least four rows
+      const sel = n.options[Math.max(0, Math.min(n.options.length - 1, r.sel | 0))];
+      if (sel && sel.key !== 'crew') need(sel.label, 'the row under the cursor');
+      const seen = n.options.filter((o) => o.key === 'crew' || shows(o.label)).length;
+      if (seen < Math.min(4, n.options.length)) bad.push(`only ${seen} of ${n.options.length} rows drawn`);
+    }
+  }
+  if (bad.length) throw new Error(`${n.id}: ${bad.join('; ')}`);
+  return true;
+}
+
+export const SEE = { eval: `(${installSee.toString()})()` };
+// A check step that the HUD drew what the hint, the hail rule and the seats say (installs the recorder first).
+export const hudCheck = (label = 'the HUD shows the objective, the stage count, the way there, the hail rule and the owner tags', opts = {}) =>
+  ({ check: `(async () => { (${installSee.toString()})(); return await (${hudSeen.toString()})(${JSON.stringify(opts)}); })()`, label });
+export const screenCheck = (id, label = `the ${id} screen drew its header and content`) =>
+  ({ check: `(async () => { (${installSee.toString()})(); return await (${screenSeen.toString()})(${JSON.stringify({ id })}); })()`, label });
 
 // --- title: pads join; each claims a station with its own controller; launch into one shared view
 function titlePads(n, size) {
-  const tag = size === '1920x1080' ? '1080' : '720';
+  const tag = size === '1920x1080' ? '1080' : size === '1280x720' ? '720' : size, helm = n === 3 ? 1 : 0;
   const steps = [
     { until: `${G} && ${G}.mode === 'title' && !!${G}.titleNode`, label: 'the title is up' },
   ];
@@ -211,8 +457,13 @@ function titlePads(n, size) {
     inPlay(n),
     { check: `JSON.stringify(${G}.crew.owner) === ${JSON.stringify(JSON.stringify(n === 1 ? { helm: 0, weapons: 0, eng: 0 } : n === 2 ? { helm: 0, weapons: 1, eng: 1 } : { helm: 1, weapons: 2, eng: 0 }))}`, label: 'the claimed line-up launched' },
     { check: `${G}.players.every((p) => p.roles.join() === ['helm', 'weapons', 'eng'].filter((r) => ${G}.crew.owner[r] === p.seat).join())`, label: 'roles derived from the seats' },
+    hudCheck('drawn: each dock panel shows its claimed owner, the no-mission line, the hail prompt at the home planet'),
+    { until: `!!localStorage.getItem('galaxia-crew-save-v2')`, timeout: 5000, label: 'the launch saved under the v2 key' },
     { eval: SAMPLER },
-    { stick: [0, 'l', 0, -1] }, { padDown: [0, 'rt'] }, { wait: 1500 }, { padUp: [0, 'rt'] }, { stick: [0, 'l', 0, 0] },
+    // the helm's own pad flies (P2 in the three-pad line-up, P1 otherwise)
+    { stick: [helm, 'l', 0, -1] }, { padDown: [helm, 'rt'] },
+    { until: `Math.hypot(${W}.player.vx, ${W}.player.vy) > 5`, timeout: 5000, label: `the helm's pad (P${helm + 1}) flies the ship` },
+    { wait: 1000 }, { padUp: [helm, 'rt'] }, { stick: [helm, 'l', 0, 0] },
     { wait: 1000 },
     { check: `${G}.hud.overlaps().length === 0`, label: 'no reserved HUD rectangles overlap (70 11.4)' },
     { check: `${G}.cam.ppu >= 0.5 && ${G}.cam.ppu <= 1.6`, label: 'camera ppu within 0.5 to 1.6' },
@@ -225,18 +476,22 @@ function titlePads(n, size) {
 
 // --- ?auto=N for 60 s: the autopilot flies; ships, world, effects, HUD, dock, overlays all draw
 function autoRun(n, size = '1280x720', secs = 60) {
-  const tag = size === '1920x1080' ? '-1080' : '';
+  const tag = sfxOf(size);
   return {
     name: `auto${n}${tag}`, url: `?auto=${n}&seed=5`, size,
     steps: [
       inPlay(n),
       { eval: SAMPLER },
+      hudCheck('drawn (first look): the strip, the way there, the hail rule and the owner tags'),
       { wait: secs * 500 },
+      hudCheck('drawn (half way): the strip, the way there, the hail rule and the owner tags'),
       { shot: `auto${n}${tag}-mid.png` },
       { wait: secs * 500 },
+      hudCheck('drawn (at the end): the strip, the way there, the hail rule and the owner tags'),
       { eval: `(() => { const S = window.__smp, p = S.map((s) => s.ppu).sort((a, b) => a - b), px = S.filter((s) => !s.dialog).map((s) => s.px).sort((a, b) => a - b); return { t: Math.round(${W}.c.time), samples: S.length, ppuMin: p[0], ppuMed: p[p.length >> 1], ppuMax: p[p.length - 1], shipPxMed: px[px.length >> 1], callsMax: Math.max(...S.map((s) => s.calls)), overlaps: S.filter((s) => s.ov).length, fps: Math.round(${G}.stats.fps) }; })()` },
       { check: `${W}.c.time > ${secs / 3}`, label: `the sim ran (over ${secs / 3} s of game time; the bot docks and shops too)` },
       { check: `window.__smp.length > 20 && window.__smp.every((s) => s.ppu >= 0.5 - 1e-6 && s.ppu <= 1.6 + 1e-6)`, label: 'ppu stayed within 0.5 to 1.6' },
+      ...shipLarge(50),
       { check: `window.__smp.every((s) => s.ov === 0)`, label: 'no reserved HUD rectangles overlapped' },
       { check: `window.__smp.every((s) => s.calls < 100)`, label: 'under 100 draw calls' },
       { check: `${W}.ships.length > 0 && ${G}.scene.ships && ${G}.scene.fx && ${G}.stats.drawCalls > 6`, label: 'ships, world and effects are drawn' },
@@ -264,17 +519,45 @@ const hudSize = (size, n) => ({
 });
 
 // --- the crew's ship is clearly larger than v1 (v1: about 30 to 40 px across at 1280 x 720), measured in flight (not
-// under a planet menu) at the camera's resting zoom (cruise or calm: cam.why '', nothing framed), over at least 40
-// samples (10 s) of the autopilot's play. Fights and objective framing zoom out by design (70 3.0: a point or an escort
-// holds 0.7 to 0.8), so the whole-run median depends on the mission the bot flies: it is reported, not checked.
+// under a planet menu) over the autopilot's play (D44): the whole run's median, and at the camera's resting zoom (cruise
+// or calm: cam.why '', nothing framed). Only a fight zooms out past cruise; objective and escort framing never does.
 const SHIP_PX = (rest) => `window.__smp.filter((s) => s.alive && !s.dialog${rest ? " && s.why === ''" : ''}).map((s) => s.px).sort((a, b) => a - b)`;
+// D44 over a sampled run: the median ship size in flight (HUD units = CSS px at 1280 x 720) and objective framing at cruise
+const shipLarge = (minPx) => [
+  { check: `(() => { const px = ${SHIP_PX(false)}; return px.length >= 20 && px[px.length >> 1] >= ${minPx}; })()`, label: `D44: the median ship size in flight is at least ${minPx} px (v1: about 35)` },
+  { check: `(async () => { const { CAM } = await import(location.origin + '/src/render/camera.js'); return window.__smp.every((s) => !['point', 'protect', 'avoid'].includes(s.why) || s.want >= CAM.OBJ_MIN - 1e-6) && CAM.OBJ_MIN >= CAM.CRUISE - 1e-9 && CAM.PROTECT_MIN >= CAM.CRUISE - 1e-9; })()`, label: 'D44: objective and escort framing never zoom out past cruise' },
+];
 const SHIP_SIZE = {
   name: 'ship-size', url: '?auto=1&seed=7', size: '1280x720',
   steps: [
     inPlay(1), { eval: SAMPLER }, { wait: 30000 },
     { until: `${SHIP_PX(true)}.length >= 40`, timeout: 150000, label: '40 in-flight samples at the resting zoom' },
     { eval: `(() => { const px = ${SHIP_PX(false)}, rp = ${SHIP_PX(true)}, why = {}; for (const s of window.__smp) why[s.why || 'rest'] = (why[s.why || 'rest'] || 0) + 1; return { n: px.length, p25: px[px.length >> 2], med: px[px.length >> 1], p75: px[(px.length * 3) >> 2], restN: rp.length, restMed: rp[rp.length >> 1], why, r: ${W}.player.radius }; })()` },
-    { check: `(() => { const px = ${SHIP_PX(true)}; return px.length >= 40 && px[px.length >> 1] >= 45; })()`, label: 'median ship size at the resting zoom at least 45 px (v1: 30 to 40)' },
+    { check: `(() => { const px = ${SHIP_PX(true)}; return px.length >= 40 && px[px.length >> 1] >= 60; })()`, label: 'median ship size at the resting zoom at least 60 px (v1: 30 to 40)' },
+    ...shipLarge(50),
+  ],
+};
+
+// --- 70 11.10 in the browser: over a bot fight ppu stays within 0.5 to 1.6 and never reverses direction (by more than
+// 0.02) more than once in any 2 s, on the camera's own clock (the dt main.js hands cam.update). A snap (a warp, the tow,
+// a new ship or world, a jump past CAM.JUMP) is a cut, not a zoom: the record starts a new stretch there.
+const CAM_REC = `(window.__ppu = [], (() => { const c = ${G}.cam, u = c.update; let t = 0; c.update = function (w, h, dt, ...r) {
+  const s = w && w.player, snap = !!(this.snapNext || w !== this.world || s !== this.ship || (s && Math.hypot(s.x - this.lastX, s.y - this.lastY) > 1500));
+  const v = u.call(this, w, h, dt, ...r); t += dt || 0; if (s && s.alive !== false) window.__ppu.push([t, this.ppu, snap ? 1 : 0]); return v; }; })(), true)`;
+const CAM_TURNS = `(() => { const zoomTurns = ${zoomTurns.toString()}; const P = window.__ppu, parts = [[]];
+  for (const x of P) { if (x[2] && parts.at(-1).length) parts.push([]); parts.at(-1).push(x); }
+  let turns = 0, close = 0;
+  for (const S of parts) { if (S.length < 2) continue; const T = zoomTurns(S.map((x) => x[0]), S.map((x) => x[1])); turns += T.length; close += T.filter((t, i) => i > 0 && t - T[i - 1] < 2).length; }
+  return { frames: P.length, secs: Math.round(P.at(-1)[0]), cuts: parts.length - 1, turns, close, lo: Math.min(...P.map((x) => x[1])), hi: Math.max(...P.map((x) => x[1])) }; })()`;
+const CAM_PUMP = {
+  name: 'cam-pump', url: '?scenario=raid&level=3&auto=1&seed=5', size: '1280x720',
+  steps: [
+    inPlay(1), { eval: CAM_REC }, { wait: 30000 },
+    { eval: CAM_TURNS },
+    { check: `(() => { const r = ${CAM_TURNS}; return r.frames > 200 && r.turns > 0 && r.close === 0; })()`, label: '70 11.10: ppu never reverses direction more than once in any 2 s of a bot fight' },
+    { check: `(() => { const r = ${CAM_TURNS}; return r.lo >= 0.5 - 1e-6 && r.hi <= 1.6 + 1e-6; })()`, label: 'ppu stayed within 0.5 to 1.6 through the fight' },
+    NO_ERRORS,
+    { shot: 'cam-pump.png' },
   ],
 };
 
@@ -301,31 +584,35 @@ function openNode(key, id, screen, shot) {
     { wait: 900 },
     { eval: ROUTE },
     { check: `(async () => { const M = await import(location.origin + '/src/ui/menus.js'); const n = ${W}.dialog, S = M.screenFor(n); return ${screen === 'talk' ? '!S' : `S === M.SCREENS[${['techbay', 'shipyard', 'board', 'pledge'].indexOf(screen)}] && M.richReady(n)`}; })()`, label: `${id} is drawn by ${screen}` },
+    screenCheck(id),
     { shot },
   ];
 }
+// Space joins the keyboard, Space again readies it and the crew of one launches. Each press repeats until the game has
+// acted on it (a loaded machine's slow frames can let one tap fall into the join's release guard).
 const kbCaptain = [
   { until: `${G} && ${G}.mode === 'title' && !!${G}.titleNode`, label: 'the title is up' },
-  { keyTap: 'Space' }, { until: `${G}.players.length === 1`, label: 'kb1 joins' },
-  { keyTap: 'Space' }, inPlay(1),
+  { check: keyTo('Space', `${G}.players.length === 1`, 3, 1500), label: 'kb1 joins with Space' },
+  { check: keyTo('Space', `${G}.mode === 'play'`, 4, 2500), label: 'Space readies the keyboard and the crew launches' }, inPlay(1),
 ];
-const hubScreens = (size = '1280x720') => { const sfx = size === '1280x720' ? '' : '-1080', sh = (f) => f.replace('.png', `${sfx}.png`); return {
+const hubScreens = (size = '1280x720') => { const sfx = sfxOf(size), sh = (f) => f.replace('.png', `${sfx}.png`); return {
   name: `hub-screens${sfx}`, url: '?seed=5', size,
   steps: [
     ...kbCaptain,
     { until: `!!${W}.nearPlanet && !${W}.hostilesNear`, timeout: 20000, label: 'parked in hail range' },
+    hudCheck('drawn: the hail prompt names the planet in range (and the strip, the owner tags)', { hail: true }),
     { keyTap: 'KeyF' }, { until: `${W}.dialog && ${W}.dialog.id === 'hub'`, timeout: 8000, label: 'F hails: the hub opens' },
-    { wait: 900 }, { shot: sh('hub.png') },
+    { wait: 900 }, screenCheck('hub'), { shot: sh('hub.png') },
     { eval: `(${W}.c.gold = 3000, ${W}.dialog.options.map((o) => o.key))` }, // enough gold that every buy opens its confirm
     ...openNode('missions', 'board', 'board', sh('board.png')),
     act('offer:0'), { until: `${W}.dialog && ${W}.dialog.id === 'brief'`, timeout: 6000, label: 'an offer opens the brief' },
-    { wait: 900 }, { eval: ROUTE }, { shot: sh('brief.png') },
+    { wait: 900 }, { eval: ROUTE }, screenCheck('brief'), { shot: sh('brief.png') },
     ...backTo('board'), ...backTo('hub'),
     ...openNode('stores', 'stores', 'talk', sh('stores.png')), ...backTo('hub'),
     ...openNode('tech', 'tech', 'techbay', sh('tech.png')),
     { check: `!!${G}.preview && !!${G}.preview.opts && ${G}.preview.opts.hull`, label: 'the tech bay shows the 3D preview' },
     act('buy:gun'), { until: `${W}.dialog && ${W}.dialog.id === 'techConfirm'`, timeout: 6000, label: 'a buy opens its confirm' },
-    { wait: 900 }, { eval: ROUTE }, { shot: sh('tech-confirm.png') },
+    { wait: 900 }, { eval: ROUTE }, screenCheck('techConfirm'), { shot: sh('tech-confirm.png') },
     ...backTo('tech'), ...backTo('hub'),
     ...openNode('service', 'service', 'talk', sh('service.png')), ...backTo('hub'),
     ...openNode('allegiance', 'allegiance', 'talk', sh('allegiance.png')), ...backTo('hub'),
@@ -347,7 +634,7 @@ const hubScreens = (size = '1280x720') => { const sfx = size === '1280x720' ? ''
 }; };
 
 // --- the swap screen from the dock button, the pause menu and the planet menu; a take swaps two tags
-const swapRoutes = (size = '1280x720') => { const sfx = size === '1280x720' ? '' : '-1080', sh = (f) => f.replace('.png', `${sfx}.png`); return {
+const swapRoutes = (size = '1280x720') => { const sfx = sfxOf(size), sh = (f) => f.replace('.png', `${sfx}.png`); return {
   name: `swap-routes${sfx}`, url: '?seed=5', size, pads: 2,
   steps: [
     { until: `${G} && ${G}.mode === 'title' && !!${G}.titleNode`, label: 'the title is up' },
@@ -359,6 +646,7 @@ const swapRoutes = (size = '1280x720') => { const sfx = size === '1280x720' ? ''
     { check: padTo(1, 'left', `${CUR('swapNode', 1)}.row === 0 && ${CUR('swapNode', 1)}.col === 0`), label: 'P2 moves its cursor to HELM' }, { padTap: [1, 'a'] },
     { until: `${G}.crew.owner.helm === 1`, label: 'P2 takes HELM' },
     { until: `${G}.hud.dockView.own.helm === 1 && ${G}.hud.dockView.tagT.helm > 0`, timeout: 4000, label: "the dock retags: its HELM tag shows P2 and flashes" },
+    hudCheck('drawn: the dock panels show the new owners (P2 on HELM)'),
     { shot: sh('swap-take.png') },
     { padTap: [1, 'start'] }, { until: `!${G}.crewOpen`, label: 'Start closes it' },
     { until: `${G}.roleCardsT > 0`, timeout: 4000, label: 'role cards after a changed line-up' },
@@ -400,12 +688,20 @@ const swapRoutes = (size = '1280x720') => { const sfx = size === '1280x720' ? ''
 const railClick = (name) => `(async () => { const hud = ${G}.hud, r = hud.dockView.hot[${JSON.stringify(name)}], k = hud.k; if (!r || !(r.w > 0)) return false; const x = (r.x + r.w / 2) * k, y = (r.y + r.h / 2) * k, cv = document.getElementById('hud'); const f0 = ${G}.frame; cv.dispatchEvent(new MouseEvent('mousedown', { button: 0, clientX: x, clientY: y, bubbles: true })); await new Promise((res) => { const g = () => (${G}.frame > f0 + 1 ? res() : setTimeout(g, 30)); g(); }); window.dispatchEvent(new MouseEvent('mouseup', { button: 0, clientX: x, clientY: y })); return hud.hit(x, y) === ${JSON.stringify(name)}; })()`;
 
 // --- pause menu with How to play; the warp map opens and closes
-const pauseWarp = (size = '1280x720') => { const sfx = size === '1280x720' ? '' : '-1080', sh = (f) => f.replace('.png', `${sfx}.png`); return {
+// The pause screen's SUPPLIES row: ordnance only with a heavy that uses it fitted, as on the top bar (70 7.1, 11 item 6).
+const PAUSE_SUPPLIES = { check: `(async () => { ${SEE.eval}; const r = await window.__see.frame(); if (!r) throw new Error('no frame was drawn');
+  const M = await import(location.origin + '/src/sim/techdata.js'), p = ${W}.player, hv = p && p.tech && p.tech.heavy && p.tech.heavy.id;
+  const ord = !!(hv && M.TECH[hv] && M.TECH[hv].usesOrdnance), row = r.txt.map((t) => t.s).find((x) => x.startsWith('Rations '));
+  if (!row) throw new Error('no SUPPLIES row was drawn');
+  if (/Ordnance/.test(row) !== ord) throw new Error((ord ? 'no ordnance with ' + hv : 'ordnance shown with no heavy that uses it') + ': ' + row);
+  return true; })()`, label: 'the pause SUPPLIES row shows ordnance only with a heavy that uses it (70 7.1)' };
+const pauseWarp = (size = '1280x720') => { const sfx = sfxOf(size), sh = (f) => f.replace('.png', `${sfx}.png`); return {
   name: `pause-warp${sfx}`, url: '?seed=5', size,
   steps: [
     ...kbCaptain,
     { keyTap: 'Escape' }, { until: `${G}.paused`, label: 'Esc pauses' },
     { wait: 500 }, { shot: sh('pause.png') },
+    PAUSE_SUPPLIES,
     { keyTap: 'KeyS' }, { keyTap: 'KeyS' }, { keyTap: 'Space' },
     { until: `${G}.menus.howto === true`, label: 'How to play' },
     { wait: 500 }, { shot: sh('howto.png') },
@@ -472,7 +768,7 @@ const FLOWS = {
     { wait: 1000 }, { shot: 'flow-respawn.png' },
     // save and quit to the title, then Continue
     { keyTap: 'Escape' }, { until: `${G}.paused`, label: 'Esc pauses' },
-    { check: keyTo('KeyS', `${G}.menus.pauseSel === 7`, 12, 150), label: 'down to "Save and quit"' },
+    { check: keyTo('KeyS', `${G}.menus.pauseSel === 7`, 24, 500), label: 'down to "Save and quit"' },
     { keyTap: 'Space' }, { until: `${G}.mode === 'title' && !!${G}.titleNode`, label: 'back on the title' },
     { check: `!!${G}.save && ${G}.titleNode.st.sel === 'continue'`, label: 'CONTINUE is offered first' },
     { wait: 500 }, { shot: 'flow-title-again.png' },
@@ -490,6 +786,8 @@ const gallery = (mode, extra = '') => ({
     { wait: 6000 },
     { eval: `(() => { const g = ${G}.gallery; const r = g && g.report ? g.report() : null; return { error: ${G}.galleryError, mode: g && g.mode, calls: r && r.calls, missing: r && r.missing, notice: r && r.notice }; })()` },
     { check: `!!${G}.gallery && !${G}.galleryError`, label: 'the gallery runs without an error' },
+    ...(mode === 'hulls' ? [{ check: `(() => { const r = ${G}.gallery.report(); return r.ships > 0 && r.over.length === 0 && r.missing.length === 0; })()`, label: 'every hull is built and no model is over its triangle cap (90 10.7 p4)' }] : []),
+    ...(mode === 'grey' ? [{ until: `(() => { const r = ${G}.gallery.report(); return Object.keys(r.grey).length > 0 && r.greyOk; })()`, timeout: 10000, label: 'every grey part reads 128 +- 2 (90 10.7 p4)' }] : []),
     { shot: `gallery-${mode}.png` },
   ],
 });
@@ -508,9 +806,9 @@ const MIGRATE = {
     { check: "!!localStorage.getItem('galaxia-crew-save-v2') && JSON.parse(localStorage.getItem('galaxia-crew-save-v2')).v === 2", label: 'v2 key written' },
     { check: "localStorage.getItem('galaxia-crew-save-v1') === null && !!localStorage.getItem('galaxia-crew-save-v1-backup')", label: 'v1 removed, backup kept' },
     { check: `!!${G}.save && ${G}.titleNode.st.sel === 'continue'`, label: 'CONTINUE is offered first' },
-    { keyTap: 'Space' }, { until: `${G}.players.length === 1`, label: 'kb1 joins' },
+    { check: keyTo('Space', `${G}.players.length === 1`, 3, 1500), label: 'kb1 joins with Space' },
     { shot: 'v1-title.png' },
-    { keyTap: 'Space' },
+    { check: keyTo('Space', `${G}.mode === 'play'`, 4, 2500), label: 'Space readies the keyboard: CONTINUE launches' },
     { until: `${G}.mode === 'play' && ${W}.c.flags.migrated >= 1`, timeout: 20000, label: 'the migrated crew starts' },
     { until: `${W}.dialog && ${W}.dialog.id === 'welcome'`, timeout: 20000, label: 'the welcome node opens' },
     { wait: 800 }, { shot: 'v1-welcome.png' },
@@ -533,15 +831,121 @@ const WARP_THREAT = {
   ],
 };
 
+// --- the walk of 90 10.7 p5 with three real pads: join and launch, hail with the helm's A, the hub, the tech bay (buy,
+// confirm, installed), back, the board (offer, brief, accept), launch with the mission on the strip, the shipyard at a
+// yard world, and the oath sworn by all three pads holding A together. Every screen is checked for what it drew.
+const isDlg = (id) => `!!${W}.dialog && ${W}.dialog.id === ${JSON.stringify(id)}`;
+const rowIs = (id, key) => `${isDlg(id)} && ${G}.menus.sel.get(${JSON.stringify(id)}) === ${W}.dialog.options.findIndex((o) => o.key === ${JSON.stringify(key)})`;
+const pickRow = (pad, id, key, next, what) => [
+  { check: padTo(pad, 'down', rowIs(id, key), 14), label: `the cursor reaches ${key.toUpperCase()} on the ${id}` },
+  { check: padTo(pad, 'a', next, 3), label: what || `A on ${key.toUpperCase()}` },
+];
+const atRest = `!!${W}.nearPlanet && !${W}.hostilesNear && !${W}.dialog && ${W}.player.alive`;
+const walk3p = (size = '1280x720') => { const sfx = sfxOf(size), sh = (f) => f.replace('.png', `${sfx}.png`); return {
+  name: `walk-3p${sfx}`, url: '?seed=5', size, pads: 3,
+  steps: [
+    { until: `${G} && ${G}.mode === 'title' && !!${G}.titleNode`, label: 'the title is up' },
+    { padTap: [0, 'a'] }, { padTap: [1, 'a'] }, { padTap: [2, 'a'] }, { until: `${G}.players.length === 3`, label: 'three pads join' },
+    { shot: sh('walk-title.png') },
+    { padTap: [0, 'a'] }, { padTap: [1, 'a'] }, { padTap: [2, 'a'] },
+    { until: `${G}.mode === 'play'`, timeout: 20000, label: 'everyone ready: launched' }, inPlay(3),
+    { eval: `(${W}.c.encT = 1e9, true)` }, // no random encounter may cut into the walk
+    { until: atRest, timeout: 20000, label: 'parked at the home planet' },
+    hudCheck('drawn: P1, P2 and P3 on their panels and the hail prompt at the home planet', { hail: true }),
+    { shot: sh('walk-flight.png') },
+    { check: padTo(0, 'a', isDlg('hub')), label: "the helm's A hails: the hub opens" },
+    { wait: 600 }, screenCheck('hub'), { shot: sh('walk-hub.png') },
+    { eval: `(${W}.c.gold = 3000, true)` }, // enough gold for a Mk I
+    ...pickRow(0, 'hub', 'tech', isDlg('tech')),
+    { wait: 600 }, screenCheck('tech'), { shot: sh('walk-tech.png') },
+    { check: padTo(0, 'a', isDlg('techConfirm')), label: 'A on the cell under the cursor opens its confirm' },
+    { wait: 600 }, screenCheck('techConfirm'), { shot: sh('walk-tech-confirm.png') },
+    { eval: `(window.__g0 = ${W}.c.gold, window.__f0 = JSON.stringify(${W}.c.ships[${W}.c.hull].tech), true)` },
+    { padTap: [0, 'right'] }, // the cursor starts on the no-change button (70 4.7)
+    { check: padTo(0, 'a', `${isDlg('tech')} && ${W}.c.gold < window.__g0`), label: 'yes: paid, and back in the tech bay' },
+    { check: `JSON.stringify(${W}.c.ships[${W}.c.hull].tech) !== window.__f0`, label: 'the item is fitted' },
+    { check: padTo(0, 'b', isDlg('hub')), label: 'B goes back to the hub' },
+    ...pickRow(0, 'hub', 'missions', isDlg('board')),
+    { wait: 600 }, screenCheck('board'), { shot: sh('walk-board.png') },
+    { check: padTo(0, 'a', isDlg('brief')), label: 'A on an offer opens its brief' },
+    { wait: 600 }, screenCheck('brief'), { shot: sh('walk-brief.png') },
+    { check: padTo(0, 'a', `!!${W}.c.mission && ${isDlg('hub')}`, 4), label: 'A accepts the mission (the first A finishes the typing)' },
+    ...pickRow(0, 'hub', 'launch', `!${W}.dialog`, 'A on LAUNCH leaves the planet'),
+    { wait: 1500 },
+    hudCheck('drawn: the new mission on the strip with its stage count and the way there', { mission: true }),
+    { shot: sh('walk-mission.png') },
+    // the shipyard at a yard world (Bambu)
+    { eval: `(() => { const w = ${W}, pl = w.planets.find((p) => p.id === 'bambu'), s = w.player; s.x = pl.x + pl.radius + 330; s.y = pl.y; s.vx = pl.vx || 0; s.vy = pl.vy || 0; return true; })()` },
+    { until: `${atRest} && ${W}.nearPlanet.id === 'bambu'`, timeout: 10000, label: 'at Bambu' },
+    { check: padTo(0, 'a', isDlg('hub'), 4), label: 'A hails Bambu (a mission line first, if any)' },
+    ...pickRow(0, 'hub', 'yard', isDlg('yard')),
+    { wait: 600 }, screenCheck('yard'), { shot: sh('walk-yard.png') },
+    { check: padTo(0, 'b', isDlg('hub')), label: 'B goes back to the hub' },
+    // the oath: trusted by the Plushies with four jobs done (set here), hail again, three pads hold A together
+    { eval: `(() => { const c = ${W}.c; c.rep.plush = 60; c.doneBy.plush = 4; return true; })()` },
+    { check: padTo(0, 'b', `!${W}.dialog`), label: "B on the hub launches (its no-change exit)" },
+    { until: atRest, timeout: 10000, label: 'in hail range again' },
+    { check: padTo(0, 'a', `${isDlg('hub')} && ${W}.dialog.options[0].key === 'oath'`, 4), label: 'A hails: the hub offers the oath first' },
+    ...pickRow(0, 'hub', 'oath', isDlg('pledge1')),
+    { wait: 900 }, screenCheck('pledge1'), { shot: sh('walk-oath.png') },
+    { padDown: [0, 'a'] }, { padDown: [1, 'a'] }, { padDown: [2, 'a'] },
+    { until: isDlg('pledge2'), timeout: 15000, label: 'three pads holding A together swear the oath' },
+    { padUp: [0, 'a'] }, { padUp: [1, 'a'] }, { padUp: [2, 'a'] },
+    { until: `[0, 1, 2].every((i) => !${G}.input.devices.get('pad' + i).b.a)`, timeout: 4000, label: 'everyone lets go' },
+    { wait: 600 }, screenCheck('pledge2'), { shot: sh('walk-promise.png') },
+    { check: padTo(0, 'a', isDlg('pledge3')), label: 'A picks an answer' },
+    { wait: 900 }, screenCheck('pledge3'), { shot: sh('walk-welcome.png') },
+    { check: `${W}.c.ally === 'plush'`, label: 'the crew is sworn to the Plushies' },
+    { check: padTo(0, 'a', `!${W}.dialog || ${isDlg('hub')}`), label: 'A on the welcome' },
+    { check: padTo(0, 'b', `!${W}.dialog`), label: 'and away' },
+    NO_ERRORS,
+  ],
+}; };
+
+// --- the firing range with a pad captain: each of the 17 tech items at Mk III, one after another on one page (the range
+// rebuilt per item), is used with its own button (RT, RB, L3, LB); its moment reaches the sim (the crew's event in
+// stats.mine) and its sound reaches the audio router (router.log, tagged by event), with a screenshot of the effect.
+const RANGE_LINE = { plasma: 'gun', disint: 'gun', bubble: 'gun', storm: 'gun', scrap: 'gun', singularity: 'heavy', swarm: 'heavy', dragonfire: 'heavy', kegs: 'heavy', aegis: 'defense', nanostitch: 'defense', plate: 'defense', smoke: 'defense', blink: 'drive', springy: 'drive', ram: 'drive', boosters: 'drive' };
+const RANGE_USE = { gun: ['rt', 'shot', ['shot', 'chain']], heavy: ['rb', 'heavy', ['heavy', 'flameOn', 'kegDrop']], defense: ['ls', 'gadget', ['gadget', 'smoke']], drive: ['lb', 'maneuver', ['maneuver']] };
+const rangeSetup = (id, line) => `(async () => { const S = await import(location.origin + '/src/sim/scenarios.js'), g = ${G}, w = ${W};
+  S.buildScenario(w, { kind: 'range', item: '${id}', mk: 3, level: 6, kit: 'men' }); // a stock gun beside a non-gun item
+  g.cam.snap(); g.router.log = []; const m = g.stats.mine; for (const k in m) delete m[k]; window.__rf = g.frame;
+  return w.player.tech.${line} && w.player.tech.${line}.id === '${id}'; })()`;
+const rangeSeen = (ev, tags) => `(${G}.stats.mine.${ev} || 0) > 0 && (${G}.router.log || []).some((l) => ${JSON.stringify(tags)}.some((t) => l.startsWith(t + ' ')))`;
+function rangeItems() {
+  const steps = [
+    inPlay(1),
+    { padTap: [0, 'x'] }, // the pad's first input (audio starts on the first input)
+    { eval: `(() => { const g = ${G}; g.players[0].device = g.input.devices.get('pad0'); g.input.kb2Active = false; return true; })()` },
+    { check: `${G}.players[0].device.id === 'pad0' && !!${G}.audio.ctx`, label: 'pad 0 is the captain and the audio is running' },
+  ];
+  for (const [id, line] of Object.entries(RANGE_LINE)) {
+    const [btn, ev, tags] = RANGE_USE[line], seen = rangeSeen(ev, tags);
+    steps.push({ check: rangeSetup(id, line), label: `${id} Mk III fitted on the range` }, { until: `${G}.frame > window.__rf + 3`, label: 'a few frames passed' });
+    if (line === 'gun') steps.push({ padDown: [0, 'rt'] }, { until: seen, timeout: 10000, label: `${id}: RT fires (${ev} event and its sound)` }, { wait: 600 }, { shot: `range-${id}.png` }, { padUp: [0, 'rt'] });
+    else steps.push({ check: padTo(0, btn, seen, 4), label: `${id}: ${btn.toUpperCase()} uses it (${ev} event and its sound)` }, { wait: 500 }, { shot: `range-${id}.png` });
+  }
+  steps.push({ eval: `(${G}.router.log || []).slice(-6)` }, NO_ERRORS);
+  return { name: 'range-items', url: '?scenario=range&item=plasma&seed=5', size: '1280x720', pads: 1, steps };
+}
+
 export const SCENARIOS = [
   titlePads(1, '1280x720'), titlePads(2, '1280x720'), titlePads(3, '1280x720'),
   titlePads(1, '1920x1080'), titlePads(2, '1920x1080'), titlePads(3, '1920x1080'),
   autoRun(1), autoRun(2), autoRun(3), autoRun(3, '1920x1080'),
   hudSize('2560x1080', 3), hudSize('1024x768', 2),
-  SHIP_SIZE, FINALE,
+  SHIP_SIZE, FINALE, CAM_PUMP,
   hubScreens(), hubScreens('1920x1080'), swapRoutes(), swapRoutes('1920x1080'), pauseWarp(), pauseWarp('1920x1080'),
-  WARP_THREAT, FLOWS, gallery('hulls', '&stats=1'), gallery('range'),
+  WARP_THREAT, FLOWS, walk3p(), gallery('hulls', '&stats=1'), gallery('grey'), gallery('range'),
   MIGRATE,
+];
+
+// p6 (90 10.7: p5 at every size of 70 8.10): the walks and screens again at the ultrawide and 4:3 sizes (1280 x 720 and
+// 1920 x 1080 are in the list above), plus every tech item on the firing range. Run by `npm run smoke -- p6 | all`
+// (tests/smoke/scenarios.mjs), not by this file's own browser stage.
+export const P6 = [
+  ...['2560x1080', '1024x768'].flatMap((size) => [titlePads(3, size), autoRun(3, size), hubScreens(size), swapRoutes(size), pauseWarp(size), walk3p(size)]),
+  rangeItems(),
 ];
 
 // Expand the runner's own steps into shot.mjs steps; checks become evals that print true / false.
@@ -569,8 +973,9 @@ function expand(steps) {
 export function portable(steps) {
   const out = [];
   for (const st of steps) {
-    if (st.check != null) out.push({ eval: `(async () => (window.__ok = !!(await (${st.check}))))()` }, { check: 'window.__ok === true', label: st.label || st.check });
-    else if (st.until != null) out.push({ eval: `(async () => (window.__ok = await ${until(st.until, st.timeout || 15000)}))()` }, { check: 'window.__ok === true', label: `${st.label || st.until} (within ${(st.timeout || 15000) / 1000} s)` });
+    // __ok is reset first, so a check that throws (its reason prints as an EVAL ERROR) fails instead of reading the last one
+    if (st.check != null) out.push({ eval: `(async () => { window.__ok = false; window.__ok = !!(await (${st.check})); return window.__ok; })()` }, { check: 'window.__ok === true', label: st.label || st.check });
+    else if (st.until != null) out.push({ eval: `(async () => { window.__ok = false; window.__ok = await ${until(st.until, st.timeout || 15000)}; return window.__ok; })()` }, { check: 'window.__ok === true', label: `${st.label || st.until} (within ${(st.timeout || 15000) / 1000} s)` });
     else if (st.padTap || st.keyTap) { const e = expand([st]).out; for (const x of e) out.push(x); }
     else out.push(st);
   }
@@ -607,7 +1012,7 @@ async function browser() {
       for (const st of steps) {
         if (st.eval == null) continue;
         const line = evals.shift() || 'EVAL ERROR: no result';
-        if (st.check) { const label = labels[k++]; if (line !== 'EVAL: true') problems.push(`check failed: ${label}`); }
+        if (st.check) { const label = labels[k++]; if (line !== 'EVAL: true') problems.push(`check failed: ${label}${line.startsWith('EVAL ERROR') ? ` (${line.slice(12).trim()})` : ''}`); }
         else if (line.startsWith('EVAL ERROR')) problems.push(line);
         else if (line !== 'EVAL: true' && line !== 'EVAL: false') shown.push(line);
         if (!st.check && line === 'EVAL: false') problems.push('a press or key never reached the game');

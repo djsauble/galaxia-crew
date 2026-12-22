@@ -22,6 +22,7 @@
 //     orbit            null in flight. An angle (rad) gives the title screen's orbiting demo pose (applyPose); main then
 //                      writes focus and h itself and does not call updateCamera
 //     want, calm, inT  diagnostics: this frame's zoom target, the calm flag, seconds that want has stayed above ppu
+//     zin, moveDir, moveT  the zoom-in under way, the direction of the last move (1 in, -1 out) and seconds since it began
 //     why              diagnostics: what set want ('lock' 'hostile' 'protect' 'point' 'avoid' 'ship', '' = cruise or calm)
 //     update(w, hint, dt[, k, Wu, Hu])   90 8.1's method form of updateCamera; without units it reuses the last ones
 //   updateCamera(cam, w, hint, dt, k, Wu, Hu)
@@ -30,8 +31,10 @@
 //                      Look-ahead A (velocity x 0.35 s, cap 140) + B (lock: (lockPoint - ship) x 0.45, cap 260; else a
 //                      stick past 0.3: aim x 100), clamped so the ship stays in the middle 45% of the free view; the
 //                      focus eases at 4/s (10/s after BLINK). Zoom: the points of interest (see "Retuned" below) give
-//                      `want`; out at up to 0.8/s, in at up to 0.6/s once want has stayed above ppu for 1 s. The zoom
-//                      speed itself eases (a time constant of 1/8 s) and slows near the target, so the view never lurches.
+//                      `want`; out at up to 0.8/s once want is 0.03 below ppu, in at up to 0.6/s once want has stayed
+//                      0.08 above ppu for 1.5 s, and a move the other way only 2.25 s after this one started (70 11.10:
+//                      never back and forth twice in 2 s). The zoom speed itself eases (a time constant of 1/8 s) and
+//                      slows near the target, so the view never lurches.
 //                      While the crew's ship is dead the camera holds (no look-ahead, zoom kept).
 //   cameraEvent(cam, ev)   hand it every event in main's fan-out: `warp` and `respawn` snap, `maneuver` with id 'blink'
 //                      and player true starts the BLINK glide. Everything else is ignored.
@@ -60,20 +63,29 @@
 //   - cruise 1.25 (was 1.0); calm stays 1.6, the range stays 0.5 to 1.6
 //   - the fight that is framed: the lock within 1000 wu (the plasma's 950 range; was anywhere), the 3 nearest threats
 //     within 650 wu (was 6 within 1500); a lock farther than 700 wu zooms out to 0.7 at most, like an objective.
-//     The objective: protected ships within 600 (was 1500) and never past 0.8 (an escort kept the ship small for the
-//     whole mission at 700 and 0.7), hint.point within 600 (was 1800), the 3 nearest hint.avoid within 600 (was 900),
-//     and those two never zoom out past 0.7 (a fight may go to 0.5); calm still means no threat within 1500 wu
+//     The objective: protected ships within 600 (was 1500), hint.point within 600 (was 1800), the 3 nearest hint.avoid
+//     within 600 (was 900), none of them past cruise (D44 below); calm still means no threat within 1500 wu
 //   - the fit is measured from the frame's real centre (last frame's look-ahead offset) instead of from the ship, with
 //     0.46 of the free view and a 90 wu pad (was 0.42 and 150 from the ship); the ship itself is kept in the fit
 //   - a lock leads the view by 0.45 of the way (cap 260 wu; was 0.3, cap 200), so the ship and its target share the frame
-//   - zooming in waits 1.0 s (was 1.5) and runs at up to 0.6 per second (was 0.25), so the view is back at cruise soon
-//     after a fight (the integration pass: at 0.4/s the ship spent long stretches still zoomed out after the fight had
-//     gone); zooming out is unchanged (0.8/s)
+//   - zooming in runs at up to 0.6 per second (was 0.25), so the view is back at cruise soon after a fight (the
+//     integration pass: at 0.4/s the ship spent long stretches still zoomed out after the fight had gone); zooming out
+//     is unchanged (0.8/s). Integration round III (70 11.10; a raid had ppu reverse 21 times, 3 in 2 s): the 1.5 s wait
+//     is back, with a 0.08 band it holds inside, out only past 0.03, and no move against the last one within 2.25 s of
+//     its start. Ten bot raids of 60 s (levels 1 to 8, Node): reversals of 0.02 or more down from 134 to 98, at most
+//     one in any 2 s (was 3), median ppu 0.81 to 1.6 as before (tests/camera.test.mjs, smoke p4 cam-pump)
 //   Worked values at 1280 x 720: a lock 300 wu up the screen gives about 1.07, 500 wu up about 0.71, 600 wu to the side
 //   1.25 (the cruise cap); an unlocked hostile 400 wu up 0.57; a ring of scouts 400 wu around 0.66; a lock 900 wu away
 //   0.7. In the game with the autopilot (?auto=1 seed 5 and ?auto=3 seed 9, 60 s, sampled every 0.5 s) ppu averaged
 //   0.96 and 0.97 and was under 0.7 for 4% and 2% of the time; with 70 3.0's numbers it averaged 0.63 and 0.69, sat at
 //   the 0.5 floor for half the time and was under 0.7 for 70% and 58%.
+// D44 (the crew's ship stays large; integration round II): objective and escort framing (hint.point, hint.protect,
+//   hint.avoid) zoom out no further than cruise: OBJ_MIN and PROTECT_MIN are CRUISE (were 0.7 and 0.8), so they only
+//   pull a calm 1.6 back to 1.25 and everything past the frame gets its edge arrow; only a fight (the lock, hostiles)
+//   goes below cruise, a lock past 700 wu to LOCK_FAR_MIN 0.7 and a close one or hostiles down to the 0.5 floor.
+//   Measured headless (the autopilot as in ?auto, 300 s, seeds 5, 7, 9, sampled every 0.25 s in flight, a Tri-Cannon of
+//   radius 26): the ship's median size went from 46 px (p25 37) to 65 px (p25 47) at 1280 x 720, objective framing from
+//   24% of the time to 4%, ppu still 0.5 to 1.6 and under 0.7 for 9 to 14% of the time (fights).
 import { isThreat } from '../sim/core.js';
 
 export const CAM = Object.freeze({
@@ -81,8 +93,8 @@ export const CAM = Object.freeze({
   LEAD_V: 0.35, LEAD_V_CAP: 140, LEAD_LOCK: 0.45, LEAD_LOCK_CAP: 260, LEAD_STICK: 100, STICK_DEAD: 0.3,
   MID: 0.225, HOLD: 0.3, SQUASH: 0.85, EASE: 4, EASE_BLINK: 10, BLINK_T: 0.4,
   FIT: 0.46, PAD: 90, LOCK_R: 1000, LOCK_NEAR: 700, HOSTILE_R: 650, HOSTILES: 3, CALM_R: 1500, PROTECT_R: 600, POINT_R: 600, AVOID_R: 600, AVOIDS: 3,
-  OBJ_MIN: 0.7, PROTECT_MIN: 0.8,
-  CALM_SPEED: 120, OUT_RATE: 0.8, IN_RATE: 0.6, IN_WAIT: 1.0, ZOOM_TAU: 8, ZOOM_GAIN: 3,
+  OBJ_MIN: 1.25, PROTECT_MIN: 1.25, LOCK_FAR_MIN: 0.7,
+  CALM_SPEED: 120, OUT_RATE: 0.8, IN_RATE: 0.6, IN_WAIT: 1.5, IN_BAND: 0.08, OUT_BAND: 0.03, REV_GAP: 2.25, ZOOM_TAU: 8, ZOOM_GAIN: 3,
   OFFSET_U: 49, TOP_U: 52, DOCK_U: 150, JUMP: 1500,
 });
 export const VIEW_K = 2 * Math.tan((CAM.FOV / 2) * Math.PI / 180) * Math.sqrt(1 + CAM.TILT * CAM.TILT);
@@ -95,7 +107,7 @@ export function makeCamera() {
     focus: { x: 0.5, y: 0.5 }, ppu: CAM.CRUISE, pxPerUnit: CAM.CRUISE, fov: CAM.FOV, h: 720.5, aspect: 16 / 9,
     k: 1.5, Wu: 1280.5, Hu: 720.5, Hf: 518.5,
     aimX: 0.5, aimY: 0.5, orbit: null,
-    want: CAM.CRUISE, calm: false, why: '', inT: 0.5, zv: 0.5, fastT: 0.5, snapNext: true, offX: 0.5, offY: 0.5,
+    want: CAM.CRUISE, calm: false, why: '', inT: 0.5, zin: false, moveDir: 0, moveT: 0.5, zv: 0.5, fastT: 0.5, snapNext: true, offX: 0.5, offY: 0.5,
     world: null, ship: null, lastX: 0.5, lastY: 0.5, n: 0,
     snap() { this.snapNext = true; },
     blinkEase() { this.fastT = CAM.BLINK_T; },
@@ -129,17 +141,17 @@ function insertNear(L, n, len, d2, ax, ay) {
 const WHY = ['', 'lock', 'hostile', 'protect', 'point', 'avoid', 'ship'];
 function zoomWant(cam, w, s, hint) {
   const sx = s.x, sy = s.y, cx = sx + cam.offX, cy = sy + cam.offY;
-  const iw = 1 / (CAM.FIT * cam.Wu), ih = CAM.SQUASH / (CAM.FIT * cam.Hf), P = CAM.PAD, ON = 1 / CAM.OBJ_MIN, PN = 1 / CAM.PROTECT_MIN;
+  const iw = 1 / (CAM.FIT * cam.Wu), ih = CAM.SQUASH / (CAM.FIT * cam.Hf), P = CAM.PAD, ON = 1 / CAM.OBJ_MIN, PN = 1 / CAM.PROTECT_MIN, LF = 1 / CAM.LOCK_FAR_MIN;
   let need = 0, src = 0, n = 0, m = 0, dx = 0, dy = 0;
   // the locked target, within 1000 wu (farther ones get the edge arrow and the look-ahead lead); past 700 wu it only
-  // zooms out as far as an objective does
+  // zooms out to LOCK_FAR_MIN
   const lock = w.lock;
   if (lock && lock !== s && lock.alive !== false) {
     dx = lock.x - sx; dy = lock.y - sy;
     const d2 = dx * dx + dy * dy;
     if (d2 < CAM.LOCK_R * CAM.LOCK_R) {
       n = (Math.abs(lock.x - cx) + P) * iw; m = (Math.abs(lock.y - cy) + P) * ih; if (m > n) n = m;
-      if (n > ON && d2 > CAM.LOCK_NEAR * CAM.LOCK_NEAR) n = ON;
+      if (n > LF && d2 > CAM.LOCK_NEAR * CAM.LOCK_NEAR) n = LF;
       if (n > need) { need = n; src = 1; }
     }
   }
@@ -160,8 +172,8 @@ function zoomWant(cam, w, s, hint) {
     if (n > need) { need = n; src = 2; }
   }
   if (hint) {
-    // objective framing (protect, point, avoid) zooms out to 0.7 at most; only a fight goes down to the 0.5 floor
-    // ships we protect, within 600 wu, zooming out to 0.8 at most (a convoy's far floats get edge arrows instead)
+    // objective framing (protect, point, avoid) never zooms out past cruise (D44); only a fight goes below it
+    // ships we protect, within 600 wu (a convoy's far floats get edge arrows instead)
     const prot = hint.protect, byId = w.byId;
     if (prot && byId) for (let i = 0; i < prot.length; i++) {
       const o = byId.get(prot[i]);
@@ -246,16 +258,29 @@ export function updateCamera(cam, w, hint, dt, k, Wu, Hu) {
     if (alive) {
       zoomWant(cam, w, s, hint);
       const want = cam.want;
-      if (snap) { cam.ppu = want; cam.zv = 0; cam.inT = 0; }
+      if (snap) { cam.ppu = want; cam.zv = 0; cam.inT = 0; cam.zin = false; cam.moveDir = 0; }
       else {
         const d = want - cam.ppu;
         let vt = 0;
-        if (d < -1e-4) { cam.inT = 0; vt = -Math.min(CAM.OUT_RATE, -d * CAM.ZOOM_GAIN); }
-        else if (d > 1e-4) { cam.inT += dt; if (cam.inT >= CAM.IN_WAIT) vt = Math.min(CAM.IN_RATE, d * CAM.ZOOM_GAIN); }
-        else cam.inT = 0;
+        // Fast out, slow in, never back and forth (70 3.0, 11.10): out once want is more than OUT_BAND below ppu (then
+        // all the way to want), in once want has stayed more than IN_BAND above ppu for IN_WAIT (inside the band the
+        // wait holds); a move the other way waits until REV_GAP after this one started, so a scout darting in and out,
+        // or a lock circling at the edge of the fit, cannot pump the view (it holds; edge arrows show the rest).
+        cam.moveT += dt;
+        const out = d < -CAM.OUT_BAND || (d < -1e-4 && cam.zv < 0);
+        if (out && (cam.moveDir !== 1 || cam.moveT >= CAM.REV_GAP)) {
+          if (cam.moveDir !== -1) { cam.moveDir = -1; cam.moveT = 0; }
+          cam.inT = 0; cam.zin = false; vt = -Math.min(CAM.OUT_RATE, -d * CAM.ZOOM_GAIN);
+        } else if (d <= 1e-4) { cam.inT = 0; cam.zin = false; }
+        else if (cam.zin) vt = Math.min(CAM.IN_RATE, d * CAM.ZOOM_GAIN);
+        else if (d > CAM.IN_BAND && (cam.inT += dt) >= CAM.IN_WAIT && (cam.moveDir !== -1 || cam.moveT >= CAM.REV_GAP)) {
+          cam.zin = true; cam.moveDir = 1; cam.moveT = 0; vt = Math.min(CAM.IN_RATE, d * CAM.ZOOM_GAIN);
+        }
         cam.zv += (vt - cam.zv) * (1 - Math.exp(-CAM.ZOOM_TAU * dt));
+        // neither way ever runs past want, nor on in while want is below (the zoom speed eases, so it would coast)
         let p = cam.ppu + cam.zv * dt;
-        if ((cam.zv < 0 && d < 0 && p < want) || (cam.zv > 0 && d > 0 && p > want)) { p = want; cam.zv = 0; }
+        const hi = Math.max(cam.ppu, want), lo = Math.min(cam.ppu, want);
+        if (cam.zv > 0 && p > hi) { p = hi; cam.zv = 0; } else if (cam.zv < 0 && p < lo) { p = lo; cam.zv = 0; }
         cam.ppu = p < CAM.MIN ? CAM.MIN : p > CAM.MAX ? CAM.MAX : p;
       }
       lookAhead(cam, w, s);

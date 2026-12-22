@@ -195,6 +195,9 @@ export function boardNode(w, planet) {
       uid: m.uid, tpl: m.tpl, title: m.title, giver: m.giver, giverPlanet: m.giverPlanet, target: m.target,
       gold: m.gold, bonusGold: m.bonusGold || 0, bonus: m.bonus || 'open', level: m.level, story: m.story || 0,
       stage: h ? h.stage : (m.stage | 0) + 1, stages: h ? h.stages : (T0 && T0.stages ? T0.stages.length : 1), goal,
+      // the card's plan (ticked off up to stage), bonus line and the stations that shine (70 6.1), from the instance
+      plan: Array.isArray(m.plan) ? m.plan : [], bonusText: m.bonusText || null, shine: Array.isArray(m.shine) ? m.shine : [],
+      legend: !!m.legend,
     };
     const opts = [back, opt('abandon', B.abandon, { sub: B.abandonSub, act: () => { w.dialog = abandonConfirmNode(w, pl); } })];
     return mkNode('board', 'board', pl, fill(B.held, { title: m.title, goal }), opts, { back: 'back', data: plain({ rules, offers: [], active, progress, bigger }) });

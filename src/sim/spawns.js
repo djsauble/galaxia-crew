@@ -54,6 +54,10 @@ const PLANET_FACTION = Object.fromEntries(PLANETS.map((p) => [p.id, p.faction]))
 
 export const hasTag = (o, t) => !!o && (o.tag === t || (!!o.tags && o.tags.includes(t)));
 export const levelOf = (m) => clamp(((m && m.rt && m.rt.L) || (m && m.level) || 1) | 0, 1, 8);
+// Friendly convoys and wards (team P, tagged convoy or ward) keep the level with no ease (m.rt.Lf), so a notch of
+// ease only adds its +25% hull (30 1.9) and never swaps them for a smaller level's ship or level gate.
+const isFriend = (sp) => sp.team === 'P' && !sp.sentry && (sp.tag === 'convoy' || sp.tag === 'ward' || (Array.isArray(sp.tag) && (sp.tag.includes('convoy') || sp.tag.includes('ward'))));
+const levelFor = (m, sp) => (isFriend(sp) && m && m.rt && m.rt.Lf ? clamp(m.rt.Lf | 0, 1, 8) : levelOf(m));
 const planetById = (w, id) => { for (const p of w.planets) if (p.id === id) return p; return null; };
 const num = (x, d) => (Number.isFinite(x) ? x : d);
 const atOf = (m, sp) => sp.at ?? (m.rt && m.rt.at) ?? 'giverPlanet';
@@ -95,10 +99,10 @@ export function safeOffset(w, pl, r, prefer, rng = w.rng) {
     const a = (prefer ?? rng.range(0, TAU)) + (i === 0 ? 0 : rng.range(-1, 1) * (0.4 + i * 0.25));
     const x = pl.x + Math.cos(a) * r, y = pl.y + Math.sin(a) * r;
     const score = clearance(w, x, y, pl);
-    if (score > bestScore) { bestScore = score; best = { ox: Math.cos(a) * r, oy: Math.sin(a) * r }; }
+    if (score > bestScore || !best) { bestScore = score; best = { ox: Math.cos(a) * r, oy: Math.sin(a) * r }; }
     if (score > 0) break;
   }
-  return best;
+  return best; // never null: a planet without a position (NaN scores) still gets an offset
 }
 
 // ---------------------------------------------------------------- factions, names, text
@@ -376,7 +380,8 @@ function refPoint(w, ref, vars, gp, ctx, out) {
 // cannot be resolved (no friendly planet left, no story dock): the template is not offered.
 export function resolveVars(w, tpl, giverPlanet, rng = w.rng, ctx = {}) {
   const T = typeof tpl === 'string' ? MISSIONS[tpl] : tpl;
-  const gp = typeof giverPlanet === 'string' ? planetById(w, giverPlanet) : giverPlanet;
+  // the live planet even when handed a static PLANETS row (no x, y): a board opened through hubNode without a hail
+  const gp = giverPlanet ? planetById(w, typeof giverPlanet === 'string' ? giverPlanet : giverPlanet.id) : null;
   const vars = {};
   if (!T || !gp) return vars;
   const cx = { giver: gp.faction, target: null, c: w.c, ...ctx };
@@ -555,7 +560,7 @@ const SHIP_FLAGS = ['capture', 'floor', 'spar', 'yield', 'passive', 'aim', 'hunt
 const listAt = (v, i) => (Array.isArray(v) ? v[Math.min(i, v.length - 1)] : v);
 
 // Hull, shield and damage multipliers for one ship (30 2.1, 1.9, 4.1).
-function shipMuls(w, m, sp, team, tags, L) {
+function shipMuls(w, m, sp, team, tags, L, faction) {
   let hpMul = mtNum(sp.hpMul, NaN);
   let shieldMul = mtNum(sp.shieldMul, 1), dmgMul = mtNum(sp.dmgMul, 1);
   if (!Number.isFinite(hpMul)) hpMul = team === 'P' && tags.includes('ward') ? MT.wardHp : team === 'P' && tags.includes('convoy') ? MT.convoyHp : 1;
@@ -564,7 +569,7 @@ function shipMuls(w, m, sp, team, tags, L) {
     if (m.finale) {
       const c = w.c, cls = c && HULLS[c.hull] ? HULLS[c.hull].cls : (w.player && w.player.cls) || 3;
       const k = MT.finaleClass[clamp(cls, 1, 3) - 1];
-      hpMul *= k; shieldMul *= k; dmgMul *= k;
+      hpMul *= k; shieldMul *= k; dmgMul *= k * ((MT.finaleFleet && MT.finaleFleet[faction]) || 1);
     } else if (!sp.noScrap) dmgMul *= lvl(MT.scrap, L);
   }
   return { hpMul, shieldMul, dmgMul };
@@ -585,7 +590,7 @@ const playerVmax = (w) => (w.player && w.player.hull && w.player.hull.vmax) || 4
 // One ship of a spec. lay: { route, sentry (its patrol), speed, home, anchor } from the layout. Returns the ship.
 function spawnOne(w, m, sp, type, faction, team, x, y, a, stageIdx, L, i, lay) {
   const tags = sp.tag == null ? [] : Array.isArray(sp.tag) ? sp.tag.slice() : [sp.tag];
-  const extra = { missionId: m.uid, stage: stageIdx, group: `${m.uid}:${stageIdx}`, tag: tags, a, ...shipMuls(w, m, sp, team, tags, L) };
+  const extra = { missionId: m.uid, stage: stageIdx, group: `${m.uid}:${stageIdx}`, tag: tags, a, ...shipMuls(w, m, sp, team, tags, L, faction) };
   for (const k of SHIP_FLAGS) if (sp[k] !== undefined) extra[k] = sp[k];
   if (sp.aimFirst && i === 0) extra.aim = sp.aimFirst;
   const name = listAt(byLevel(sp.name, L), i), skin = listAt(byLevel(sp.skin, L), i);
@@ -744,7 +749,7 @@ function headingFor(w, sp, x, y, P, rng) {
 
 function spawnShips(w, m, sp, types, stageIdx, rng, ids) {
   if (!types.length) return;
-  const L = clamp(levelOf(m) + num(sp.lv, 0), 1, 8);
+  const L = clamp(levelFor(m, sp) + num(sp.lv, 0), 1, 8);
   const faction = factionOf(m, sp.faction);
   const team = sp.sentry ? 'N' : sp.team || 'E';
   const at = atOf(m, sp);
@@ -770,7 +775,7 @@ function structOne(w, m, sp, type, faction, team, an, P, dx, dy, stageIdx, L, i)
 }
 
 function spawnStruct(w, m, sp, stageIdx, rng, ids) {
-  const L = clamp(levelOf(m) + num(sp.lv, 0), 1, 8);
+  const L = clamp(levelFor(m, sp) + num(sp.lv, 0), 1, 8);
   const faction = factionOf(m, sp.faction);
   const team = sp.sentry ? 'N' : sp.team || 'E';
   const at = atOf(m, sp);
@@ -880,9 +885,10 @@ export function spawnSpecs(w, m, specs, stageIdx = m.stage, rng = (m.rt && m.rt.
   const ids = [];
   if (!specs || !m || !m.rt) return ids;
   const list = Array.isArray(specs) ? specs : [specs];
-  const L = levelOf(m);
   for (const sp of list) {
-    if (!sp || typeof sp !== 'object' || !levelOk(sp, L)) continue;
+    if (!sp || typeof sp !== 'object') continue;
+    const L = levelFor(m, sp);
+    if (!levelOk(sp, L)) continue;
     if (sp.ships) { for (const x of sp.ships) ids.push(...spawnSpecs(w, m, [{ faction: sp.faction, team: sp.team, at: sp.at, ...x }], stageIdx, rng)); continue; }
     if (sp.ship) {
       const ship = byLevel(sp.ship, L);

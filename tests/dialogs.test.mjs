@@ -15,8 +15,11 @@ import { TECH, TECH_GRID, techPrice, ordnanceCap } from '../src/sim/techdata.js'
 import { HULLS } from '../src/sim/hulldata.js';
 import { PLANET_INFO, REP } from '../src/sim/campdata.js';
 import { COUNTER } from '../src/sim/camptext.js';
+import { MISSIONS } from '../src/sim/missiondata.js';
+import { resetEngCursor, engRows, repairPicks } from '../src/sim/crew.js';
 
 const PIDS = PLANETS.map((p) => p.id);
+const MISSIONS_LEN = (tpl) => MISSIONS[tpl].stages.length;
 const REPS = { HOSTILE: -60, WARY: -10, NEUTRAL: 10, FRIENDLY: 40, TRUSTED: 50 };
 // won: the war won for this planet's faction; wonElsewhere: won for another one (40 11.2 keep flying).
 const STATES = ['unpledged', 'ally', 'elsewhere', 'won', 'wonElsewhere'];
@@ -882,4 +885,75 @@ test('chat: lines in order, wrapping, no rng; the counter tip first, once per mi
   assert.doesNotMatch(w.dialog.text, /^Fighting/);
   assert.equal(w.c.flags.chatTip, 41);
   w.c.mission = null;
+});
+
+// ---------------------------------------------------------------- what the screens draw comes from the nodes (I2 requests)
+
+test('the held mission card: data.active carries the plan, bonus text and shine of the instance (70 6.1)', () => {
+  const w = setup('hopperion', 'NEUTRAL', 'unpledged', { held: true });
+  assert.ok(w, 'a mission was accepted');
+  const m = w.c.mission;
+  assert.ok(choose(w, 'missions'));
+  const a = w.dialog.data.active;
+  assert.equal(a.uid, m.uid);
+  assert.ok(Array.isArray(a.plan) && a.plan.length === MISSIONS_LEN(m.tpl), 'one plan row per stage');
+  assert.deepEqual(a.plan, m.plan);
+  assert.deepEqual(a.shine, m.shine);
+  assert.equal(a.bonusText, m.bonusText);
+  assert.ok(a.plan.every((r) => typeof r.obj === 'string' && typeof r.text === 'string' && Array.isArray(r.pills)));
+  assert.ok(a.stage >= 1 && a.stage <= a.stages && typeof a.goal === 'string');
+  assert.deepEqual(JSON.parse(JSON.stringify(w.dialog.data)), w.dialog.data, 'plain JSON');
+  a.plan[0].text = 'changed'; // a copy: the screen can never write into the instance
+  assert.notEqual(m.plan[0].text, 'changed');
+});
+
+test('the refit node carries its 3D preview: the ship as fitted, stock gun on an empty line (90 7.2)', () => {
+  const w = setup('bambu', 'NEUTRAL', 'unpledged');
+  const c = w.c;
+  c.ships.tricannon.tech = { gun: null, heavy: { id: 'kegs', mk: 2, paid: 300 }, defense: null, drive: null };
+  for (const [planet, path] of [['bambu', ['yard', 'refit']], ['grizzelda', ['service', 'open']]]) {
+    dock(w, planet);
+    assert.ok(walk(w, path), `${planet}: ${path}`);
+    assert.equal(w.dialog.id, 'refit');
+    const pv = w.dialog.data.preview;
+    assert.ok(pv, 'data.preview');
+    assert.equal(pv.hull, c.hull);
+    assert.deepEqual(pv.tech, { gun: { id: 'plasma', mk: 1 }, heavy: { id: 'kegs', mk: 2 }, defense: null, drive: null });
+    assert.equal(pv.livery, c.livery);
+    assert.equal(pv.accent, FACTIONS[planetById(w, planet).faction].color);
+  }
+  // it follows a strip
+  c.gold = 9999;
+  assert.ok(walk(w, ['strip:heavy', 'yes']));
+  assert.equal(w.dialog.id, 'refit');
+  assert.equal(w.dialog.data.preview.tech.heavy, null);
+});
+
+test('a board opened through hubNode without a hail (an id or the static PLANETS row): offers with finite anchors that accept', () => {
+  for (const id of PIDS) {
+    const live = setup(id, 'NEUTRAL', 'unpledged');
+    if (!live || live.dialog.id !== 'hub') continue; // HOSTILE is the fine
+    for (const how of ['id', 'row']) {
+      const w = fresh('adventurers', 3), c = w.c;
+      c.encT = 1e9; c.gold = 5000; c.missionsDone = 2; c.rank = 3;
+      c.rep[planetById(w, id).faction] = REPS.NEUTRAL;
+      c.ships.tricannon.tech.heavy = { id: 'kegs', mk: 1, paid: 130 };
+      w.dialog = hubNode(w, how === 'id' ? id : PLANETS.find((p) => p.id === id));
+      assert.ok(choose(w, 'missions'), `${id} ${how}: missions`);
+      const offers = w.dialog.data.offers;
+      assert.ok(offers.length > 0, `${id} ${how}: offers`);
+      for (const o of offers) for (const v of Object.values(o.vars || {})) if (v && typeof v === 'object' && 'ox' in v) assert.ok(Number.isFinite(v.ox) && Number.isFinite(v.oy), `${id} ${how}: ${o.tpl} anchor`);
+      const key = w.dialog.options.find((x) => x.key.startsWith('offer:') && !x.disabled);
+      if (key) assert.ok(walk(w, [key.key, 'accept']) && c.mission, `${id} ${how}: accept`);
+    }
+  }
+});
+
+test('resetEngCursor: after a swap the engineering cursor is back on GUNS and the repair pick on AUTO (70 2.6)', () => {
+  const w = fresh('adventurers', 3), s = w.player;
+  s.eng.row = 'repair'; s.eng.pick = repairPicks(s)[2];
+  resetEngCursor(s);
+  assert.deepEqual([s.eng.row, s.eng.pick], ['guns', 'auto']);
+  assert.ok(engRows(s, false).includes(s.eng.row) && engRows(s, true).includes(s.eng.row));
+  resetEngCursor(null); resetEngCursor({}); // nothing to reset: no throw
 });

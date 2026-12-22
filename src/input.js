@@ -23,7 +23,8 @@
 //                    [{ device, roles }] (roles derived from the seat model, seats.syncPlayers). mouseAim(player) -> unit
 //                    vector { x, y } from the ship to the cursor (through the one camera) or null. safety: the hint's
 //                    holdFire (trigger safety, 70 1.4). noHelm: the warp map is open, so every helm verb is blanked
-//                    (and a gunner whose aim rides the helm's arrows keeps the last aim direction).
+//                    (and a gunner whose aim rides the helm's arrows keeps the last aim direction; a seat that holds
+//                    helm and engineering drops its power cursor and repair pick too, the map's D-pad and stick).
 //   verbPressed(device, roles, verb), verbHeld(device, roles, verb)   one verb of one seat, from BINDINGS (warp map,
 //                    screens that read a flight verb).
 //   emptyControls(), SAFETY_HOLD, CELL_HOLD, comboOf. Chips, hint lists and key names for the screen are bindings.js's.
@@ -400,10 +401,14 @@ export function crewControls(players, mouseAim = () => null, safety = false, noH
     if (!t) continue;
     if (t.roles.includes('eng')) E.smart = t.smart;
     const ded = t.dedicated, kb1Solo = d.type === 'kb1' && d.solo !== false;
+    // the warp map is the helm's device's (70 6.6): on a seat that also flies, the D-pad and stick rows of engineering
+    // (the power cursor, the repair pick) wait too, so picking a planet never moves power
+    const mapDev = noHelm && t.roles.includes('helm');
     const A = t.all;
     for (let i = 0; i < A.length; i++) {
       const b = A[i], ins = b.in;
       if (b.role === 'helm' && noHelm) continue;
+      if (mapDev && (b.verb === 'power' || b.verb === 'pick')) continue;
       switch (b.verb) {
         case 'fly': H.sx = d.lx; H.sy = d.ly; break;
         case 'thrust': if (!b.share) H.boost = Math.max(H.boost, analog(d, ins)); break; // a shared binding is the stick past half

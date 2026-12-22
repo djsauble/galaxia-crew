@@ -61,6 +61,7 @@ const NO = Object.freeze({});
 const NODASH = [], DASH_ORBIT = [3, 6], DASH_BELT = [1.5, 6], DASH_JUMP = [6, 6], DASH_RING = [3, 3];
 const GOLD = '#ffd34d', BAD = '#ff9a7a', GOOD = '#8dffa8', NUDGE = '#ffe27a', PURPLE = '#b28dff';
 const MUSIC = ['off', 'quiet', 'normal', 'loud'];
+const PANEL_BOTTOM = 584;   // the pause panel's right column ends above its footer (y 594)
 const NEUTRAL = { color: '#b9c7ee', short: 'Space', name: 'Space', dark: '#39415e' };
 const MISSION_CONTROL = Object.freeze({ name: 'Mission Control', faction: null, mood: 'neutral' });
 const clamp = (v, a, b) => (v < a ? a : v > b ? b : v);
@@ -157,20 +158,27 @@ const rowIcon = (node, o) => (node.kind === 'enc' ? KIND_ICON[o.kind] : (node.ki
 
 // ------------------------------------------------------------------ the warp map's pure parts (70 6.6)
 
-// The nearest planet within 60 degrees of (dx, dy) from planets[from] (screen y down = sim +y). -1: none.
+// The nearest planet within 60 degrees of (dx, dy) from planets[from] (screen y down = sim +y), 70 6.6; planets up to
+// 30% farther than that one count as near too, and the straightest of them wins (a child aims the stick at a planet:
+// one a little nearer but far off to the side does not steal the pick). -1: none.
 export function pickToward(planets, from, dx, dy) {
   const p0 = planets[from];
   if (!p0 || !(dx || dy)) return -1;
   const a = Math.atan2(dy, dx);
-  let best = -1, bd = Infinity, ba = Infinity;
-  for (let i = 0; i < planets.length; i++) {
-    if (i === from) continue;
-    const p = planets[i], ex = p.x - p0.x, ey = p.y - p0.y, d = Math.hypot(ex, ey);
-    if (!(d > 0)) continue;
+  let near = Infinity;
+  const off = (p) => {
+    const ex = p.x - p0.x, ey = p.y - p0.y, d = Math.hypot(ex, ey);
+    if (!(d > 0)) return null;
     let da = Math.abs(Math.atan2(ey, ex) - a);
     if (da > Math.PI) da = TAU - da;
-    if (da > Math.PI / 3) continue;
-    if (d < bd || (d === bd && da < ba)) { bd = d; ba = da; best = i; }   // the nearest; an exact tie goes to the straighter
+    return da > Math.PI / 3 ? null : { d, da };
+  };
+  for (let i = 0; i < planets.length; i++) { const o = i === from ? null : off(planets[i]); if (o && o.d < near) near = o.d; }
+  let best = -1, ba = Infinity, bd = Infinity;
+  for (let i = 0; i < planets.length; i++) {
+    const o = i === from ? null : off(planets[i]);
+    if (!o || o.d > near * 1.3) continue;
+    if (o.da < ba || (o.da === ba && o.d < bd)) { ba = o.da; bd = o.d; best = i; }
   }
   return best;
 }
@@ -642,9 +650,13 @@ export class Menus {
     head('CREW');
     (players || []).forEach((p, i) => {
       const seat = Number.isInteger(p.seat) ? p.seat : i;
-      let xx = X + kit.seatTag(seat, X, y) + 8;
-      const nm = kit.fit(Swap.devName(p.device), 150, 13, 600);
-      kit.text(nm, xx, y + 0.5, 13, COL.label, 'left', 600); xx += kit.measure(nm, 13, 600) + 8;
+      let xx = X + kit.seatTag(seat, X, y) + 8, rw = -4;
+      for (const r of p.roles || []) rw += kit.measure(r === 'eng' ? 'ENG' : ROLE_NAME[r], 11, 700) + 16;
+      // the device name gets whatever the role chips leave, stepping down to 12u before it is cut (a captain's three
+      // chips beside "Keyboard: WASD + mouse")
+      const dn = Swap.devName(p.device), room = Math.max(60, X + W - xx - Math.max(0, rw) - 8), ns = kit.measure(dn, 13, 600) <= room ? 13 : 12;
+      const nm = kit.fit(dn, room, ns, 600);
+      kit.text(nm, xx, y + 0.5, ns, COL.label, 'left', 600); xx += kit.measure(nm, ns, 600) + 8;
       for (const r of p.roles || []) {
         const word = r === 'eng' ? 'ENG' : ROLE_NAME[r], ww = kit.measure(word, 11, 700) + 12;
         if (xx + ww > X + W) break;
@@ -659,7 +671,7 @@ export class Menus {
     y += 4;
     head('SHIP');
     const H = HULLS[cc.hull];
-    if (H) { kit.text(kit.fit(`${H.name} · ${H.perkLine || H.perkName || ''}`, W, 13, 600), X, y, 13, '#ffffff', 'left', 600); y += 18; }
+    if (H) y = kit.wrap(`${H.name} · ${H.perkLine || H.perkName || ''}`, X, y, W, 13, '#ffffff', 'left', 1.3, 600, 2) + 1;   // the perk sentence wraps, never cut
     const view = this.pauseView;   // the live campaign's (pause() refreshes it), never a dialog's copy
     const perk = cc.ally && TX.PERK && TX.PERK[cc.ally];
     if (perk && perk.name) {
@@ -672,15 +684,21 @@ export class Menus {
     const k = H ? H.cls : 1;
     const rc = typeof CA.rationCap === 'function' ? CA.rationCap(cc) : '?', ec = typeof CA.cellCap === 'function' ? CA.cellCap(cc) : '?';
     const oc = typeof TD.ordnanceCap === 'function' ? TD.ordnanceCap(k) : '?';
-    kit.text(kit.fit(`Rations ${cc.rations ?? 0}/${rc} · Energy cells ${cc.cells ?? 0}/${ec} · Ordnance ${cc.ordnance ?? 0}/${oc}`, W, 13, 600), X, y, 13, '#ffffff', 'left', 600);
+    // ordnance only once a heavy that uses it is fitted, as on the top bar (70 7.1, 11 item 6)
+    const hv = w && w.player && w.player.tech && w.player.tech.heavy && w.player.tech.heavy.id;
+    const ord = !!(hv && TD.TECH && TD.TECH[hv] && TD.TECH[hv].usesOrdnance);
+    kit.text(kit.fit(`Rations ${cc.rations ?? 0}/${rc} · Energy cells ${cc.cells ?? 0}/${ec}${ord ? ` · Ordnance ${cc.ordnance ?? 0}/${oc}` : ''}`, W, 13, 600), X, y, 13, '#ffffff', 'left', 600);
     y += 22;
     head('MISSION');
     const m = cc.mission, hint = hintOf(w);
     if (!m) { kit.text('None right now. Hail a planet to find one!', X, y, 13, COL.label, 'left', 600); y += 18; } else {
       kit.text(kit.fit(m.title || 'A mission', W, 14, 700), X, y, 14, NUDGE, 'left', 700); y += 18;
       const plan = Array.isArray(m.plan) ? m.plan : [], now = hint && hint.stage ? hint.stage - 1 : (m.stage | 0);
-      const from = clamp(now - 1, 0, Math.max(0, plan.length - 4));
-      for (let i = from; i < plan.length && i < from + 4; i++) {
+      // FRIENDS AND FOES (97u) must end above the footer: the plan shows as many rows as are left, at most 4
+      const extra = (m.bonusText || (hint && hint.bonus) ? 16 : 0) + (hint && hint.timer ? 16 : 0);
+      const fit = clamp(Math.floor((PANEL_BOTTOM - 97 - y - extra) / 16), 1, 4);
+      const from = clamp(now - 1, 0, Math.max(0, plan.length - fit));
+      for (let i = from; i < plan.length && i < from + fit; i++) {
         const st = i < now ? 'done' : i === now ? 'now' : 'later';
         if (st === 'done') kit.icon('tick', X + 7, y, 12, GOOD);
         else if (st === 'now') { c.beginPath(); c.moveTo(X + 2, y - 5); c.lineTo(X + 11, y); c.lineTo(X + 2, y + 5); c.closePath(); c.fillStyle = NUDGE; c.fill(); }
@@ -783,12 +801,14 @@ export class Menus {
     this.warpNear = near;
     const d = pl.device, roles = pl.roles || ['helm'], blocked = typeof CA.warpBlocked === 'function' ? CA.warpBlocked(w) : null;
     if (!fresh && n) {
-      // pick by direction with the fly stick (edge, then repeat while held)
-      const mag = Math.hypot(d.lx || 0, d.ly || 0), on = mag > 0.55;
+      // pick by direction with the fly stick, or a pad's D-pad (edge, then repeat while held)
+      const B = d.b || {}, sx = d.lx || 0, sy = d.ly || 0, stick = Math.hypot(sx, sy) > 0.55;
+      const vx = stick ? sx : (B.right ? 1 : 0) - (B.left ? 1 : 0), vy = stick ? sy : (B.down ? 1 : 0) - (B.up ? 1 : 0);
+      const on = Math.hypot(vx, vy) > 0.55;
       let step = false;
       if (on && !this.warpDir.on) { step = true; this.warpDir.t = 0.38; } else if (on) { this.warpDir.t -= dt; if (this.warpDir.t <= 0) { step = true; this.warpDir.t = 0.22; } }
       this.warpDir.on = on;
-      if (step) { const j = pickToward(P, this.warpSel, d.lx, d.ly); if (j >= 0) { this.warpSel = j; this._sfx('move'); } }
+      if (step) { const j = pickToward(P, this.warpSel, vx, vy); if (j >= 0) { this.warpSel = j; this._sfx('move'); } }
       if (verbPressed(d, roles, 'hail')) {
         if (blocked) { this._sfx('deny'); this.warpDeny = 0.35; } else if (typeof CA.warpTo === 'function' && CA.warpTo(w, P[this.warpSel])) return true;
       }
@@ -858,7 +878,8 @@ export class Menus {
         if (!has) continue;
         miniIcon(c, ic, ix, py + r + 9, 10, on ? '#ffffff' : COL.dim); ix += 13;
       }
-      kit.outlined(p.name, px, py + r + 22, on ? 12 : 10, on ? '#ffffff' : F.color, 'center', 700);
+      const ls = on ? 12 : 10, lw = kit.measure(p.name, ls, 700) / 2 + 4;   // a name near the edge stays inside the square
+      kit.outlined(p.name, clamp(px, MX + lw, MX + MS - lw), py + r + 22, ls, on ? '#ffffff' : F.color, 'center', 700);
     }
     // the objective: rotating diamond, its verb and a dashed ring
     const pt = hint && hint.point;

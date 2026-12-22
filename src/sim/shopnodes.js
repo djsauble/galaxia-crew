@@ -338,7 +338,10 @@ export function refitNode(w, planet, from = 'yard') {
   const svc = from === 'service';
   const opts = LINES.map((line) => stripOpt(w, pl, line, svc ? 'refit-service' : 'refit-yard'));
   opts.push(opt('back', TX.MENU.back, { act: () => { w.dialog = backTo(w, pl, svc ? 'service' : 'yard'); } }));
-  return mkNode('refit', 'refit', pl, fill(TX.MENU.refit.text, { pct: Math.round(rate * 100) }), opts, { back: 'back', data: { rate, lines } });
+  // preview: the ship as fitted (the tech bay's own), for the refit screen's 3D window
+  return mkNode('refit', 'refit', pl, fill(TX.MENU.refit.text, { pct: Math.round(rate * 100) }), opts, {
+    back: 'back', data: { rate, lines, preview: preview(c, pl, c.hull, techOf(r)) },
+  });
 }
 
 // from: 'tech' when opened from the tech bay's strip options; otherwise the refit node it came from ('yard' or

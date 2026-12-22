@@ -69,6 +69,7 @@ const USES_ORD = { singularity: 1, swarm: 1, kegs: 1 };   // fallback while TECH
 const STATUS_WORD = { burn: 'BURNING', bubbled: 'BUBBLED', stun: 'STUNNED', jammed: 'JAMMED' };
 const SHIELD_DOWN = { fore: 'FORE SHIELD DOWN!', aft: 'AFT SHIELD DOWN!' };
 const BOOST_ICON = { stuffing: 'pillow', wingman: 'sword', overclock: 'ringBolt', fed: 'cookieStar', glitter: 'sparkle', insured: 'umbrella' };
+const BANNER_SAYS = { bonus: 'BONUS! +', done: 'MISSION COMPLETE!' };   // crew lines a banner already shows
 const VIEW_EVENTS = { rep: 1, repTier: 1, pledge: 1, homePort: 1, trophy: 1, dock: 1, lastStand: 1, missionDone: 1, respawn: 1, warp: 1 };
 // Top-down silhouettes for the status block's mini ship (100 grid, nose +x, y down = starboard).
 const SIL = {
@@ -246,7 +247,13 @@ export class Hud {
     this.dockView?.event(ev);
   }
 
-  banner(b) { b.t = 0; if (this.banners.length < 6) this.banners.push(b); }
+  banner(b) {
+    b.t = 0;
+    if (this.banners.length < 6) this.banners.push(b);
+    // the campaign also says "BONUS! ..." / "MISSION COMPLETE! ..." as a crew line: the banner already says it
+    const pre = BANNER_SAYS[b.kind];
+    if (pre) for (let i = this.msgs.length - 1; i >= 0; i--) { const m = this.msgs[i]; if (m.lane === 'stack' && !m.vis && m.text.startsWith(pre)) this.msgs.splice(i, 1); }
+  }
   // A new stage, or the mission's end, makes every older stage banner stale: waiting ones go, a showing one fades out.
   dropStages() {
     for (let i = this.banners.length - 1; i >= 0; i--) {
@@ -262,6 +269,7 @@ export class Hud {
     text = String(text);
     const lane = LANE_OF[role] || 'stack';
     if (!key) for (const m of this.msgs) if (m.text === text && m.lane === lane && (!m.vis || m.t < 2)) return;   // v1 duplicate filter
+    if (lane === 'stack' && !key) for (const b of this.banners) { const pre = BANNER_SAYS[b.kind]; if (pre && (b.kind !== 'bonus' || b.won) && text.startsWith(pre)) return; }
     let waiting = 0, oldestInfo = -1;
     for (let i = 0; i < this.msgs.length; i++) {
       const m = this.msgs[i];
@@ -277,7 +285,16 @@ export class Hud {
     if (last < text.length) segs.push(text.slice(last));
     if (verb && !hasTok) segs.push({ verb });
     const life = key ? 12 : Math.max(5.5, 2.5 + 0.06 * text.length);
-    this.msgs.push({ text, tone, role, lane, segs, key, coach: !!key, t: 0, life, vis: false, done: 0, lay: null, layW: 0, layH: true, icon: key === 'swap' ? 'swap' : null });
+    const msg = { text, tone, role, lane, segs, key, coach: !!key, t: 0, life, vis: false, done: 0, lay: null, layW: 0, layH: true, icon: key === 'swap' ? 'swap' : null };
+    // a mission line or a warning jumps the queue ahead of waiting info lines and coach cards, so "they can hear you"
+    // arrives before the alarm, not after a shop tip (pills already showing keep their place)
+    let at = this.msgs.length;
+    if (!key && tone !== 'info') {
+      let from = 0;
+      for (let i = 0; i < this.msgs.length; i++) if (this.msgs[i].lane === lane && this.msgs[i].vis) from = i + 1;
+      for (let i = from; i < this.msgs.length; i++) { const m = this.msgs[i]; if (m.lane === lane && !m.vis && m.tone === 'info') { at = i; break; } }
+    }
+    this.msgs.splice(at, 0, msg);
     if (this.msgs.length > 40) this.msgs.shift();
   }
 
@@ -1113,7 +1130,7 @@ export class Hud {
     for (let i = 1; i <= n && px < 340; i++, px += 13) {
       c.beginPath(); c.arc(px + 4, y, 4, 0, TAU);
       if (i < cur) { c.fillStyle = COL.good; c.fill(); kit.icon('tick', px + 4, y, 7, COL.ink, LW26); }
-      else if (i === cur) { c.lineWidth = 2; c.strokeStyle = COL.objective; c.globalAlpha = 0.6 + 0.4 * Math.sin(t * 5); c.stroke(); c.globalAlpha = 1; }
+      else if (i === cur) { c.lineWidth = 2; c.strokeStyle = COL.objective; c.globalAlpha = 0.8 + 0.2 * Math.sin(t * 5); c.stroke(); c.globalAlpha = 1; }   // never dimmer than the later pips
       else { c.lineWidth = 1.5; c.strokeStyle = '#55607f'; c.stroke(); }
     }
     // centre (at most 560u): stage chip, objective, count, progress line

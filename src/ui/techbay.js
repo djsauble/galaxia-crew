@@ -13,8 +13,7 @@
 //   KINDS = ['tech', 'refit'], CONFIRMS = ['techConfirm', 'refitConfirm']   what the router sends here
 // ctx: the HUD canvas's 2D context (or a HudKit, as board.js accepts).
 // frame (built by the caller every frame; read-only except frame.preview; every field optional, as board.js's):
-//   w           the world: reads w.c.gold, w.c.rep / w.c.ally (tier words), and for the refit window (its data has no
-//               preview) w.c.hull, w.c.ships[w.c.hull].tech, w.c.livery
+//   w           the world: reads w.c.gold and w.c.rep / w.c.ally (tier words)
 //   t, dt       render seconds (they keep running while the sim is stopped in menus)
 //   kit         optional HudKit for ctx (the HUD's, already resized); else the screen keeps one per ctx
 //   W, H, dpr   optional CSS size of ctx's canvas (default: the kit's when given, else the canvas's)
@@ -746,7 +745,7 @@ function actionRow(kit, x, y, chip, words, on, maxW) {
 function drawRefit(node, kit, frame, frozen) {
   const d = node.data || {}, L = d.lines || [], c = kit.ctx, t = frame.t || 0;
   const w = frame.w, cc = w && w.c, f = factionOf(node.planet), tier = tierFor(cc, f);
-  const hullId = cc && cc.hull, H = HULLS[hullId];
+  const hullId = (d.preview && d.preview.hull) || (cc && cc.hull), H = HULLS[hullId];
   header(kit, 'REFIT', node.planet, tier, H ? `Fitting out: ${H.name} (class ${H.cls})` : '', gold(frame));
   if (S.rrow >= L.length) S.rrow = 0;
   const pct = Math.round((d.rate || 0) * 100);
@@ -794,8 +793,8 @@ function drawRefit(node, kit, frame, frozen) {
   kit.panel(R.x, R.y, R.w, R.h, '#ffe27a', 0.7);
   kit.icon('wrench', R.x + 22, R.y + R.h / 2, 18, '#ffe27a');
   kit.wrap(node.text || '', R.x + 42, R.y + (kit.lines(node.text || '', R.w - 56, 15, 600, 2).length > 1 ? 18 : 28), R.w - 56, 15, '#ffe27a', 'left', 1.2, 700, 2);
-  // preview: the ship as fitted with the cursor's line highlighted (refit data has no preview: built from w.c)
-  const p = (d.preview) || refitPreview(cc, f);
+  // preview: the ship as fitted (the node's data.preview) with the cursor's line highlighted
+  const p = d.preview;
   popts.hull = p ? p.hull : null; popts.tech = p ? p.tech : null; popts.livery = (p && p.livery) || 'adv';
   popts.accent = (p && p.accent) || fcol(f); popts.highlight = ln ? ln.line : null; popts.ghost = null; popts.t = t; popts.wipeTo = null;
   previewWindow(kit, frame, PREV, popts, 'YOUR SHIP');
@@ -805,13 +804,6 @@ function drawRefit(node, kit, frame, frozen) {
 const DASH = [5, 5];
 const LINE_ROLE = { gun: 'weapons', heavy: 'weapons', defense: 'eng', drive: 'helm' };
 const F_REFIT = [['move', 'choose'], ['ok', 'strip this line'], ['back', 'back']];
-const _rp = { hull: '', tech: null, livery: 'adv', accent: '' };
-function refitPreview(c, f) {
-  if (!c || !c.hull) return null;
-  const rec = c.ships && c.ships[c.hull];
-  _rp.hull = c.hull; _rp.tech = rec ? rec.tech : null; _rp.livery = c.livery || 'adv'; _rp.accent = fcol(f);
-  return _rp;
-}
 function refitDetail(kit, frame, node, ln) {
   const R = CARD, x = R.x, y = R.y, c = kit.ctx, T = TECH[ln.id], col = T && T.faction ? fcol(T.faction) : '#b9c7ee';
   const o = findOpt(node, ln.optKey);

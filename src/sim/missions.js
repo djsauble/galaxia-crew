@@ -7,7 +7,8 @@
 // The seams with those files (90 4.13), per tick of a held mission:
 //   refreshPoints + placeStructures (spawns.js), then stealthTick(w, m, dt) every tick in every state (the mission
 //   upkeep and stealth of complications.js), then the stage machine:
-//   activation: m.rt.lrng, m.rt.L (effective level), m.rt.at, respawn and spawn lists through spawnSpecs, then
+//   activation: m.rt.lrng, m.rt.L (effective level), m.rt.Lf (the same with no ease: friendly convoys and wards),
+//     m.rt.at, respawn and spawn lists through spawnSpecs, then
 //     OBJECTIVES[obj].start(w, m, st, m.rt.obj), then m.rt.comps (one state per stage.comps entry) armed with
 //     COMPS[type].arm and ticked once (so { on: 'start' } fires with the activation);
 //   active: OBJECTIVES[obj].tick(w, m, st, m.rt.obj, dt) -> { prog, done, fail, popped }; then for each comp entry
@@ -72,12 +73,13 @@ function newHint() {
 function newRt(w, m) {
   const T = tplOf(m);
   return {
-    state: 'pending', cold: true, t: 0, beatT: 0, lrng: null, stageObj: T ? T.stages[m.stage] : null, L: 0,
+    state: 'pending', cold: true, t: 0, beatT: 0, lrng: null, stageObj: T ? T.stages[m.stage] : null, L: 0, Lf: 0,
     ids: new Set(), points: {}, lastSeen: {}, obj: {}, comps: [], timers: [], bonusT: {}, stealth: null,
     wave: { k: 0, of: 0, spawnedT: 0, clearedT: 0 }, recentT: -1e9, hint: newHint(),
     // framework extras: progress, the stage anchor ref, follower points (spawns.js), prop ids, the target-practice
-    // junk, coaching keys waiting their turn, the stage last announced, reused objects
-    prog: 0, at: T ? stageAt(T, m.stage) : 'giverPlanet', dyn: {}, follow: [], props: [], junk: [], tips: [], shown: -1,
+    // junk, coaching keys waiting their turn, the stage last announced, the stages a tow replays without a word
+    // (quietBelow: the crew already did them, missionOnRespawn), reused objects
+    prog: 0, quietBelow: 0, at: T ? stageAt(T, m.stage) : 'giverPlanet', dyn: {}, follow: [], props: [], junk: [], tips: [], shown: -1,
     easeLine: false, failReason: null, hp: { x: 0, y: 0 }, hb: { text: '', gold: 0, state: 'open' }, partReq: { id: 0, part: null },
   };
 }
@@ -87,13 +89,14 @@ const rtOf = (w, m) => m.rt || (m.rt = newRt(w, m));
 // ---------------------------------------------------------------- levels (30 1.1)
 
 // max(floor, min(level, hull cap) - ease); legend missions skip the cap. Floors: 1, story chapters 2, finales 3.
-export function effectiveLevel(w, m) {
+// ease: the notches to take off (default the mission's own; 0 gives the level its friendly convoys and wards keep).
+export function effectiveLevel(w, m, ease = m && m.ease) {
   if (!m) return 1;
   const c = w && w.c, h = c && HULLS[c.hull];
   const cap = h ? CLASS.levelCap[h.cls - 1] : 8;
   const floor = num(m.easeFloor, m.finale ? 3 : m.story ? 2 : 1);
   const base = m.legend ? num(m.level, 8) : Math.min(num(m.level, 1), cap);
-  return clamp(Math.max(floor, base - (m.ease | 0)) | 0, 1, 8);
+  return clamp(Math.max(floor, base - (ease | 0)) | 0, 1, 8);
 }
 
 // ---------------------------------------------------------------- boards (30 §5)
@@ -321,10 +324,11 @@ function buildBoard(w, pl) {
   return out;
 }
 
-// The board for a planet, cached in c.offers until the campaign clears the cache (30 §5, 40 5.4).
+// The board for a planet, cached in c.offers until the campaign clears the cache (30 §5, 40 5.4). planet: an id, the
+// world's planet, or a static PLANETS row (a menu opened through hubNode without a hail): always read as the live one.
 export function offersFor(w, planet) {
   const c = w && w.c;
-  const pl = typeof planet === 'string' ? planetById(w, planet) : planet;
+  const pl = w && planet ? planetById(w, typeof planet === 'string' ? planet : planet.id) : null;
   if (!c || !pl) return [];
   if (!c.offers) c.offers = {};
   return c.offers[pl.id] || (c.offers[pl.id] = buildBoard(w, pl));
@@ -486,6 +490,7 @@ function coachKeys(st) {
   if (o === 'goto') return p.gates ? ['obj:gates'] : [];
   if (o === 'deliver') return (p.how || 'hail') === 'hail' ? ['obj:deliver'] : [];
   if (o === 'stealth') return ['obj:stealth', 'obj:stealth:w'];
+  if (o === 'scan' && p.sys && p.sys !== 'radar') return []; // the RADAR tip would mislead a lamp or a bonfire
   return OBJ_TIPS[`obj:${o}`] ? [`obj:${o}`] : [];
 }
 
@@ -541,6 +546,7 @@ function announce(w, m, T) {
   const rt = m.rt;
   if (rt.shown === m.stage) return;
   rt.shown = m.stage;
+  if (m.stage < rt.quietBelow) return; // a stage done before the tow: no banner, no line (it is done again at once)
   const st = T.stages[m.stage];
   emit(w, { type: 'missionStage', idx: m.stage, id: st.id, verb: VERB[st.obj] || 'GO' });
   sayBeat(w, m, T, st, 'pending');
@@ -551,7 +557,7 @@ function activate(w, m, T) {
   const cold = rt.cold;
   rt.stageObj = st; rt.at = stageAt(T, i);
   rt.lrng = makeRng(((m.seed | 0) * 31 + i) >>> 0 || 1);
-  rt.L = effectiveLevel(w, m);
+  rt.L = effectiveLevel(w, m); rt.Lf = effectiveLevel(w, m, 0);
   if (cold) { m.alarm = false; rt.stealth = null; rt.lastSeen = {}; rt.dyn = {}; }
   resolveDyn(w, m);
   const idBefore = w.nextId;
@@ -569,7 +575,7 @@ function activate(w, m, T) {
   const comps = st.comps || [];
   rt.comps = comps.map(() => ({ fired: false, firedT: 0, n: 0, seen: 0, nextT: 0, warnT: 0, state: null }));
   for (let k = 0; k < comps.length; k++) { const C = COMPS[comps[k].type]; if (C && C.arm) C.arm(w, m, comps[k], rt.comps[k]); }
-  sayBeat(w, m, T, st, 'start');
+  if (i >= rt.quietBelow) sayBeat(w, m, T, st, 'start');
   if (st.bossHello && BOSS_HELLO[m.target]) say(w, fillTokens(BOSS_HELLO[m.target], m), 'quest');
   if (rt.easeLine) { rt.easeLine = false; say(w, EASE_LINES[Math.floor(rt.lrng() * EASE_LINES.length)] || EASE_LINES[0], 'quest'); }
   compsTick(w, m, st, 0); // { on: 'start' } fires with the activation
@@ -617,7 +623,7 @@ function activeTick(w, m, T, dt) {
 // The objective was met (30 1.5 done). quiet: the done line is shown elsewhere (a hail delivery's dialog).
 function stageDone(w, m, T, quiet = false, popped = false) {
   const rt = m.rt, i = m.stage, st = T.stages[i], next = T.stages[i + 1];
-  if (!quiet) {
+  if (!quiet && i >= rt.quietBelow) {
     const pop = (popped || (st.obj === 'disable' && m.keep && m.keep.popped)) && beatOf(T, st, 'popped', m) != null;
     sayBeat(w, m, T, st, pop ? 'popped' : 'done');
   }
@@ -782,12 +788,13 @@ export function missionOnRespawn(w) {
   removeAll(w, m);
   clearAid(w);
   if (!T) return;
-  const st = T.stages[m.stage], counted = !!(m.rt && m.rt.state === 'failed');
+  const st = T.stages[m.stage], counted = !!(m.rt && m.rt.state === 'failed'), died = m.stage | 0;
   if (hardTimer(st) && m.keep) delete m.keep[st.id];
   m.stage = clamp(m.cp | 0, 0, T.stages.length - 1);
   if (!counted) { m.fails++; m.ease = Math.min(3, (m.ease | 0) + 1); }
   loseBonus(w, m, T);
   m.rt = newRt(w, m);
+  m.rt.quietBelow = died; // the stages between the checkpoint and this one replay without their lines
   say(w, EASE_LINES[(m.fails - 1) % EASE_LINES.length], 'quest');
   refreshHint(w, m, T);
 }

@@ -26,8 +26,9 @@
 // spin, the alarm ring over sentry turrets); this file adds what 5.11 puts around them. Mines are drawn by
 // fx/weapons.js (the keg list's mine skin); their blast is here. The ram wedge, plates, nodes and threads are fx/tech.js'.
 // API details settled here: hailing plays on `ui {name: 'hail'}` (from the crew's ship to w.nearPlanet, else the
-// nearest planet); the boarding tube runs from the crew's ship to the nearest other ship within 600 u (disabled or
-// yielded ships first) while `boardTick` events keep arriving; the scan beam shows while `scanTick` events keep coming.
+// nearest planet); the boarding tube runs from the crew's ship to the boardTick's `ship` (the mark), else the nearest
+// other ship within 600 u (disabled or yielded ships first), while `boardTick` events keep arriving; the scan beam shows
+// while `scanTick` events keep coming.
 // Screen feedback goes through fx.screen (screenfx.js) only when the crew's ship is the one acting or hit (5.14), or
 // scaled by nearness for explosions. Per frame nobody calls this module: FxLayer.sync runs its ticks (no allocation).
 import * as THREE from '../../../vendor/three.module.min.js';
@@ -1194,10 +1195,14 @@ function boardTarget(w, p) {
   }
   return best;
 }
-function onBoardTick(fx, ev) { const B = fx.ext.board; B.last = fx.time; B.prog = Math.max(0, Math.min(1, ev.prog || 0)); B.fixed = 0; }
+function onBoardTick(fx, ev) {
+  const B = fx.ext.board;
+  B.last = fx.time; B.prog = Math.max(0, Math.min(1, ev.prog || 0)); B.fixed = 0;
+  B.ship = ev.ship && typeof ev.ship === 'object' ? ev.ship : null;   // the mark (objectives.js names it)
+}
 function onBoarded(fx, ev) {
   const B = fx.ext.board, s = ev.ship && typeof ev.ship === 'object' ? ev.ship : fx.player && boardTarget(fx.w, fx.player);
-  B.last = -9; B.fixed = 0;
+  B.last = -9; B.fixed = 0; B.ship = null;
   if (!s || !fx.near(s.x, s.y)) return;
   fx.burst(STARS, 10, s.x, 12, s.y, 140, 0.6, 0, PI, 0, 0, 1.2);
   fx.ring(s.x, s.y, 0, 60 + (s.radius || 20) * 0.5, 0.3, BOARD_C, 1, 6, 0.08);
@@ -1208,7 +1213,7 @@ function tickBoard(fx, w) {
   let sx, sy, tx, ty, r0 = 0, r1 = 0;
   if (fixed) { B.prog = Math.min(1, (fx.time - B.t0) / 1.4); sx = B.sx; sy = B.sy; tx = B.tx; ty = B.ty; }
   else {
-    const p = fx.player, t = p && boardTarget(w, p);
+    const p = fx.player, m = B.ship, t = p && (m && m.alive !== false ? m : boardTarget(w, p));
     if (!t) return;
     sx = p.x; sy = p.y; tx = t.x; ty = t.y; r0 = (p.radius || 26) * 0.6; r1 = (t.radius || 20) * 0.6;
   }
@@ -1337,7 +1342,7 @@ export function install(reg0) {
     fx.ext.heat = { acc: 0, clear() { this.acc = 0; } };
     fx.ext.flare = { t: -1, r: 0, clear() { this.t = -1; } };
     fx.ext.scan = { last: -9, x: 0, y: 0, prog: 0, acc: 0, fixed: 0, until: 0, sx: 0, sy: 0, clear() { this.last = -9; this.fixed = 0; } };
-    fx.ext.board = { last: -9, prog: 0, fixed: 0, until: 0, t0: 0, sx: 0, sy: 0, tx: 0, ty: 0, clear() { this.last = -9; this.fixed = 0; } };
+    fx.ext.board = { last: -9, prog: 0, fixed: 0, until: 0, t0: 0, sx: 0, sy: 0, tx: 0, ty: 0, ship: null, clear() { this.last = -9; this.fixed = 0; this.ship = null; } };
     fx.ext.runaway = new Map();
   });
   reg.on('pickup', onPickup);

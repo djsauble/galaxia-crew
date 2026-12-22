@@ -10,6 +10,10 @@
 // tick starts o itself when the machine did not (a new stage, or time in state went backwards), and runs the
 // mission upkeep of complications.js first.
 // Read by complication triggers: o.prog, o.have (the count), o.g (gates passed), o.killed, o.wave, o.boardStart.
+// Events (90 6.6): gate { n, of, x, y }, scanTick { x, y, prog } (every 0.5 s while a scan rises), scanDone { x, y },
+// pickup { skin, x, y }, wave { n, of }, convoySafe { ship }, disabled { ship }, boardTick { prog, left, ship } (every
+// 0.5 s while boarding; ship, the mark, is extra to 90 6.6 so the boarding tube finds it), boarded { ship }, bonus.
+// pickupSeen is props.js's (a hidden pickup spotted).
 // A comp that fails the stage (a hard timer) sets o.compFail; tick returns it. missionOnHail finishes a hail
 // delivery itself (o.hailed = true also does). The disable primitive keeps w.partRequest (m.rt.partReq) while it
 // waits on a mark's part; the upkeep releases it.
@@ -62,13 +66,14 @@ export const partText = (p) => PART_TEXT[p] || (p ? String(p).toUpperCase() : 'H
 // One marker pool per hint (the markers live in h.markers until its next build, so two worlds never share them).
 const MKP = new WeakMap();
 const poolOf = (h) => { let p = MKP.get(h); if (!p) MKP.set(h, (p = { list: [], i: 0 })); return p; };
-// A pooled marker pushed onto h.markers: { kind, x, y, r, label, prog, state, n, secs, marked, route }.
+// A pooled marker pushed onto h.markers: { kind, x, y, r, label, prog, state, n, secs, marked, route }, plus a scan ring's
+// `word` (SCANNING, LIGHTING, CHARGING: shown while its progress rises; null otherwise).
 export function marker(h, kind, x, y, r = 0, label = null) {
   const p = poolOf(h);
   let k = p.list[p.i];
-  if (!k) p.list[p.i] = k = { kind, x, y, r, label, prog: null, state: null, n: 0, secs: 0, marked: false, route: null };
+  if (!k) p.list[p.i] = k = { kind, x, y, r, label, prog: null, state: null, n: 0, secs: 0, marked: false, route: null, word: null };
   p.i++;
-  k.kind = kind; k.x = x; k.y = y; k.r = r; k.label = label; k.prog = null; k.state = null; k.n = 0; k.secs = 0; k.marked = false; k.route = null;
+  k.kind = kind; k.x = x; k.y = y; k.r = r; k.label = label; k.prog = null; k.state = null; k.n = 0; k.secs = 0; k.marked = false; k.route = null; k.word = null;
   h.markers.push(k);
   return k;
 }
@@ -390,7 +395,10 @@ const scan = prim({
   },
   hint(w, m, st, o, h) {
     const p = pOf(st), pl = w.player, r = p.r ?? (o.pts ? 330 : 420);
-    const label = p.label || (p.sys === 'guns' ? 'LIGHTING' : p.sys === 'shields' ? 'CHARGING' : 'SCANNING');
+    // the ring's own label is a noun; while progress rises the HUD shows the stage's word (70 3.14), so a ring that is
+    // not filling (too little power) never reads SCANNING. A template's own label is used for both.
+    const label = p.label || (p.sys === 'guns' ? 'LIGHT' : p.sys === 'shields' ? 'CHARGE' : 'SCAN');
+    const word = p.label ? null : p.sys === 'guns' ? 'LIGHTING' : p.sys === 'shields' ? 'CHARGING' : 'SCANNING';
     let best = Infinity;
     if (o.pts) {
       let first = -1;
@@ -398,7 +406,7 @@ const scan = prim({
       for (let i = 0; i < o.pts.length; i++) {
         refPos(w, m, o.pts[i], A);
         const k = marker(h, 'ring', A.x, A.y, r, label);
-        k.prog = o.pp ? o.pp[i] : 0; k.state = o.pp && o.pp[i] >= 1 ? 'done' : 'todo'; k.n = i + 1;
+        k.word = word; k.prog = o.pp ? o.pp[i] : 0; k.state = o.pp && o.pp[i] >= 1 ? 'done' : 'todo'; k.n = i + 1;
         if (o.pp && o.pp[i] >= 1) continue;
         if (p.order && i !== first) continue;
         const d = pl ? Math.hypot(pl.x - A.x, pl.y - A.y) : 0;
@@ -408,7 +416,7 @@ const scan = prim({
       for (const s of o.seen) {
         if (!s.alive || (o.sp.get(s.id) || 0) >= 1) continue;
         const k = marker(h, 'ring', s.x, s.y, r, label);
-        k.prog = o.sp.get(s.id) || 0; k.state = 'todo';
+        k.word = word; k.prog = o.sp.get(s.id) || 0; k.state = 'todo';
         const d = pl ? Math.hypot(pl.x - s.x, pl.y - s.y) : 0;
         if (d < best) { best = d; A.x = s.x; A.y = s.y; A.vx = s.vx; A.vy = s.vy; setPoint(h, A, r * 0.7, true); }
       }
@@ -775,7 +783,7 @@ const disable = prim({
       if (!o.boardStart) { o.boardStart = true; sayOnce(w, m, st, 'boarding'); }
       o.board += dt;
       o.boardT -= dt;
-      if (o.boardT <= 0) { o.boardT = 0.5; emit(w, { type: 'boardTick', prog: Math.min(1, o.board / secs), left: Math.max(0, secs - o.board) }); }
+      if (o.boardT <= 0) { o.boardT = 0.5; emit(w, { type: 'boardTick', prog: Math.min(1, o.board / secs), left: Math.max(0, secs - o.board), ship: s }); }
     }
     R.prog = 0.5 + 0.5 * Math.min(1, o.board / secs);
     if (o.board >= secs) { R.done = true; recordClean(m, s); emit(w, { type: 'boarded', ship: s }); }
