@@ -1,0 +1,147 @@
+// Shared low-level helpers every sim module uses: events, teams, stations, ship lookup, anchors.
+// Body motion, gravity and the power formulas live here too (world.js and ships.js re-export them),
+// so ships, collisions and weapons can use them without an import cycle through world.js or ships.js.
+import { clamp, angDiff } from './util.js';
+import { SUN, TUNE } from './data.js';
+
+export const DT = 1 / 60;
+
+// ---------------------------------------------------------------- events
+
+export function emit(w, ev) { w.events.push(ev); }
+export function say(w, text, tone = 'info', role = 'all', verb = null) { w.events.push({ type: 'msg', text, tone, role, verb }); }
+export function floatText(w, x, y, str, kind = 'callout', color = null) { w.events.push({ type: 'text', x, y, str, kind, color }); }
+
+// ---------------------------------------------------------------- teams
+
+export function hostile(a, b) {
+  return (a === 'P' && b === 'E') || (a === 'E' && b === 'P') || a === 'X' || b === 'X';
+}
+
+export function canAffect(team, fromPlayer, target) {
+  return hostile(team, target.team) || (fromPlayer && target.team === 'N');
+}
+
+export function isThreat(s) {
+  return s.alive && s.team === 'E' && !s.harmless && !s.asleep && !s.disabled && !s.yielded;
+}
+
+// ---------------------------------------------------------------- ships
+
+export function arcOf(s, x, y) {
+  return s.oneArc ? 'fore' : Math.abs(angDiff(s.a, Math.atan2(y - s.y, x - s.x))) <= Math.PI / 2 ? 'fore' : 'aft';
+}
+
+// v1 lookup by station kind (v1 ships have one helm, engine and reactor; weapon stations share kind 'weapon').
+export function station(s, kind) {
+  return s.stations.find((st) => st.kind === kind);
+}
+export function stationOf(s, id) {
+  return s.stations.find((st) => st.id === id);
+}
+export function stationOff(s, id) {
+  const st = stationOf(s, id);
+  return !!st && st.offline;
+}
+
+export const radarPips = (s) => Math.min(4, s.power.radar + (s.radarBonus || 0));
+export const K = (s) => s.K ?? 1; // 0 is real (a shield generator); v1 ships have no K and count as 1
+export const heft = (s) => clamp(s.radius / 26, 0.6, 3.5);
+
+export function shipById(w, id) { return w.byId.get(id); }
+
+export function addToWorld(w, s) { w.ships.push(s); w.byId.set(s.id, s); return s; }
+export function removeShip(w, s) {
+  const i = w.ships.indexOf(s);
+  if (i >= 0) w.ships.splice(i, 1);
+  w.byId.delete(s.id);
+}
+
+// ---------------------------------------------------------------- bodies
+
+// out defaults to a fresh object for v1 render callers; sim code passes one (D31).
+export function bodyPosAt(b, t, out = {}) {
+  if (!b.orbitR) { out.x = 0; out.y = 0; return out; }
+  const a = b.ang0 + b.w * t;
+  out.x = Math.cos(a) * b.orbitR; out.y = Math.sin(a) * b.orbitR;
+  return out;
+}
+
+export function bodyVel(b, t, out = {}) {
+  if (!b.orbitR) { out.x = 0; out.y = 0; return out; }
+  const a = b.ang0 + b.w * t;
+  const v = b.w * b.orbitR;
+  out.x = -Math.sin(a) * v; out.y = Math.cos(a) * v;
+  return out;
+}
+
+// Gravity felt by the player ship, KSP-style "patched conics": inside a planet's sphere of
+// influence only that planet pulls (plus the planet's own orbital acceleration, so parking
+// orbits stay put while the planet moves); everywhere else only the sun pulls.
+const GP = { x: 0, y: 0 };
+export function gravityAt(w, x, y, t, out) {
+  for (const b of w.planets) {
+    let bx = b.x, by = b.y;
+    if (t !== w.t) { bodyPosAt(b, t, GP); bx = GP.x; by = GP.y; }
+    const dx = bx - x, dy = by - y;
+    if (Math.abs(dx) > b.soi || Math.abs(dy) > b.soi) continue;
+    const d2 = dx * dx + dy * dy;
+    if (d2 > b.soi * b.soi || d2 < 1) continue;
+    const d = Math.sqrt(d2);
+    const g = b.mu / Math.max(d2, b.radius * b.radius);
+    out.x = (dx / d) * g - b.w * b.w * bx;
+    out.y = (dy / d) * g - b.w * b.w * by;
+    return out;
+  }
+  const d2 = x * x + y * y, d = Math.sqrt(d2);
+  if (d < 1) { out.x = 0; out.y = 0; return out; }
+  const g = SUN.mu / Math.max(d2, SUN.radius * SUN.radius);
+  out.x = (-x / d) * g; out.y = (-y / d) * g;
+  return out;
+}
+
+// Resolves { a: planetId, ox, oy } | { a: 'sun', r, ang } | { a: 'belt', r, ang } | { orbit: planetId, r, ang }
+// to world position and velocity in out. The belt turns as one piece with Scallywag Rock.
+const VEL = { x: 0, y: 0 };
+function planetOf(w, id) {
+  for (const p of w.planets) if (p.id === id) return p;
+  return undefined;
+}
+export function anchorPos(w, an, out) {
+  if (an.a === 'sun') {
+    out.x = Math.cos(an.ang) * an.r; out.y = Math.sin(an.ang) * an.r; out.vx = 0; out.vy = 0;
+    return out;
+  }
+  if (an.a === 'belt') {
+    const rock = planetOf(w, 'scallywag');
+    const a = rock.ang0 + rock.w * w.t + an.ang, v = rock.w * an.r;
+    out.x = Math.cos(a) * an.r; out.y = Math.sin(a) * an.r; out.vx = -Math.sin(a) * v; out.vy = Math.cos(a) * v;
+    return out;
+  }
+  const p = planetOf(w, an.orbit ?? an.a);
+  if (an.orbit != null) { out.x = p.x + Math.cos(an.ang) * an.r; out.y = p.y + Math.sin(an.ang) * an.r; } else { out.x = p.x + (an.ox || 0); out.y = p.y + (an.oy || 0); }
+  bodyVel(p, w.t, VEL);
+  out.vx = VEL.x; out.vy = VEL.y;
+  return out;
+}
+
+// ---------------------------------------------------------------- power formulas (ships.js re-exports these)
+
+export const gunsRegen = (s) => 6 + 9 * s.power.guns;
+export const gunsDmgMul = (s) => 0.7 + 0.15 * s.power.guns;
+export const engineMul = (s) => 0.55 + 0.225 * s.power.engines;
+export const shieldPowerMul = (s) => 0.6 + 0.2 * s.power.shields;
+export const shieldRegen = (s) => 2 + 4 * s.power.shields;
+export const radarRange = (s) => 1300 + 600 * s.power.radar;
+export const warpRate = (s) => 1.5 + 1.5 * s.power.engines;
+// v2 names (10 §3). v1 equivalents where v1 has one; phase 1 replaces them with 10's formulas.
+export const thrustMul = (s) => engineMul(s);
+export const topSpeed = (s) => s.vmax * (0.7 + 0.3 * engineMul(s));
+export const shieldRegenRate = (s) => shieldRegen(s);
+export const shieldDelayFor = (s) => (s.isPlayer ? 3 - 0.5 * s.power.shields : 3);
+export const lockRange = (s) => Math.min(2400, radarRange(s));
+export const maneuverRate = () => 1;
+export const gadgetRate = () => 1;
+export const pathSeconds = (s) => 6 + 5 * s.power.radar;
+export const hullRepairRate = () => TUNE.hullRepair;
+export const hullPerRation = () => TUNE.hullPerRation;

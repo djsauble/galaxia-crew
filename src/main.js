@@ -4,9 +4,10 @@ import { GameAudio } from './audio.js';
 import { Scene3D } from './render/scene.js';
 import { Hud } from './render/hud.js';
 import { Menus } from './ui/menus.js';
-import { createWorld, stepWorld, DT } from './sim/world.js';
-import { newCampaign, startCampaign, updateCampaign, hail, serialize, deserialize } from './sim/campaign.js';
-import { applyCrew, blankControls } from './sim/crew.js';
+import { createWorld, DT } from './sim/world.js';
+import { simStep } from './sim/game.js';
+import { newCampaign, startCampaign, hail, serialize, deserialize } from './sim/campaign.js';
+import { blankControls } from './sim/crew.js';
 import { makeBot, botControls } from './sim/bots.js';
 
 const SAVE_KEY = 'galaxia-crew-save-v1';
@@ -250,7 +251,7 @@ function frame(now) {
   scene.beginFrame();
 
   if (G.mode === 'lobby') {
-    stepWorld(demo, dt); updateCampaign(demo, dt); demo.events.length = 0; demo.dialog = null;
+    simStep(demo, null, dt); demo.events.length = 0; demo.dialog = null;
     const pl = demo.planets[1];
     Object.assign(demoView, { w: hud.W, h: hud.H });
     Object.assign(demoView.cam, { tx: pl.x + 160, ty: pl.y - 120, orbit: G.time * 0.07 + 1.2, height: 760 });
@@ -284,14 +285,12 @@ function frame(now) {
     let first = true;
     while (G.acc >= DT && !w.dialog) {
       G.acc -= DT;
-      applyCrew(w, controls, DT);
+      simStep(w, controls, DT);
       if (first) { // button edges only count once per frame
         first = false;
         Object.assign(controls.weapons, { next: false, prev: false, sub: false });
         Object.assign(controls.eng, { up: false, down: false, left: false, right: false, shield: false, cell: false });
       }
-      stepWorld(w, DT);
-      updateCampaign(w, DT);
     }
     if (w.dialog) G.acc = 0;
     G.combatT -= dt;

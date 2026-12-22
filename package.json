@@ -5,7 +5,9 @@
   "description": "Local co-op space game: one ship, three stations. Static site, no build step.",
   "scripts": {
     "start": "python3 -m http.server 8080",
-    "test": "node tests/sim.test.mjs",
-    "balance": "node tests/balance.mjs"
+    "test": "node tests/run.mjs",
+    "test:full": "node tests/run.mjs --full",
+    "balance": "node tests/balance.mjs && node tests/missions.mjs sweep",
+    "smoke": "node tests/smoke/run.mjs"
   }
 }

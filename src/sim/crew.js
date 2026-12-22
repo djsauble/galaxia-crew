@@ -1,7 +1,7 @@
 // Turns the crew's control inputs (helm / weapons / engineering) into player-ship commands.
 import { angDiff, localToWorld } from './util.js';
 import { WEAPONS, POWER } from './data.js';
-import { radarRange, station, emit, say } from './world.js';
+import { radarRange, station, stationOff, emit, say } from './core.js';
 
 export const SUB_TARGETS = [null, 'engine', 'weapon', 'helm', 'reactor'];
 export const SUB_LABEL = { null: 'HULL', engine: 'ENGINE', weapon: 'WEAPONS', helm: 'HELM', reactor: 'REACTOR' };
@@ -24,6 +24,8 @@ export function engRows(s) {
   }
   return rows;
 }
+
+const MOUNT = { x: 0, y: 0 }, PART = { x: 0, y: 0 }; // scratch (D31): the gun mount and the locked part
 
 export function applyCrew(w, c, dt) {
   const s = w.player;
@@ -56,7 +58,7 @@ export function applyCrew(w, c, dt) {
   const slot = s.slots[ctl.slot];
   const wd = slot && WEAPONS[slot.weapon];
   const mountSt = s.stations[3 + ctl.slot];
-  const mount = mountSt ? localToWorld(s, mountSt.lx, mountSt.ly) : s;
+  const mount = mountSt ? localToWorld(s, mountSt.lx, mountSt.ly, MOUNT) : s;
 
   // target lock: the hostile closest to where the gunner is pointing
   const range = Math.min(2400, radarRange(s));
@@ -79,7 +81,7 @@ export function applyCrew(w, c, dt) {
     let tp = lock;
     if (ctl.sub) {
       const st = lock.stations.find((q) => q.kind === ctl.sub);
-      if (st) tp = localToWorld(lock, st.lx, st.ly);
+      if (st) tp = localToWorld(lock, st.lx, st.ly, PART);
     }
     w.lockPoint = { x: tp.x, y: tp.y };
     if (wd && wd.kind === 'bolt') {
@@ -111,25 +113,33 @@ export function applyCrew(w, c, dt) {
   if (e.repair) {
     if (row.type === 'hull') ctl.repair = 'hull';
     else if (row.type === 'station') ctl.repair = row.id;
-    else {
-      // on a power row: repair whatever needs it most
-      let worst = null;
-      for (const st of s.stations) if (st.integ < 100 && (!worst || st.integ < worst.integ)) worst = st;
-      ctl.repair = worst && worst.integ < 80 ? worst.id : s.hp < s.maxHp ? 'hull' : null;
-    }
+    else ctl.repair = autoRepairTarget(s); // on a power row: repair whatever needs it most
   }
   if (e.shield) {
     s.shieldMode = s.shieldMode === 'E' ? 'K' : 'E';
     emit(w, { type: 'ui', name: 'shieldMode' });
     say(w, s.shieldMode === 'E' ? 'Shields tuned to ENERGY (plasma, rays)' : 'Shields tuned to KINETIC (missiles, rams)', 'info', 'eng');
   }
-  if (e.cell && w.c) {
-    if (w.c.cells > 0) {
-      w.c.cells--; s.shield = s.maxShield; s.energy = 100; s.shieldDelay = 0;
-      emit(w, { type: 'ui', name: 'cell' });
-      say(w, 'Energy cell burned: shields and guns recharged!', 'good', 'eng');
-    } else say(w, 'No energy cells left!', 'warn', 'eng');
+  if (e.cell && w.c) burnCell(w, s);
+}
+
+// The most damaged station below 80%, else the hull if it is hurt, else nothing.
+export function autoRepairTarget(s) {
+  let worst = null;
+  for (const st of s.stations) if (st.integ < 100 && (!worst || st.integ < worst.integ)) worst = st;
+  return worst && worst.integ < 80 ? worst.id : s.hp < s.maxHp ? 'hull' : null;
+}
+
+// Burn one energy cell: shields and gun energy refilled.
+export function burnCell(w, s) {
+  if (w.c.cells > 0) {
+    w.c.cells--; s.shield = s.maxShield; s.energy = 100; s.shieldDelay = 0;
+    emit(w, { type: 'ui', name: 'cell' });
+    say(w, 'Energy cell burned: shields and guns recharged!', 'good', 'eng');
+    return true;
   }
+  say(w, 'No energy cells left!', 'warn', 'eng');
+  return false;
 }
 
 export function adjustPower(w, s, sys, d) {
@@ -152,3 +162,30 @@ export function adjustPower(w, s, sys, d) {
   emit(w, { type: 'ui', name: d > 0 ? 'pipUp' : 'pipDown' });
   return true;
 }
+
+export const pushPower = (w, s, sys) => adjustPower(w, s, sys, 1);
+
+// Where a +1 pip would come from: a spare pip, else the fullest other system (v1 borrow rule).
+// null when the raise would be refused: the system is already full or the reactor is offline (10 §3).
+export function powerDonor(s, sys) {
+  const p = s.power;
+  if (p[sys] >= POWER.maxPer || stationOff(s, 'reactor')) return null;
+  if (POWER.systems.reduce((a, k) => a + p[k], 0) < s.pips) return 'spare';
+  let from = null;
+  for (const k of POWER.systems) if (k !== sys && p[k] > 0 && (!from || p[k] > p[from])) from = k;
+  return from;
+}
+
+// After the pip budget drops: take pips back until the routed total fits.
+export function shrinkPower(s) {
+  const p = s.power;
+  let total = POWER.systems.reduce((a, k) => a + p[k], 0);
+  for (const k of POWER.donorStart) while (total > s.pips && p[k] > 0) { p[k]--; total--; }
+}
+
+export function repairPicks(s) {
+  return ['auto', 'hull', ...s.stations.map((st) => st.id)];
+}
+
+// v2 shield focus (10 1.9) arrives in phase 1.
+export function setFocus(w, s, focus) { s.focus = focus; }

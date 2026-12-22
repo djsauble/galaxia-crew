@@ -1,10 +1,13 @@
 // Headless balance sweep: a bot crew flies each mission type at each level.
 // Usage: node tests/balance.mjs [runs]
-import { createWorld, stepWorld, DT, planetById, refreshStats } from '../src/sim/world.js';
-import { newCampaign, startCampaign, updateCampaign, questPoint } from '../src/sim/campaign.js';
-import { applyCrew } from '../src/sim/crew.js';
+import { newWorld, simStep, DT } from '../src/sim/game.js';
+import { planetById } from '../src/sim/world.js';
+import { refreshStats } from '../src/sim/ships.js';
+import { newCampaign, startCampaign, questPoint } from '../src/sim/campaign.js';
+import { planetDialog } from '../src/sim/dialogs.js';
 import { makeBot, botControls } from '../src/sim/bots.js';
 import { HULLS } from '../src/sim/data.js';
+import { isMain } from './lib/cli.mjs';
 
 // What a crew can realistically afford by each mission level.
 export const LOADOUT = {
@@ -18,7 +21,7 @@ export const LOADOUT = {
 };
 
 export function runMission({ type, level, skill, seed, origin = 'adventurers', maxT = 300, hull }) {
-  const w = createWorld(seed);
+  const w = newWorld(seed);
   const c = newCampaign(origin);
   const lo = LOADOUT[Math.min(7, level)];
   Object.assign(c.up, lo.up || {});
@@ -44,9 +47,7 @@ export function runMission({ type, level, skill, seed, origin = 'adventurers', m
   w.tally = {};
   let minHp = 1, offline = 0, done = false, dead = false;
   while (w.t < maxT) {
-    applyCrew(w, botControls(w, bot, DT), DT);
-    stepWorld(w, DT);
-    updateCampaign(w, DT);
+    simStep(w, botControls(w, bot, DT), DT);
     w.events.length = 0;
     if (w.dialog) { // delivery arrival etc: just accept
       w.dialog = null;
@@ -78,7 +79,6 @@ function makeQuest(w, type, home) {
   throw new Error('no quest of type ' + type);
 }
 
-import { planetDialog } from '../src/sim/campaign.js';
 function offersFor(w, home) {
   w.dialog = planetDialog(w, home);
   w.dialog.options[0].act();
@@ -87,8 +87,7 @@ function offersFor(w, home) {
   return offers;
 }
 
-const isMain = import.meta.url === `file://${process.argv[1]}`;
-if (isMain) {
+if (isMain(import.meta.url)) {
   const runs = Number(process.argv[2] || 12);
   const types = process.argv[3] ? process.argv[3].split(',') : ['raid', 'recon', 'battle', 'bounty', 'delivery', 'final'];
   const skills = ['kid', 'ok', 'ace'];

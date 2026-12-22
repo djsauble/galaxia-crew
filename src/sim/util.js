@@ -40,9 +40,17 @@ export function makeRng(seed) {
   return rng;
 }
 
-// Local ship coordinates (x forward, y to the ship's right on screen) -> world.
-export function localToWorld(ship, lx, ly) {
+// Local ship coordinates (x forward, y to the ship's right on screen) -> world, written into out.
+// Sim code always passes a scratch out (D31); v1 render callers still omit it and get a fresh object.
+export function localToWorld(ship, lx, ly, out = {}) {
   const c = Math.cos(ship.a);
   const s = Math.sin(ship.a);
-  return { x: ship.x + lx * c - ly * s, y: ship.y + lx * s + ly * c };
+  out.x = ship.x + lx * c - ly * s;
+  out.y = ship.y + lx * s + ly * c;
+  return out;
+}
+
+// Level-indexed table lookup: a bad level (0, 9, NaN, undefined) never indexes past the table.
+export function lvl(table, L) {
+  return table[clamp((L | 0) || 1, 1, table.length) - 1];
 }

@@ -1,5 +1,6 @@
 // Static game data: factions, planets, hulls, weapons, upgrades.
 // Balance numbers live here so tests/balance.mjs can sweep them.
+// v1 tables (ORIGINS, HULLS, WEAPONS, AMMO, UPGRADES, CARGO, names) stay until phase 1 moves them (90 2.8).
 
 export const FACTIONS = {
   men: {
@@ -9,6 +10,7 @@ export const FACTIONS = {
     color: '#4aa8ff',
     dark: '#1d4f8a',
     shield: 'E',
+    war: true, planets: ['whiskeron', 'vulpina'], lab: 'whiskeron', yard: 'vulpina',
     motto: 'Smart, flimsy and determined. They want to rule the galaxia because "it is their destiny".',
   },
   plush: {
@@ -18,6 +20,7 @@ export const FACTIONS = {
     color: '#ff7ac8',
     dark: '#99306f',
     shield: 'K',
+    war: true, planets: ['hopperion', 'bambu'], lab: 'hopperion', yard: 'bambu',
     motto: 'Adorable, hard to resist and mischievous. They want to show everyone the power of cuteness. They may have gone too far.',
   },
   fantasy: {
@@ -27,6 +30,7 @@ export const FACTIONS = {
     color: '#6fe36a',
     dark: '#2c7a32',
     shield: 'K',
+    war: true, planets: ['quillhaven', 'grizzelda'], lab: 'quillhaven', yard: 'grizzelda',
     motto: 'A coalition of elves, dwarves and orcs who want the world to be free (and to beat up the power hungry).',
   },
   pirates: {
@@ -36,11 +40,18 @@ export const FACTIONS = {
     color: '#ff5a4a',
     dark: '#7a1f18',
     shield: 'E',
+    war: false, planets: ['scallywag'], lab: 'scallywag', yard: 'scallywag',
     motto: 'Gimme gold.',
   },
 };
 
 export const WAR_FACTIONS = ['men', 'plush', 'fantasy'];
+// v2 id lists, frozen (90 §2). The v1 tables of this file are frozen when phase 1 rewrites them.
+export const FACTION_IDS = Object.freeze(['men', 'plush', 'fantasy', 'pirates']); // display order everywhere
+export const ROLES = Object.freeze(['helm', 'weapons', 'eng']);
+export const STATION_IDS = Object.freeze(['helm', 'engine', 'reactor', 'guns', 'heavy']);
+export const LINES = Object.freeze(['gun', 'heavy', 'defense', 'drive']);
+export const SUB_CYCLE = Object.freeze([null, 'engine', 'weapons', 'helm', 'reactor']);
 
 export const ORIGINS = {
   adventurers: {
@@ -177,6 +188,7 @@ export const POWER = {
   basePips: 6,
   maxPer: 4,
   defaults: { guns: 2, engines: 2, shields: 1, radar: 1 },
+  donorStart: ['radar', 'engines', 'shields', 'guns'],
 };
 
 // Tunables shared by sim + balance tests.
@@ -195,6 +207,7 @@ export const TUNE = {
   alliedRep: 70,
   hostileRep: -25,
   finalQuests: 6,
+  techPriceMul: 1, // v2 (10 8.2): scales every tech price
 };
 
 export const CARGO = [
