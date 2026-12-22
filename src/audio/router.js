@@ -288,7 +288,7 @@ export class AudioRouter {
   _giver() { const m = this.w && this.w.c && this.w.c.mission; return m ? m.giver : null; }
   // A crash near a planet is a fluffy bump; anything else (rocks, the sun, the world edge) is a rock bump.
   _fluffy(x, y) {
-    const ps = this.w && this.w.planets;
+    const ps = this.w && (this.w.worlds || this.w.planets);
     if (!ps || x == null) return false;
     for (const p of ps) if (Math.hypot(x - p.x, y - p.y) < (p.radius || 200) + 160) return true;
     return false;

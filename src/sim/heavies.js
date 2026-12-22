@@ -7,6 +7,7 @@ import { MT } from './missiondata.js';
 import { TECH, techMk, COMBAT_LINES } from './techdata.js';
 import { emit, say, hostile, canAffect, stationOf, stationOff, K, heft, shipById, anchorPos, gunsDmgMul, lockRange } from './core.js';
 import { damageShip, applyStatus, addKick } from './damage.js';
+import { FP, launchFp, heavyZ } from './fp.js';
 
 // Caps (10 0.5): a full list skips the new spawn and charges nothing.
 const ROCKET_CAP = 64, TORP_CAP = 4, WELL_CAP = 4, FLAME_CAP = 8;
@@ -197,17 +198,22 @@ export function fireHeavy(w, s) {
   return true;
 }
 
+const AIM3 = { a: 0, pitch: 0, d: 0 }; // fp.js launchFp's answer (3D mode)
 const FIRE = { singularity: fireTorp, swarm: fireSwarm, dragonfire: fireFlame, kegs: fireKegs };
 
 // ---------------------------------------------------------------- singularity (10 4.9)
 
 function fireTorp(w, s, e, mk) {
   if (w.torps.length >= TORP_CAP) return false;
-  const ai = !s.isPlayer, m = mountOf(s, P), a = s.ctl.aim ?? s.a;
+  const ai = !s.isPlayer, m = mountOf(s, P), three = w.fp && !ai;
   const speed = ai ? e.ai.speed : e.speed;
-  let fuse = e.fuseDefault;
+  let fuse = e.fuseDefault, a = s.ctl.aim ?? s.a;
+  if (three) launchFp(w, m.x, m.y, heavyZ(s), speed, AIM3);
   const t = lockOf(w, s);
-  if (t) {
+  if (three) { // 3D mode: at what the crosshair is on, or down the sight line
+    a = AIM3.a;
+    if (w.fp.hit.ship && !w.fp.jam) fuse = clamp(AIM3.d, e.fuseMin, e.fuseMax);
+  } else if (t) {
     // the crew's fuse leads the lock point by the target's velocity; an AI's is the target's position at launch
     const lp = !ai && w.lockPoint && t === w.lock ? w.lockPoint : t;
     fuse = clamp(ai ? Math.hypot(lp.x - m.x, lp.y - m.y) : intercept(lp.x - m.x, lp.y - m.y, t.vx, t.vy, speed), e.fuseMin, e.fuseMax);
@@ -218,6 +224,7 @@ function fireTorp(w, s, e, mk) {
     team: s.team, player: !!s.isPlayer,
     dmg: e.dmg * sc, wellR: e.wellR, blast: e.blastR, pull: ai ? e.ai.pull : e.pull, bonus: (e.horizonPer || 0) * sc, bonusCap: (e.horizonCap || 0) * sc,
   };
+  if (w.fp) { k.z = heavyZ(s); k.vz = three ? Math.tan(AIM3.pitch) * speed : -k.z / Math.max(0.3, fuse / speed); }
   w.torps.push(k);
   liveAdd(s, k.id);
   heavyEvent(w, s, e, mk, m.x, m.y, a, null);
@@ -247,7 +254,9 @@ function openWell(w, k) {
     id: k.id, x: k.x, y: k.y, r: k.wellR, blast: k.blast, t: 0, dur: S.wellDur, pull: k.pull, dmg: k.dmg, eaten: 0,
     mk: k.mk, owner: k.owner, src: k.src, team: k.team, player: k.player, bonus: k.bonus, bonusCap: k.bonusCap,
   });
+  if (w.fp) { w.wells[w.wells.length - 1].z = k.z || 0; w.fp.ez = k.z || 0; }
   emit(w, { type: 'wellOpen', x: k.x, y: k.y, r: k.wellR, dur: S.wellDur, team: k.team, player: k.player });
+  if (w.fp) w.fp.ez = null;
 }
 
 // Torpedoes fly straight and open on their fuse, near a ship they can hurt, or on the sun or a planet;
@@ -258,13 +267,14 @@ export function updateTorps(w, dt) {
   for (let i = torps.length - 1; i >= 0; i--) {
     const k = torps[i];
     k.x += k.vx * dt; k.y += k.vy * dt;
+    if (k.vz) k.z += k.vz * dt;
     k.fuse -= Math.hypot(k.vx, k.vy) * dt;
     let open = k.fuse <= 0 || touchesBody(w, k.x, k.y, TORP_R);
     for (let j = 0; !open && j < w.ships.length; j++) {
       const o = w.ships[j];
       if (gone(o) || !canAffect(k.team, k.src.fromPlayer, o)) continue;
-      const dx = o.x - k.x, dy = o.y - k.y, r = o.radius + S.proxR;
-      if (dx * dx + dy * dy < r * r) open = true;
+      const dx = o.x - k.x, dy = o.y - k.y, dz = w.fp && k.player ? (o.z || 0) - k.z : 0, r = o.radius + S.proxR; // 3D mode: it may fly over
+      if (dx * dx + dy * dy + dz * dz < r * r) open = true;
     }
     if (!open) continue;
     torps[i] = torps[torps.length - 1]; torps.pop();
@@ -352,10 +362,11 @@ export function wellPull(w, obj, dt) {
 function swarmTargets(w, s, e) {
   const out = [];
   if (s.jamT > 0) return out;
-  const lock = lockOf(w, s);
+  const lock = lockOf(w, s), three = w.fp && s.isPlayer; // 3D mode: only what the sight can see
   const reach = s.isPlayer ? Math.min(e.reach, lockRange(s)) : e.reach;
   const ok = (o) => !gone(o) && o !== s && !o.asleep && !o.disabled && !o.yielded && !inSmoke(w, o, false)
-    && (o === lock ? canAffect(s.team, !!s.isPlayer, o) : hostile(s.team, o.team)) && Math.hypot(o.x - s.x, o.y - s.y) <= reach;
+    && (o === lock ? canAffect(s.team, !!s.isPlayer, o) : hostile(s.team, o.team)) && Math.hypot(o.x - s.x, o.y - s.y) <= reach
+    && (!three || o === lock || Math.abs(angDiff(s.rawAim, Math.atan2(o.y - s.y, o.x - s.x))) <= FP.swarmCone + Math.atan(o.radius / Math.max(1, Math.hypot(o.x - s.x, o.y - s.y))));
   if (lock && ok(lock)) out.push(lock);
   const max = s.isPlayer ? e.maxTargets : 1;   // the AI sends its whole volley at its target
   if (out.length < max) {
@@ -401,6 +412,7 @@ function launchRocket(w, v) {
     target: tid, sub: tid != null && tid === v.lockId ? v.sub : null, decoy: null, blind: 0, think: S.think, idx: i,
     volley: v.id, src: v.src, team: v.team, player: v.player, aim: v.aim, seek: tid == null && !v.unguided, unguided: v.unguided,
   });
+  if (w.fp) w.rockets[w.rockets.length - 1].z = heavyZ(s);
 }
 
 function decoyById(w, id) {
@@ -414,7 +426,7 @@ function acquire(w, r, R) {
   for (const o of w.ships) {
     if (gone(o) || !hostile(r.team, o.team) || o.asleep || o.disabled || o.yielded) continue;
     const dx = o.x - r.x, dy = o.y - r.y, d2 = dx * dx + dy * dy;
-    if (d2 < bd && !inSmoke(w, o, false)) { bd = d2; best = o; }
+    if (d2 < bd && !inSmoke(w, o, false) && !(w.fp && r.player && Math.abs(angDiff(r.a, Math.atan2(dy, dx))) > FP.swarmCone)) { bd = d2; best = o; }
   }
   return best;
 }
@@ -547,12 +559,14 @@ export function updateFlames(w, dt) {
     f.t += dt;
     mountOf(s, P); f.x = P.x; f.y = P.y;
     f.a = s.isPlayer ? s.ctl.aim ?? s.a : s.a;
+    if (w.fp) { f.z = heavyZ(s); f.pitch = s.isPlayer ? w.fp.pitch : 0; }
     if (s.heavy) s.heavy.cd = s.heavy.cdMax;
     for (const o of w.ships) {
       if (gone(o) || o === s || !canAffect(f.team, f.src.fromPlayer, o)) continue;
       const dx = o.x - f.x, dy = o.y - f.y, d = Math.hypot(dx, dy);
       if (d - o.radius > f.len) continue;
       if (d > 1e-6 && Math.abs(angDiff(f.a, Math.atan2(dy, dx))) > f.half + Math.atan(o.radius / d)) continue;
+      if (w.fp && s.isPlayer && d > 1e-6 && Math.abs(Math.atan2((o.z || 0) - f.z, d) - f.pitch) > f.half + Math.atan(o.radius / d)) continue;
       if (bodyBetween(w, f.x, f.y, o.x, o.y)) continue;
       hurt(w, o, f.dps * dt, f.x, f.y, D, f.src, 'dragonfire');
       const was = f.exposure.get(o.id) || 0;

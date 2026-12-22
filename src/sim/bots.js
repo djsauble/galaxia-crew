@@ -11,6 +11,7 @@ import { blankControls, powerDonor } from './crew.js';
 import { gunReach } from './weapons.js';
 import { missionHint } from './missions.js';
 import { missionBehaviour } from './botmission.js';
+import { wildHint, scanningSite } from './wilds.js';
 
 export const SKILLS = Object.freeze({
   //    v1 fields                                                                     20 9.1
@@ -50,8 +51,9 @@ export function makeBot(skill = 'ok', seed = 1) {
     hist: new Float32Array(7), histI: 0, histT: 0, histN: 0,
     pend: [tele(), tele(), tele(), tele()],
     tgtId: null, beh: null,
+    fp: { turn: null, yaw: NaN, pitch: 0, sight: 'gun', part: null }, // 3D mode's controls (fp.js): a flat aim, and the part it is after
     goal: null, goalR: 0, // set by the autopilot: a point (or planet) to fly to when nothing needs shooting
-    hint: undefined, // undefined: read missionHint(w) each step; a hint object (or null) pins it
+    hint: undefined, // undefined: read missionHint(w), else wildHint(w), each step; a hint object (or null) pins it
     uses: { heavy: 0, gadget: 0, maneuver: 0 }, // presses that went through (the item was ready)
   };
 }
@@ -60,9 +62,10 @@ export function makeBot(skill = 'ok', seed = 1) {
 export function botControls(w, bot, dt) {
   const c = clear(bot.out);
   const s = w.player;
+  if (w.fp) { bot.fp.part = null; c.fp = bot.fp; } else if (c.fp) c.fp = undefined;
   if (!s || !s.alive) return c;
   bot.t += dt;
-  const hint = bot.hint !== undefined ? bot.hint : missionHint(w); // a harness may pin a hint (tests, 30 §6 proofs)
+  const hint = bot.hint !== undefined ? bot.hint : missionHint(w) || wildHint(w); // a harness may pin a hint (tests, 30 §6 proofs)
   const m = w.c && w.c.mission;
   const quiet = !!(hint && hint.noise) && !(m && m.alarm);
   const holdFire = !!(hint && hint.holdFire);
@@ -74,10 +77,11 @@ export function botControls(w, bot, dt) {
   bot.tgtId = tgt ? tgt.id : null;
   if (tgt) fightHelm(w, bot, s, tgt, c, dt); else travelHelm(w, bot, s, hint, c);
   gunner(w, bot, s, tgt, hint, holdFire, c, dt);
-  engineer(w, bot, s, tgt, hint, c, dt);
+  engineer(w, bot, s, tgt, !tgt && scanningSite(w) ? wildHint(w) || hint : hint, c, dt); // a pilot hovering over a wild place wants RADAR
   if (!quiet) tricks(w, bot, s, holdFire, c, dt);
   bot.beh = tgt ? 'fight' : 'travel';
   if (hint) bot.beh = missionBehaviour(w, bot, hint, c, dt) || bot.beh; // phase 3: travel, hold, sweep, quiet, ...
+  if (w.fp) c.weapons.sub = false; // no part to press for in 3D mode: that button changes the sight
   return c;
 }
 
@@ -199,7 +203,7 @@ function fightHelm(w, bot, s, tgt, c, dt) {
     const reach = reachOf(s);
     R = reach > tgt.range + 60 ? Math.min(reach * 0.9, tgt.range + 70) : 200;
   }
-  let h;
+  let h, mag = 1;
   if (d > R * 1.3) h = to;
   else if (d < R * 0.6) h = to + Math.PI + bot.dir * 0.6;
   else h = to + bot.dir * (Math.PI / 2) * k.strafe;
@@ -208,13 +212,18 @@ function fightHelm(w, bot, s, tgt, c, dt) {
   if (k.flank && !tgt.immovable && shareOf(tgt) >= 0.75 && Math.abs(off) < (55 * Math.PI) / 180) {
     // a wall of shield ahead: go round the side we are already on to 0.9 x fighting distance astern
     h = toward(s, tgt.x, tgt.y, tgt.a + side * (Math.PI / 2 + 0.5), Math.max(R * 0.9, tgt.radius + s.radius + 80));
+  } else if (tgt.immovable && tgt.tag === 'wild' && w.nearWild) {
+    // it stands on the ground of a wild world: fight it from straight above, never in a dive
+    const g = w.nearWild, up = Math.atan2(tgt.y - g.y, tgt.x - g.x) + bot.dir * 0.3 * k.strafe, r = Math.max(R, 230);
+    h = toward(s, tgt.x, tgt.y, up, r);
+    if (Math.hypot(tgt.x + Math.cos(up) * r - s.x, tgt.y + Math.sin(up) * r - s.y) < 110) { mag = 0.3; c.helm.brake = 0.6; }
   } else if (tgt.type === 'frigate' && tgt.faction === 'pirates' && d < 520 && Math.abs(angDiff(tgt.a + Math.PI, from)) < Math.PI / 3) {
     h = toward(s, tgt.x, tgt.y, tgt.a + side * (Math.PI / 4), R); // never tail a keg-dropper: take its bow quarter
   }
   const dodge = teleDodge(w, bot, s);
   if (dodge != null) h = dodge;
   h = avoid(w, s, h, null);
-  c.helm.sx = Math.cos(h); c.helm.sy = Math.sin(h);
+  c.helm.sx = Math.cos(h) * mag; c.helm.sy = Math.sin(h) * mag;
 }
 
 // Heading to the point at distance r from (x, y) in direction a.
@@ -264,7 +273,7 @@ function travelHelm(w, bot, s, hint, c) {
     pt = hint.point; stop = hint.hold ? Math.max(60, (hint.radius || 200) * 0.5) : hint.radius || 250;
   } else pt = legacyPoint(w);
   if (!pt) return;
-  const body = pt.kind === 'planet' ? pt : null;
+  const body = pt.kind === 'planet' || pt.kind === 'wild' ? pt : null;
   if (body && !bot.goal) stop = body.radius + 380;
   const dx = pt.x - s.x, dy = pt.y - s.y, d = Math.hypot(dx, dy) || 1;
   const sp = Math.hypot(s.vx, s.vy);
@@ -303,7 +312,7 @@ function avoid(w, s, h, skip) {
   const ux = Math.cos(h), uy = Math.sin(h);
   AV.set = false; AV.gap = Infinity;
   circle(s, ux, uy, look, h, 0, 0, SUN.heatR + s.radius + 80);
-  for (const p of w.planets) if (p !== skip) circle(s, ux, uy, look, h, p.x, p.y, p.radius + s.radius + 120);
+  for (const p of w.worlds) if (p !== skip) circle(s, ux, uy, look, h, p.x, p.y, p.radius + s.radius + 120);
   for (const a of w.asteroids) circle(s, ux, uy, look, h, a.x, a.y, a.radius + s.radius + 25);
   for (const o of w.ships) if (o.immovable && o.alive && o !== skip) circle(s, ux, uy, look, h, o.x, o.y, o.radius + 160);
   for (const kg of w.kegs) if ((kg.armed || kg.mine) && hostile(s.team, kg.team)) circle(s, ux, uy, look, h, kg.x, kg.y, 200);

@@ -137,6 +137,10 @@ export function blankCampaign(originId) {
     encT: 45, encSeen: 0, lastEnc: null, encCount: {},
     tips: {}, flags: {},
     visits: {}, visitsTotal: 0, chat: {},
+    // exploring (91 §5; wilds.js, planetevents.js): done site → missions done when it was explored, + 1; known sites from
+    // rumours; seen worlds; relics owned; lead: the site the last rumour is about; evAt: visitsTotal at the last planet
+    // event, evSeen: how often each has come up; deal: { planet, pct } until the crew launches
+    wild: { done: {}, known: {}, seen: {}, relics: {}, lead: null, evAt: 0, evSeen: {}, deal: null },
     stats: { goldEarned: 0, goldSpent: 0, tows: 0, v1Refund: 0 },
     // runtime only, never saved
     offers: {},

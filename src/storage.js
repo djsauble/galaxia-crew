@@ -1,4 +1,4 @@
-// localStorage wrapper (40 10.1, 90 D33): the save keys, the v1 migration write-back and the trophies key.
+// localStorage wrapper (40 10.1, 90 D33): the save keys, the v1 migration write-back, the trophies key and the view key.
 // DOM-free at import time; every call takes an optional store (anything with getItem/setItem/removeItem) so the
 // Node tests can pass a fake, and every touch of storage is wrapped in try/catch (private mode, quota).
 import { serialize, deserialize } from './sim/save.js';
@@ -7,6 +7,7 @@ export const SAVE_KEY = 'galaxia-crew-save-v2';
 export const V1_KEY = 'galaxia-crew-save-v1';
 export const BACKUP_KEY = 'galaxia-crew-save-v1-backup';
 export const TROPHY_KEY = 'galaxia-crew-trophies';
+export const VIEW_KEY = 'galaxia-crew-view';
 
 const host = () => { try { return globalThis.localStorage || null; } catch { return null; } };
 function get(st, k) { try { return st ? st.getItem(k) : null; } catch { return null; } }
@@ -70,3 +71,7 @@ export function addTrophy(faction, st = host()) {
   set(st, TROPHY_KEY, JSON.stringify(t));
   return t;
 }
+
+// The view the family likes: '3d' | 'classic', or null while nobody has chosen yet (the title then points 3D out).
+export function readView(st = host()) { const v = get(st, VIEW_KEY); return v === '3d' || v === 'classic' ? v : null; }
+export const writeView = (v, st = host()) => set(st, VIEW_KEY, v === '3d' ? '3d' : 'classic');

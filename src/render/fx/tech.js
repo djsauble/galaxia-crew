@@ -17,6 +17,11 @@
 // clamp) is ShipView's; poses go through world.js poseOf, and a jump lets go of the engine ribbons (world.js cutTrails).
 // Per-frame cost: a few hundred bytes of boxed numbers in a busy frame (V8, measured headless), none in the quad loops.
 //
+// 3D mode (91 section 3, fx.fp): everything is drawn at its owner's height (FPX[0] of pools.js, put back to 0 after each
+// loop). The ram wedge is a flat drawing seen from above, so other ships carry wedge3 (a cone of light with bow shock
+// rings) and the crew's own ram is bowRush, light streaming past the window. Smoke clouds have height, and the decoy
+// stands upright with its painted face to the crew.
+//
 // API details settled here
 //   - Decoys and blueprints (60 5.4, 5.5) are made from the owner's cached geometry: the owner's ShipView (opts.views)
 //     lends its cache entry (refcounted through view.cache.get/release); without a view, FxLayer's opts.cache bakes one;
@@ -36,7 +41,7 @@ import { ToonLit } from '../light.js';
 import { makeShipMaterials, disposeShipMaterials, setTint, FX_MAX } from '../shipkit.js';
 import { modelIdFor } from '../shipdata.js';
 import { ANCHORS } from '../../sim/anchors.js';
-import { pstyle, qstyle, fxRand, fxRandN, FXR, fxRange, fxSign, hyp, bakeInked, GLYPH } from './pools.js';
+import { pstyle, qstyle, fxRand, fxRandN, FXR, fxRange, fxSign, hyp, bakeInked, GLYPH, FPX } from './pools.js';
 import { poseOf, cutTrails, FQ, fqPut, PE, RH, AP, ribHead } from './world.js';
 
 const TAU = Math.PI * 2, PI = Math.PI;
@@ -134,7 +139,7 @@ function startOver(fx, T, s, dur, mk, staged) {
   return R;
 }
 function drawOver(fx, R, s) {
-  const left = NUM[0], dt = NUM[1], r = s.radius || 26, n = R.mk >= 3 ? 8 : 6, k = MKS[R.mk], blink = left < 0.5 ? (Math.sin(left * PI * 8) > 0 ? 1 : 0.25) : 1;
+  const left = NUM[0], dt = NUM[1], r = s.radius || 26, n = R.mk >= 3 ? 8 : 6, k = MKS[R.mk], blink = (left < 0.5 ? (Math.sin(left * PI * 8) > 0 ? 1 : 0.25) : 1) * (fx.fp ? 0.6 : 1);
   const spin = R.ph + R.t * 1.3, R1 = 1.5 * r, Q = fx.qOver;
   let px = 0, pz = 0;
   for (let i = 0; i <= n; i++) {   // the nodes orbit at 1.5 r, joined by a faint lattice line
@@ -257,7 +262,8 @@ function startBrace(fx, T, s, dur, mk, staged) {
 function plateAngle(R) { return R.ph + R.t * 0.8; }
 function drawBrace(fx, R, s) {
   const left = NUM[0], dt = NUM[1], r = s.radius || 26, P = r * MKS[R.mk], ring = 1.25 * r, base = plateAngle(R), y = 0.32 * r;
-  const blink = left < 0.5 ? (Math.sin(left * PI * 8) > 0 ? 1 : 0.3) : 1, QO = fx.qOver, QA = fx.qAlpha;
+  const blink = (left < 0.5 ? (Math.sin(left * PI * 8) > 0 ? 1 : 0.3) : 1) * (fx.fp ? 0.6 : 1),   // side on, the plates of a ring overlap
+     QO = fx.qOver, QA = fx.qAlpha;
   for (let i = 0; i < PLATES; i++) {   // seven rune plates slam into place clockwise over 0.2 s, then the wall turns
     const ap = (R.t - (i * 0.2) / PLATES) / 0.06;
     if (ap <= 0) continue;
@@ -305,6 +311,7 @@ function wedgeN(fx, s, host, mk) {   // strength in NUM[0]
   const k = NUM[0];
   if (!(k > 0.01)) return;
   const p = fx.anchor(s, 'prow', 0, _a), r = s.radius || 26, a = s.a || 0, c = Math.cos(a), sn = Math.sin(a);
+  if (fx.fp) { if (s === fx.player) bowRush(fx, s, k, mk); else wedge3(fx, s, p.x, p.y, p.z, k, host, mk); return; }
   const L = 1.6 * r * MKS[mk], ax = p.x + c * 1.2 * r, az = p.z + sn * 1.2 * r, rot = a + PI, Q = fx.qUnder;
   // flat at y = -2, apex 1.2 r ahead of the prow, opening aft: a soft outer spill, the orange body, the hot white-gold core
   F[0] = 5; F[1] = ax - c * L * 0.58; F[2] = -2.3; F[3] = az - sn * L * 0.58; F[4] = L * 1.16; F[5] = 2 * L * 1.16 * Math.sin(0.6); F[6] = rot; fc(host ? HOST : RAM_OR); F[10] = (host ? 0.55 : 0.3) * k; F[11] = 0.6; F[12] = 1; F[13] = 2.5; fqPut(Q);
@@ -312,6 +319,29 @@ function wedgeN(fx, s, host, mk) {   // strength in NUM[0]
   F[0] = 5; F[1] = ax - c * L * 0.45; F[2] = -1.9; F[3] = az - sn * L * 0.45; F[4] = L * 0.9; F[5] = 2 * L * 0.9 * Math.sin(0.34); F[6] = rot; fc(RAM_HOT); F[10] = 0.9 * k; F[11] = 0.34; F[12] = 1; F[13] = 2; fqPut(Q);
   if (mk >= 3) { F[0] = 5; F[1] = ax - c * L * 0.4; F[2] = -1.8; F[3] = az - sn * L * 0.4; F[4] = L * 0.8; F[5] = 2 * L * 0.8 * Math.sin(0.2); F[6] = rot; fc(W); F[10] = 0.8 * k; F[11] = 0.2; F[12] = 1; F[13] = 2; fqPut(Q); }
   F[0] = 0; F[1] = ax - c * 0.2 * r; F[2] = 4; F[3] = az - sn * 0.2 * r; F[4] = 1.1 * r; F[5] = 1.1 * r; F[6] = 0; fc(RAM_HOT); F[10] = 0.45 * k; F[11] = 0; F[12] = 0; F[13] = 0; fqPut(fx.qOver);   // light ahead of the nose
+}
+// 3D mode. Another ship's wedge: the same three fans at the prow's height, turned to the eye, and a bow shock ring round
+// the nose, which is what a rammer looks like when it is coming straight at the glass.
+function wedge3(fx, s, px, h, pz, k, host, mk) {
+  const r = s.radius || 26, a = s.a || 0, c = Math.cos(a), sn = Math.sin(a), L = 1.6 * r * MKS[mk], ax = px + c * 1.2 * r, az = pz + sn * 1.2 * r, Q = fx.qOver, t = fx.time;
+  F[0] = 5; F[2] = h; F[6] = a + PI; F[12] = 1; F[13] = 2.5; F[14] = 0;
+  F[1] = ax - c * L * 0.58; F[3] = az - sn * L * 0.58; F[4] = L * 1.16; F[5] = 2 * L * 1.16 * Math.sin(0.6); fc(host ? HOST : RAM_OR); F[10] = (host ? 0.55 : 0.3) * k; F[11] = 0.6; fqPut(Q);
+  F[1] = ax - c * L * 0.5; F[3] = az - sn * L * 0.5; F[4] = L; F[5] = 2 * L * Math.sin(0.5); fc(RAM_OR); F[10] = 0.7 * k; F[11] = 0.5; fqPut(Q);
+  F[1] = ax - c * L * 0.45; F[3] = az - sn * L * 0.45; F[4] = L * 0.9; F[5] = 2 * L * 0.9 * Math.sin(0.34); fc(RAM_HOT); F[10] = 0.7 * k; F[11] = 0.34; fqPut(Q);
+  F[0] = 0; F[1] = ax; F[3] = az; F[4] = F[5] = 0.9 * r; F[6] = 0; fc(RAM_HOT); F[10] = 0.6 * k; F[11] = 0; F[12] = 0; F[13] = 0; fqPut(Q);
+  for (let i = 0; i < 2; i++) {
+    const q = (t * 2.2 + i * 0.5) % 1;
+    F[0] = 1; F[1] = ax - c * L * q; F[3] = az - sn * L * q; F[4] = F[5] = (0.5 + 1.9 * q) * r; fc(host ? HOST : RAM_OR); F[10] = 0.6 * k * (1 - q); F[11] = 0.1; F[12] = 0; F[13] = 2; fqPut(Q);
+  }
+}
+// The crew's own charge, from the seat: hot rings rush in from ahead and open round the glass, sparks fly past it.
+function bowRush(fx, s, k, mk) {
+  const r = s.radius || 26, a = s.a || 0, c = Math.cos(a), sn = Math.sin(a), Q = fx.qOver;
+  F[0] = 1; F[2] = 0.4 * r; F[6] = 0; F[11] = 0.09; F[12] = 0; F[13] = 2; F[14] = 0;
+  for (let i = 0; i < 4; i++) {
+    const q = (fx.time * 1.7 + i * 0.25) % 1, d = r * (9 - 6.6 * q);
+    F[1] = s.x + c * d; F[3] = s.y + sn * d; F[4] = F[5] = r * (2.2 + 1.4 * q) * MKS[mk]; fc(i % 2 ? RAM_OR : RAM_HOT); F[10] = 0.55 * k * Math.sin(PI * q); fqPut(Q);
+  }
 }
 function startRam(fx, T, s, dur, mk, staged) {
   const R = startRun(fx, T, s, RAM_K, dur, mk, staged);
@@ -332,13 +362,13 @@ function drawRam(fx, R, s, live) {   // wedge strength in NUM[0], fxDt in NUM[1]
   const L = 1.6 * r * MKS[R.mk], ax = px + c * 1.2 * r, az = pz + sn * 1.2 * r;
   for (let j = 0; j < 2; j++) {
     const t = a + PI + (j ? 0.5 : -0.5);
-    RH[0] = ax + Math.cos(t) * L; RH[1] = -2; RH[2] = az + Math.sin(t) * L; ribHead(fx.ribbons, R.rib[j]);
+    RH[0] = ax + Math.cos(t) * L; RH[1] = fx.fp ? AP[1] : -2; RH[2] = az + Math.sin(t) * L; ribHead(fx.ribbons, R.rib[j]);
   }
   R.acc += cnt(R, 30) * dt * fx.quality;
   while (R.acc >= 1) {
     R.acc -= 1; fxRandN(3);
     const t = a + PI + (FXR[0] * 2 - 1) * 0.6, sp = 120 + 140 * FXR[1];
-    PE[0] = ax; PE[1] = 2; PE[2] = az; PE[3] = (s.vx || 0) * 0.5 + Math.cos(t) * sp; PE[4] = 30 * FXR[2]; PE[5] = (s.vy || 0) * 0.5 + Math.sin(t) * sp; PE[6] = MKS[R.mk];
+    PE[0] = ax; PE[1] = fx.fp ? AP[1] : 2; PE[2] = az; PE[3] = (s.vx || 0) * 0.5 + Math.cos(t) * sp; PE[4] = fx.fp ? 240 * (FXR[2] - 0.5) : 30 * FXR[2]; PE[5] = (s.vy || 0) * 0.5 + Math.sin(t) * sp; PE[6] = MKS[R.mk];
     fx.pe(RAM_P);
   }
 }
@@ -465,7 +495,7 @@ function trailTouch(fx, T, w, L) {
       if (p.owner === s.id) continue;
       const dx = s.x - p.x, dy = s.y - p.y, rr = (p.r || 40) + (s.radius || 20);
       if (dx * dx + dy * dy > rr * rr) continue;
-      fx.glow(p.x, 4, p.y, 60, FIRE, 0.9, 0.2, 1.3); fx.burst(LICK, 12, p.x, 3, p.y, 140, 0.6);
+      fx.glow(p.x, 4, p.y, 60, FIRE, 0.9, 0.2, 1.3); fx.burst(LICK, 12, p.x, 3, p.y, 140, 0.6);   // on the trail's own level
       ts.flareT = 0.35;
       break;
     }
@@ -491,13 +521,13 @@ function drawCloud(fx, c, idx, per, now) {
     if (dx * dx + dz * dz < rr * rr) a *= 0.25;   // the crew never loses their ship in their own smoke
     if (a < 0.01) continue;
     if (j % 5 === 0) _c.copy(SMOKE_T); else _c.copy(SMOKE_A).lerp(SMOKE_B, age);
-    F[0] = 12; F[1] = x; F[2] = 12 + j * 0.3; F[3] = z; F[4] = size; F[5] = size; F[6] = ang + h2 * 6; fc(_c); F[10] = a; F[11] = GLYPH.puff; F[12] = 0; F[13] = 0; fqPut(QA);
+    F[0] = 12; F[1] = x; F[2] = fx.fp ? (h1 + h3 - 1) * R * 0.55 : 12 + j * 0.3; F[3] = z; F[4] = size; F[5] = size; F[6] = ang + h2 * 6; fc(_c); F[10] = a; F[11] = GLYPH.puff; F[12] = 0; F[13] = 0; fqPut(QA);
   }
   for (let k = 0; k < 12; k++) {   // mirror glints flickering white and cyan
     const f = Math.sin(now * 9 + k * 2.3 + base);
     if (f < 0.55) continue;
     const g1 = RT[(base + 150 + k * 2) & 255], g2 = RT[(base + 151 + k * 2) & 255], a = g1 * TAU + t * 0.2, d = R * 0.7 * Math.sqrt(g2) * grow;
-    F[0] = 12; F[1] = c.x + Math.cos(a) * d; F[2] = 30 + k; F[3] = c.y + Math.sin(a) * d; F[4] = 14; F[5] = 14; F[6] = now * 2 + k; fc(k % 2 ? CYAN : W); F[10] = ((f - 0.55) / 0.45) * fade; F[11] = GLYPH.shard; F[12] = 0; F[13] = 0; fqPut(QO);
+    F[0] = 12; F[1] = c.x + Math.cos(a) * d; F[2] = fx.fp ? (g1 - 0.5) * R * 0.8 : 30 + k; F[3] = c.y + Math.sin(a) * d; F[4] = 14; F[5] = 14; F[6] = now * 2 + k; fc(k % 2 ? CYAN : W); F[10] = ((f - 0.55) / 0.45) * fade; F[11] = GLYPH.shard; F[12] = 0; F[13] = 0; fqPut(QO);
   }
 }
 function drawClouds(fx, w, L) { const T = fx.ext.tech, n = L.length, per = n > 2 ? 32 : 48; for (let i = 0; i < n; i++) drawCloud(fx, L[i], i, per, fx.time); if (T) T.simClouds = n; }
@@ -607,6 +637,9 @@ class Pairs {
       if (P.ok) {
         P.g.position.set(d.x, 6 + Math.sin(now * 5 + d.id) * 1.5, d.y);
         P.g.rotation.set(wob, -a, 0);
+        const up = fx.fp && fx.player ? PI / 2 : 0;   // 3D mode: the cut-out stands on its stick and shows its face to the crew
+        if (P.card.rotation.x !== up) P.card.rotation.x = up;
+        if (up) P.g.rotation.set(0, Math.atan2(fx.player.x - d.x, fx.player.y - d.y), wob * 0.6);
         P.card.scale.set(P.k, P.k * 0.06 * fade + 0.0001, P.k);
       }
     }
@@ -618,7 +651,7 @@ class Pairs {
       const tw = Math.sin(now * 7 + i * 2.2 + d.id);
       if (tw <= 0) continue;
       const o = (i ? -0.35 : 0.3) * r, ca = Math.cos(a), sa = Math.sin(a);
-      F[0] = 11; F[1] = d.x + ca * o - sa * (i ? 0.2 : -0.15) * r; F[2] = 14; F[3] = d.y + sa * o + ca * (i ? 0.2 : -0.15) * r; F[4] = 18; F[5] = 18; F[6] = 0; fc(W); F[10] = tw * fade; F[11] = 14; F[12] = 0; F[13] = 0; fqPut(fx.qOver);
+      F[0] = 11; F[1] = d.x + ca * o - sa * (i ? 0.2 : -0.15) * r; F[2] = 14; F[3] = d.y + sa * o + ca * (i ? 0.2 : -0.15) * r; if (fx.fp) F[2] = (i ? 0.45 : -0.1) * r; F[4] = 18; F[5] = 18; F[6] = 0; fc(W); F[10] = tw * fade; F[11] = 14; F[12] = 0; F[13] = 0; fqPut(fx.qOver);
     }
   }
   // a BLINK blueprint where the ship left
@@ -630,7 +663,7 @@ class Pairs {
     const m = s.maneuver, d = drvOf(s), again = !!(d && d.id === 'blink' && mkOf(d) >= 3 && m && m.cooldown > 0 && m.charge >= m.cooldown);
     const P = this.acquire(2, ++this.seq, s, x, y, a, again ? 1 : 0.4);
     if (twin) { twin.life = Math.max(twin.life, twin.t + 0.6); twin.glow = 1; if (P) { P.life = 0.6; P.glow = 1; } }   // Double Blink: both stay glowing
-    if (P && P.ok) { P.g.position.set(x, 0, y); P.g.rotation.set(0, -a, 0); P.card.scale.set(P.k, P.k, P.k); }
+    if (P && P.ok) { P.g.position.set(x, fx.fp ? s.z || 0 : 0, y); P.g.rotation.set(0, -a, 0); P.card.rotation.x = 0; P.card.scale.set(P.k, P.k, P.k); }
     return P;
   }
   tick(dt, now) {
@@ -856,6 +889,7 @@ function tickRuns(fx, T, dt) {
     const R = L[i], s = R.ship;
     if (!R.kind) continue;
     if (!s || s.alive === false || s.gone) { freeRun(fx, R); continue; }
+    if (fx.fp) FPX[0] = s.z || 0;
     R.t += dt;
     if (R.end >= 0) {   // only a missed ram gutters on
       R.end += dt;
@@ -875,6 +909,7 @@ function tickRuns(fx, T, dt) {
     else if (R.kind === BRACE_K) drawBrace(fx, R, s);
     else if (R.kind === RAM_K) { NUM[0] = Math.min(1, R.t / 0.15) * (1 + 0.1 * Math.sin(R.t * 125.7)); drawRam(fx, R, s, true); }
   }
+  FPX[0] = 0;
 }
 // Passive looks and bookkeeping for every ship near the camera, and runs picked up from the timers when an event was
 // missed (a layer built mid-effect).
@@ -885,6 +920,7 @@ function tickShips(fx, T, w, dt) {
     if (s.alive === false) continue;
     const ts = tstOf(fx, s);
     if (!ts) continue;
+    if (fx.fp) FPX[0] = s.z || 0;
     const d = defOf(s), v = drvOf(s), r = s.radius || 26, near = fx.near(s.x, s.y);
     if (s.overT > 0 && !runFor(T, s, OVER_K)) startRun(fx, T, s, OVER_K, s.overT, mkOf(d), false);
     if (s.patchT > 0 && !runFor(T, s, PATCH_K)) { const R = startRun(fx, T, s, PATCH_K, s.patchT, mkOf(d), false); if (R) for (let j = 0; j < 3; j++) R.rib[j] = fx.ribbons.alloc(5, MINT, PINK, 1, 0.3); }
@@ -925,6 +961,7 @@ function tickShips(fx, T, w, dt) {
     if (st) for (let j = 0; j < st.length; j++) if (st[j].offline) off |= 1 << (STI[st[j].id] ?? 7);
     ts.off = off; ts.burn = s.burnT > 0 ? 1 : 0; ts.bub = (s.bubStage | 0) > 0 || s.bubN >= 1 ? 1 : 0; ts.hp = s.hp; ts.a = s.a || 0; ts.aOk = 1;
   }
+  FPX[0] = 0;
 }
 function tick(fx, w, simDt, dt) {
   const T = fx.ext.tech;

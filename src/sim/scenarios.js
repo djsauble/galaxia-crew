@@ -1,6 +1,7 @@
 // Reference fights and debug starts shared by the tests, the fight sweep and main.js's ?scenario= (90 8.9):
 // the reference loadouts (LOADOUT, 20 8.2), applyLoadout, and buildScenario for 'raid', 'finale', 'range' and
-// 'tpl' (one mission template, accepted and ready to fly: tests/missions.mjs and ?scenario=tpl).
+// 'tpl' (one mission template, accepted and ready to fly: tests/missions.mjs and ?scenario=tpl) and 'wild' (the crew
+// arriving at a place on a wild world, 91 §5).
 import { TAU, clamp } from './util.js';
 import { FACTIONS, FACTION_IDS, WAR_FACTIONS, LINES, PLANETS, SUN, WORLD_R } from './data.js';
 import { bodyPosAt } from './core.js';
@@ -14,6 +15,8 @@ import { spawnShip, spawnGroup, buildSquad } from './enemies.js';
 import { newCampaign, startCampaign, makePlayerShip, setRep, pledge } from './campaign.js';
 import { offersFor, acceptMission, reviveMission, storyInit } from './missions.js';
 import { missionAnchor } from './spawns.js';
+import { siteWorld } from './wilds.js';
+import { WILD_BY_ID, SITE_BY_ID, SITE_WORLD } from './wilddata.js';
 
 const KITS = ['men', 'plush', 'fantasy', 'pirates'];
 const FINALE_LEVEL = [5, 7, 8]; // the finale flown in a class 1 / 2 / 3 hull uses that level's row (20 8.2)
@@ -89,7 +92,7 @@ function quietPoint(w, out = { x: 0, y: 0 }) {
     for (let i = 0; i < 32; i++) {
       const a = (i / 32) * TAU, x = Math.cos(a) * R, y = Math.sin(a) * R;
       let m = R - SUN.heatR;
-      for (const p of w.planets) {
+      for (const p of w.worlds) {
         for (let t = 0; t <= 300 && m > best; t += 20) {
           bodyPosAt(p, w.t + t, BP);
           m = Math.min(m, Math.hypot(BP.x - x, BP.y - y) - p.soi);
@@ -114,11 +117,14 @@ function quietPoint(w, out = { x: 0, y: 0 }) {
 // fresh offer, for the save tests). See tplScenario.
 // → { kind, level, cls, kit, fleet, tech, point, foes: [ids], allies: [ids], boss } (tpl adds tpl, planet, mission)
 //   or null for an unknown kind or template.
+// wild: tpl is a world or a site of wilddata.js (default: the first site of Mossball), level and kit as for a raid; no random
+// encounters and nothing saved up. → { kind, level, cls, kit, world, site, point, foes, allies, boss }.
 export function buildScenario(w, opts = {}) {
   const o = readOpts(w, opts);
   if (o.kind === 'range') return range(w, o);
   if (o.kind === 'raid' || o.kind === 'finale') return fight(w, o);
   if (o.kind === 'tpl') return tplScenario(w, o, opts);
+  if (o.kind === 'wild') return wildScenario(w, o, opts);
   return null;
 }
 
@@ -193,6 +199,20 @@ function fight(w, o) {
   const ax = P.x + ux * (D - 300), ay = P.y + uy * (D - 300);
   for (const s of spawnGroup(w, ['frigate', 'fighter', 'fighter', 'scout'], o.kit, 'P', ax, ay, Math.min(8, L + 1), { tag: 'ally', mode: 'follow', home: w.player, homeR: 220, hpMul: 1.5, dmgMul: 1.3, a: dir + Math.PI }, 140)) info.allies.push(s.id);
   return info;
+}
+
+// The crew at rest above a wild world, a little to one side of the place it came for, nose on to it.
+function wildScenario(w, o, opts) {
+  const id = opts.tpl || 'mossball', siteId = SITE_BY_ID[id] ? id : WILD_BY_ID[id] ? WILD_BY_ID[id].sites[0].id : null;
+  if (!siteId) return null;
+  if (!w.c) startCampaign(w, newCampaign(o.kit === 'pirates' ? 'pirates' : 'adventurers'));
+  const c = w.c, b = w.wilds.find((q) => q.id === SITE_WORLD[siteId]), s = b.sites.find((q) => q.id === siteId);
+  c.encT = 1e9;
+  applyLoadout(w, c, o.level, o.kit, techFor(o, o.level));
+  c.missionsDone = Math.max(c.missionsDone, o.level - 1);
+  const at = siteWorld(b, s), P = siteWorld(b, { ang: s.ang + 0.35 }, {}, 950);
+  place(w.player, P.x, P.y, Math.atan2(at.y - P.y, at.x - P.x));
+  return { kind: 'wild', level: o.level, cls: HULLS[c.hull].cls, kit: o.kit, fleet: o.fleet, tech: typeof o.tech === 'string' ? o.tech : 'custom', world: b.id, site: s.id, point: at, foes: [], allies: [], boss: null };
 }
 
 // The firing range: no campaign (w.c null, w.range true), the crew's ship alone in quiet space, and a row of
@@ -293,7 +313,7 @@ function shortOf(w, ax, ay, fx, fy, dist) {
     const a = a0 + (i % 2 ? 1 : -1) * Math.ceil(i / 2) * (TAU / 24);
     const x = ax + Math.cos(a) * dist, y = ay + Math.sin(a) * dist, r = Math.hypot(x, y);
     let score = Math.min(r - SUN.heatR - 1400, WORLD_R - 700 - r);
-    for (const p of w.planets) score = Math.min(score, Math.hypot(p.x - x, p.y - y) - p.radius - 700);
+    for (const p of w.worlds) score = Math.min(score, Math.hypot(p.x - x, p.y - y) - p.radius - 700);
     if (score > 0) { PS.x = x; PS.y = y; return PS; }
     if (score > bestScore) { bestScore = score; best = a; }
   }

@@ -23,6 +23,10 @@
 // Draw calls: one InstancedMesh per prop skin in use (ToonLit, ink outline baked in with the kit's Bake; hidden while
 // empty), rocks in three shapes (only with rockMeshes), one rib batch while an outpost barrier stands, one light-pillar
 // batch while a beacon is `next`. Every glow, ring, puff and sparkle is a frame quad (FxLayer's batches).
+// 3D mode (w.fp, 91): everything flat turns to the eye by itself (frameQuad's flat 1). On top of that a race gate stands
+// upright and turns its open side to the crew until they are close, then holds still while they fly through it; pickups are
+// drawn half again as big; weather is a bank of cloud with height, not a sheet; lamps shine from where the lamp is; and
+// what belongs to a structure sits at its height (s.z).
 // Not here (other owners): mines (FxLayer's keg mesh), structure models and turret aim lines (ShipLayer / fx/world.js),
 // the barrier dome itself (ShieldBatch, via FxLayer), HUD rings and markers (overlays.js).
 import * as THREE from '../../vendor/three.module.min.js';
@@ -49,7 +53,7 @@ const PICK_GLOW = { crate: C('#ffe27a'), pod: C('#9ff3ff'), barrel: C('#8dffa8')
 const COL = {
   white: C('#ffffff'), idle: C('#ffe9b0'), next: C('#9ff3ff'), done: C('#7dff8a'), gold: C('#ffd34d'), warm: C('#ffb86b'),
   swirl: C('#b28dff'), shield: C('#6fd3ff'), barrier: C('#ffe9a8'), core: C('#ffe27a'), mint: C('#8dffa8'),
-  sentry: C('#ffe27a'), hostile: C('#ff3b2e'), dust: C('#b0764a'), pink: C('#ffc4e6'), ink: C('#05061a'), lit: C('#ffe9a8'),
+  sentry: C('#ffe27a'), hostile: C('#ff3b2e'), dust: C('#b0764a'), pink: C('#ffc4e6'), ink: C('#05061a'), murk: C('#231a57'), lit: C('#ffe9a8'),
   fire: [C('#ffb02e'), C('#5dff7a'), C('#ff5a2a')], pastel: [C('#ff9fe0'), C('#9ff3ff'), C('#fff3a0'), C('#8dffc8')],
   leaf: C('#8ce06a'), rib: C('#e6f8ff'),
 };
@@ -301,7 +305,7 @@ export class PropLayer {
     this.recs = new Map(); this.structs = new Map();
     this.ghosts = []; for (let i = 0; i < 8; i++) this.ghosts.push({ on: false, skin: 'crate', x: 0, y: 0, t: 0 });
     this.snaps = []; for (let i = 0; i < 8; i++) this.snaps.push({ on: false, x0: 0, y0: 0, x1: 0, y1: 0, t: 0 });
-    this.t = 0; this.frameNo = 0; this.alarmT = -99; this.w = null; this.quads = 0; this.lastDt = 0;
+    this.t = 0; this.frameNo = 0; this.alarmT = -99; this.w = null; this.quads = 0; this.lastDt = 0; this.fp = false; this.pl = null;
   }
   build(w) { this.recs.clear(); this.structs.clear(); this.w = w; for (const g of this.ghosts) g.on = false; for (const s of this.snaps) s.on = false; }
   dispose() {
@@ -316,7 +320,7 @@ export class PropLayer {
   // ---------------------------------------------------------------- per-prop records
   rec(id) {
     let r = this.recs.get(id);
-    if (!r) this.recs.set(id, r = { f: 0, state: null, doneT: -99, flashT: -99, spinT: -99, dish: 0, seenT: -99 });
+    if (!r) this.recs.set(id, r = { f: 0, state: null, doneT: -99, flashT: -99, spinT: -99, dish: 0, seenT: -99, face: 9 });
     r.f = this.frameNo;
     return r;
   }
@@ -353,7 +357,7 @@ export class PropLayer {
   sync(w, simDt, fxDt, cam) {
     this.w = w; this.frameNo++; this.lastDt = fxDt || 0;
     const t = (this.t += fxDt || 0), F = this.fx;
-    this.quads = 0; this.np = 0;
+    this.quads = 0; this.np = 0; this.fp = !!w.fp; this.pl = w.player || null;
     const LS = this.list;
     for (let i = 0; i < LS.length; i++) this.n[LS[i]] = 0;
     const fxX = cam ? (cam.focus ? cam.focus.x : cam.x) ?? 0 : (w.player ? w.player.x : 0);
@@ -431,9 +435,10 @@ export class PropLayer {
     else if (p.restT > 0) { const k = 1 + 0.05 + 0.05 * sin(t * TAU * 3); sx = sy = sz = k; }
     const seen = clamp01((t - r.seenT) / 0.3), pop = r.seenT > -90 && seen < 1 ? seen * (1.25 - 0.25 * seen) : 1;
     sx *= pop; sy *= pop; sz *= pop;
+    if (this.fp) { sx *= 1.5; sy *= 1.5; sz *= 1.5; }
     this.put(skin, p.x, 6 + bob, p.y, yaw, sx, sy, sz, rx, rz);
     const gc = PICK_GLOW[skin];
-    this.q(S_GLOW, p.x, -4, p.y, 72, 72, 0, gc, 0.25);
+    if (this.fp) this.q(S_GLOW, p.x, 6 + bob, p.y, 96, 96, 0, gc, 0.4); else this.q(S_GLOW, p.x, -4, p.y, 72, 72, 0, gc, 0.25);
     const g = fract(t / 2 + rnd(id + 7));
     if (g < 0.075) this.q(S_STAR, p.x + 5, 16 + bob, p.y - 3, 18, 18, 0, COL.white, sin(g / 0.075 * Math.PI) * 0.9, 6);
     if (seen < 1 && r.seenT > -90) this.ring(p.x, 4, p.y, 60 * (1 - seen), gc, 0.8 * (1 - seen), 0.06);
@@ -460,7 +465,7 @@ export class PropLayer {
     const dk = t - r.doneT;
     if (dk >= 0 && dk < 0.6) {   // the moment it is done: one ring and a spray of sparks
       const k = dk / 0.5; if (k < 1) this.ring(x, 3, y, 200 * k * (2 - k), skin === 'banner' ? COL.gold : COL.done, 0.8 * (1 - k), 0.05);
-      for (let i = 0; i < 12; i++) { const a = i * TAU / 12 + id, d = 20 + dk * 140, u = dk / 0.6; this.q(skin === 'banner' ? S_GLYPH : S_STAR, x + cos(a) * d, 10 + dk * 40 - dk * dk * 60, y + sin(a) * d, 10, 10, a, skin === 'banner' ? COL.leaf : COL.done, 1 - u, skin === 'banner' ? G_LEAF : 6); }
+      for (let i = 0; i < 12; i++) { const a = i * TAU / 12 + id, d = 20 + dk * 140, u = dk / 0.6; this.q(skin === 'banner' ? S_GLYPH : S_STAR, x + cos(a) * d, 10 + dk * 40 - dk * dk * 60 + (this.fp ? sin(i * 2.4) * d * 0.7 : 0), y + sin(a) * d, this.fp ? 20 : 10, this.fp ? 20 : 10, a, skin === 'banner' ? COL.leaf : COL.done, 1 - u, skin === 'banner' ? G_LEAF : 6); }
     }
     const yaw = rnd(id + 1) * TAU;
     switch (skin) {
@@ -468,13 +473,17 @@ export class PropLayer {
       case 'post': {
         const spin = t - r.spinT < 0.35;
         r.dish += (spin ? 7 : 0.35) * (this.lastDt || 0.016);
-        this.put('post', x, 0, y, yaw, 1, 1, 1); this.put('postHead', x, 0, y, r.dish, 1, 1, 1);
+        // 3D: a post on a wild world marks its place from far off, and sinks out of the way before it stands in the picture
+        const up = this.fp && p.tag === 'wild' && this.pl ? clamp01((hypot(x - this.pl.x, y - this.pl.y) - 260) / 140) : 1;
+        if (up <= 0) break;
+        this.put('post', x, (up - 1) * 48, y, yaw, 1, 1, 1); this.put('postHead', x, (up - 1) * 48, y, r.dish, 1, 1, 1);
         if (fract(t * 0.8 + ph) < 0.4 || st !== 'idle') this.q(S_GLOW, x, 46, y, 26, 26, 0, st === 'idle' ? COL.hostile : sc, bright);
         break;
       }
       case 'gate': {
         const fk = clamp01(1 - (t - r.flashT) / 0.4);
         _c.copy(COL.white).lerp(COL.done, fk); if (fk > 0) _c.multiplyScalar(1 + fk * 0.8);
+        if (this.fp) { this.gate3(r, x, y, t, sc, st, fk); break; }
         this.put('gate', x, -6, y, 0, 1, 1, 1, 0, 0, _c);
         for (let i = 0; i < 8; i++) {   // eight chevron lights chasing around the hoop
           const a = i * TAU / 8, k = fract(t * 0.9 - i / 8), lv = 0.25 + 0.75 * k * k * k;
@@ -518,6 +527,27 @@ export class PropLayer {
     }
   }
 
+  // 3D mode's gate (tint in _c). r.face: where its open side looks, 9 = not set yet
+  gate3(r, x, y, t, sc, st, fk) {
+    const p = this.pl, dx = p ? p.x - x : 1, dy = p ? p.y - y : 0, d = hypot(dx, dy), to = atan2(dy, dx);
+    if (r.face > 8) r.face = to;
+    else if (d > 260) {   // either side will do: the shorter way round
+      let da = to - r.face; da -= Math.round(da / Math.PI) * Math.PI;
+      r.face += da * min(1, this.lastDt * 2.5);
+    }
+    const ux = -sin(r.face), uy = cos(r.face);
+    this.put('gate', x, 0, y, -r.face, 1, 1, 1, 0, -Math.PI / 2, _c);
+    for (let i = 0; i < 8; i++) {
+      const a = i * TAU / 8, k = fract(t * 0.9 - i / 8), lv = 0.35 + 0.65 * k * k * k;
+      this.q(S_GLOW, x + ux * cos(a) * 90, sin(a) * 90, y + uy * cos(a) * 90, 34, 34, 0, fk > 0 ? COL.done : sc, lv * (st === 'idle' ? 0.6 : 1), 0, 0, 5);
+    }
+    if (st === 'next') {   // rings fall into the hoop: fly here
+      for (let i = 0; i < 2; i++) { const k = fract(t * 0.6 + i / 2); this.ring(x, 0, y, 90 + 70 * (1 - k), COL.next, 0.5 * k, 0.04); }
+      this.q(S_GLOW, x, 0, y, 190, 190, 0, COL.next, 0.16 + 0.06 * sin(t * 4));
+    }
+    if (fk > 0) { this.ring(x, 0, y, 92, COL.done, fk, 0.1); const k = 1 - fk; this.ring(x, 0, y, 92 + 150 * k, COL.done, 0.8 * fk, 0.05); }
+  }
+
   // ---------------------------------------------------------------- rocks (7.3) with a short dust trail
   rock(p, t) {
     const id = p.id, k = id % ROCK_SHAPES, R = p.r || 28, sp = hypot(p.vx || 0, p.vy || 0);
@@ -525,28 +555,32 @@ export class PropLayer {
     if (this.rockMeshes) this.put(ROCK_NAMES[k], p.x, -R * 0.2, p.y, a, R, R, R, a * 0.7, 0.3, ROCK_TINT[id % ROCK_TINT.length]);
     if (sp > 5) {
       const dx = -(p.vx || 0) / sp, dy = -(p.vy || 0) / sp;
-      for (let i = 0; i < 5; i++) { const d = R * (0.7 + i * 0.55), s = R * (1.1 + i * 0.25); this.q(S_DISC, p.x + dx * d, -6, p.y + dy * d, s, s, 0, COL.dust, 0.2 * (1 - i / 5), 0.9, 1, 0, true); }
+      for (let i = 0; i < 5; i++) { const d = R * (0.7 + i * 0.55), s = R * (1.1 + i * 0.25); this.q(S_DISC, p.x + dx * d, this.fp ? 0 : -6, p.y + dy * d, s, s, 0, COL.dust, 0.2 * (1 - i / 5), 0.9, 1, 0, true); }
     }
   }
 
   // ---------------------------------------------------------------- weather clouds (7.4): at most 60 puffs a frame
   zone(p, t, fx, fy, puffs) {
     const R = p.r || 900, dark = p.skin === 'dark', id = p.id;
-    if (hypot(p.x - fx, p.y - fy) - R > 2600) return puffs;
-    const fade = p.dur > 0 && p.t != null ? clamp01(min(p.t / 1.5, (p.dur - p.t) / 1.5)) : 1;
+    const off = hypot(p.x - fx, p.y - fy) - R, fp = this.fp;
+    if (off > (fp ? 6000 : 2600)) return puffs;
+    const fade = (fp ? clamp01((6000 - off) / 1500) : 1) * (p.dur > 0 && p.t != null ? clamp01(min(p.t / 1.5, (p.dur - p.t) / 1.5)) : 1);
     const n = Math.round(min(40, max(10, 30 * R / 900))), litR = dark ? p.litR || 0 : 0;
     for (let i = 0; i < n && puffs < 60; i++) {
       const a0 = rnd(id * 13 + i) * TAU, d = sqrt(rnd(id * 7 + i * 3 + 1)) * R * 0.8, s = (400 + rnd(id * 3 + i) * 200) * min(1, 0.45 + R / 1500);
       const a = a0 + t * 0.025 * (1.3 - d / R) * (i % 2 ? 1 : -1), px = p.x + cos(a) * d, py = p.y + sin(a) * d;
       if (litR > 0 && d < litR + s * 0.25) continue;
       const edge = 1 - clamp01((d - R * 0.6) / (R * 0.4)) * 0.6, breath = 1 + 0.08 * sin(t * 0.5 + i);
-      this.q(S_DISC, px, dark ? -12 + (i % 3) * 2 : 8 + (i % 3) * 3, py, s * breath, s * breath, a, dark ? COL.ink : COL.pink, (dark ? 0.55 : 0.18) * edge * fade, 0.95, 1, 0, true);
+      const h = fp ? (rnd(id * 17 + i) - 0.5) * R * 0.7 * (1.1 - d / R) : dark ? -12 + (i % 3) * 2 : 8 + (i % 3) * 3;
+      // inside a 3D cloud the puffs around the crew thin out: what is close stays in sight, what is far is swallowed
+      const thin = fp ? clamp01((hypot(px - fx, py - fy) - 60) / 420) : 1, sz = s * breath * (fp && dark ? 1.35 : 1);
+      this.q(S_DISC, px, h, py, sz, sz, a, dark ? (fp && i % 5 > 1 ? COL.murk : COL.ink) : COL.pink, (dark ? 0.55 : fp ? 0.24 : 0.18) * edge * fade * thin, 0.95, 1, 0, true);
       puffs++;
     }
     if (dark && litR > 0) this.q(S_GLOW, p.x, 2, p.y, litR * 2.4, litR * 2.4, 0, COL.lit, 0.2 * fade, 0, 1);
     if (!dark) for (let i = 0; i < 26; i++) {   // pastel twinkles inside the glitter
       const a = rnd(id * 5 + i) * TAU + t * 0.03, d = sqrt(rnd(id * 9 + i)) * R * 0.85, k = sin(t * 2.3 + i * 1.7);
-      if (k > 0.2) this.q(S_STAR, p.x + cos(a) * d, 12, p.y + sin(a) * d, 34, 34, 0, COL.pastel[i % 4], (k - 0.2) * 1.2 * fade, 6);
+      if (k > 0.2) this.q(S_STAR, p.x + cos(a) * d, fp ? (rnd(id * 11 + i) - 0.5) * R * 0.5 : 12, p.y + sin(a) * d, 34, 34, 0, COL.pastel[i % 4], (k - 0.2) * 1.2 * fade, 6);
     }
     return puffs;
   }
@@ -562,48 +596,50 @@ export class PropLayer {
       if (!g) this.structs.set(s.id, g = { type: ty, x: 0, y: 0, hx: null, hy: null, popT: -99, f: 0 });
       g.f = fn; g.x = s.x; g.y = s.y;
       if (s.alive === false) continue;
+      const z = this.fp ? s.z || 0 : 0;
       if (ty === 'gen') {
         const h = this.hostOf(s, S);
         // the orb's glow and two counter-rotating rings
-        this.q(S_GLOW, s.x, 14, s.y, 60, 60, 0, COL.shield, 0.55 + 0.15 * sin(t * 4 + s.id));
-        this.q(S_DASH, s.x, 13, s.y, 13 * RING_K, 13 * RING_K, t * 1.6, COL.shield, 0.8, 5, 1, 1.5);
-        this.q(S_DASH, s.x, 15, s.y, 18 * RING_K, 18 * RING_K, -t * 1.1, COL.shield, 0.6, 7, 1, 1.5);
+        this.q(S_GLOW, s.x, z + 14, s.y, 60, 60, 0, COL.shield, 0.55 + 0.15 * sin(t * 4 + s.id));
+        this.q(S_DASH, s.x, z + 13, s.y, 13 * RING_K, 13 * RING_K, t * 1.6, COL.shield, 0.8, 5, 1, 1.5);
+        this.q(S_DASH, s.x, z + 15, s.y, 18 * RING_K, 18 * RING_K, -t * 1.1, COL.shield, 0.6, 7, 1, 1.5);
         if (h) {
           g.hx = h.x; g.hy = h.y;
           const dx = h.x - s.x, dy = h.y - s.y, L = hypot(dx, dy), ux = dx / (L || 1), uy = dy / (L || 1), a = atan2(dy, dx), len = max(0, L - 34);
           // the tether: a beam scrolling toward the hub, with a slow lightning flicker
-          this.q(S_BEAM, s.x + ux * len / 2, 10, s.y + uy * len / 2, len, 8, a, COL.shield, 0.75, 90, 1, 2);
+          this.q(S_BEAM, s.x + ux * len / 2, z + 10, s.y + uy * len / 2, len, 8, a, COL.shield, 0.75, 90, 1, 2);
           const k = Math.floor(t / 0.11) + s.id * 7;
-          if (rnd(k) < 0.55) this.bolt(s.x, s.y, s.x + ux * len, s.y + uy * len, 11, 5, k, COL.rib, 0.5);
+          if (rnd(k) < 0.55) this.bolt(s.x, s.y, s.x + ux * len, s.y + uy * len, z + 11, 5, k, COL.rib, 0.5);
           // and a rib on the hub's barrier dome, facing this generator
           if (h.barrier && nr < this.ribs.instanceMatrix.count) {
             const A = ANCHORS[h.model] || ANCHORS.outpost, kk = (h.radius || 90) / (A ? A.R0 : 70) * 1.06;
             const ax = (A && A.dome ? A.dome[0] : 64) * kk, ay = (A && A.dome ? A.dome[1] : 30) * kk;
             _q.setFromAxisAngle(_p.set(0, 1, 0), -a + Math.PI);
-            _m.compose(_s.set(h.x, 0, h.y), _q, _p.set(ax, ay, ax));
+            _m.compose(_s.set(h.x, this.fp ? h.z || 0 : 0, h.y), _q, _p.set(ax, ay, ax));
             this.ribs.setMatrixAt(nr++, _m);
           }
         }
       } else if (ty === 'outpost') {
         const popped = !s.barrier && (s.gens0 > 0 || g.popT > -90);
-        if (popped) { this.q(S_GLOW, s.x, 48, s.y, 120, 120, 0, COL.core, 0.7 + 0.3 * sin(t * 5)); this.q(S_RING, s.x, 6, s.y, 40 * RING_K, 40 * RING_K, 0, COL.core, 0.45 + 0.3 * sin(t * 5), 0.08, 1, 2); }   // the exposed core
+        if (popped) { this.q(S_GLOW, s.x, z + 48, s.y, 120, 120, 0, COL.core, 0.7 + 0.3 * sin(t * 5)); this.q(S_RING, s.x, this.fp ? z + 48 : 6, s.y, 40 * RING_K, 40 * RING_K, 0, COL.core, 0.45 + 0.3 * sin(t * 5), 0.08, 1, 2); }   // the exposed core
         const pk = t - g.popT;
         if (pk >= 0 && pk < 0.7) {   // the barrier bursts
           const k = clamp01(pk / 0.4);
-          if (k < 1) this.ring(s.x, 6, s.y, 300 * k, COL.barrier, 0.9 * (1 - k), 0.06);
-          if (pk < 0.15) this.q(S_GLOW, s.x, 30, s.y, 260, 260, 0, COL.barrier, 0.6 * (1 - pk / 0.15));
-          for (let j = 0; j < 18; j++) { const a = j * TAU / 18 + s.id, d = 80 + pk * 260, u = pk / 0.7; this.q(S_HEX, s.x + cos(a) * d, 20 + pk * 50 - pk * pk * 80, s.y + sin(a) * d, 16, 16, a + pk * 6, COL.rib, 1 - u, 0.15); }
+          if (k < 1) this.ring(s.x, z + 6, s.y, 300 * k, COL.barrier, 0.9 * (1 - k), 0.06);
+          if (pk < 0.15) this.q(S_GLOW, s.x, z + 30, s.y, 260, 260, 0, COL.barrier, 0.6 * (1 - pk / 0.15));
+          for (let j = 0; j < 18; j++) { const a = j * TAU / 18 + s.id, d = 80 + pk * 260, u = pk / 0.7; this.q(S_HEX, s.x + cos(a) * d, z + 20 + pk * 50 - pk * pk * 80 + (this.fp ? sin(j * 2.4) * d * 0.6 : 0), s.y + sin(a) * d, 16, 16, a + pk * 6, COL.rib, 1 - u, 0.15); }
         }
         if (s.team === 'P') {   // a friendly outpost: mint rim lights (and the Owl Lighthouse's lamp)
-          for (let j = 0; j < 6; j++) { const a = j * TAU / 6 + 0.5; this.q(S_GLOW, s.x + cos(a) * OUTPOST_RIM, 8, s.y + sin(a) * OUTPOST_RIM, 26, 26, 0, COL.mint, 0.6 + 0.3 * sin(t * 2 + j)); }
-          if (s.faction === 'fantasy') { const a = t * 0.7; this.q(S_WEDGE, s.x + cos(a) * 300, -7, s.y + sin(a) * 300, 600, 600 * 2 * Math.tan(0.13) * 1.15, a, COL.barrier, 0.2, 0.13, 1); this.q(S_GLOW, s.x, 44, s.y, 50, 50, 0, COL.barrier, 0.8); }
+          for (let j = 0; j < 6; j++) { const a = j * TAU / 6 + 0.5; this.q(S_GLOW, s.x + cos(a) * OUTPOST_RIM, z + 8, s.y + sin(a) * OUTPOST_RIM, 26, 26, 0, COL.mint, 0.6 + 0.3 * sin(t * 2 + j)); }
+          if (s.faction === 'fantasy') { const a = t * 0.7; this.q(S_WEDGE, s.x + cos(a) * 300, this.fp ? z + 44 : -7, s.y + sin(a) * 300, 600, 600 * 2 * Math.tan(0.13) * 1.15, a, COL.barrier, 0.2, 0.13, 1); this.q(S_GLOW, s.x, z + 44, s.y, 50, 50, 0, COL.barrier, 0.8); }
         }
       } else if (ty === 'turret' && s.sentry) {   // a sentry turret sweeps a slow lamp; red after the alarm
         const red = s.team === 'E', c = red ? COL.hostile : COL.sentry, a = (s.spawnA ?? s.a ?? 0) + sin(t * 0.55 + s.id) * 0.9, L = 260;
-        this.q(S_WEDGE, s.x + cos(a) * L / 2, -6, s.y + sin(a) * L / 2, L, L * 2 * Math.tan(0.3) * 1.15, a, c, red ? 0.28 : 0.2, 0.3, 1);
-        this.q(S_GLOW, s.x, 18, s.y, 22, 22, 0, c, 0.9);
+        this.q(S_WEDGE, s.x + cos(a) * L / 2, this.fp ? z + 18 : -6, s.y + sin(a) * L / 2, L, L * 2 * Math.tan(0.3) * 1.15, a, c, red ? 0.28 : 0.2, 0.3, 1);
+        const look = this.fp && this.pl ? max(0, cos(a - atan2(this.pl.y - s.y, this.pl.x - s.x))) : 0, gs = 22 + 60 * look ** 12;   // the lamp flares as it sweeps over the crew
+        this.q(S_GLOW, s.x, z + 18, s.y, gs, gs, 0, c, 0.9);
         const ak = t - this.alarmT;
-        if (ak >= 0 && ak < 0.6) { const k = clamp01(ak / 0.4); if (k < 1) this.ring(s.x, 4, s.y, 300 * k, COL.hostile, 0.8 * (1 - k), 0.05); this.q(S_GLYPH, s.x, 46 + ak * 20, s.y, 30, 30, 0, COL.hostile, 1 - ak / 0.6, G_BANG); }
+        if (ak >= 0 && ak < 0.6) { const k = clamp01(ak / 0.4); if (k < 1) this.ring(s.x, z + 4, s.y, 300 * k, COL.hostile, 0.8 * (1 - k), 0.05); this.q(S_GLYPH, s.x, z + 46 + ak * 20, s.y, 30, 30, 0, COL.hostile, 1 - ak / 0.6, G_BANG); }
       }
     }
     const rb = this.ribs;

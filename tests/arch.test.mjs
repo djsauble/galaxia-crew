@@ -255,7 +255,7 @@ test('src/sim is pure: no Math.random, wall clock, DOM, timers or three.js', () 
 // The only cycles 1.3 allows: campaign <-> missions (and its helpers), campaign <-> dialogs, shopnodes, tips,
 // encounters. Removing these back edges must leave the graph acyclic.
 const BACK_EDGES = new Set([
-  ...['missions', 'spawns', 'objectives', 'complications', 'hint', 'dialogs', 'shopnodes', 'tips', 'encounters'].map((f) => `${f}.js>campaign.js`),
+  ...['missions', 'spawns', 'objectives', 'complications', 'hint', 'dialogs', 'shopnodes', 'tips', 'encounters', 'wilds', 'planetevents'].map((f) => `${f}.js>campaign.js`),
   ...['spawns', 'objectives', 'complications', 'hint'].map((f) => `${f}.js>missions.js`),
 ]);
 

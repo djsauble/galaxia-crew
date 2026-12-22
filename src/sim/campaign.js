@@ -2,7 +2,7 @@
 // tiers, patrols and backup, kill gold, the hangar's player ship and the wingman, docking, warp, the tow, mission
 // settlement, story gating, the pledge and the win. Missions run in missions.js (which calls settleMission and
 // dropMission), planet menus live in dialogs.js and shopnodes.js, encounters in encounters.js, coaching in tips.js
-// and saves in save.js.
+// and saves in save.js. The wild worlds are wilds.js and the little adventures on the dock planetevents.js (91 §5).
 import { TAU, clamp } from './util.js';
 import { FACTIONS, FACTION_IDS, PLANETS, TUNE, LINES } from './data.js';
 import {
@@ -12,8 +12,9 @@ import {
 import { HULLS, CLASS } from './hulldata.js';
 import { TECH, TECH_GRID, techPrice, ordnanceCap } from './techdata.js';
 import { MISSIONS } from './missiondata.js';
+import { relicNum } from './wilddata.js';
 import { fill, TIER_MSG, PERK_SAY, BANNER, LABEL, MSG, TOW_MSG, MENU, WHY, LINE_LABEL } from './camptext.js';
-import { emit, say, floatText, isThreat, stationOff } from './core.js';
+import { emit, say, floatText, isThreat, stationOff, warpRate } from './core.js';
 import { planetById, clearTransients, bodyVel, removeShip } from './world.js';
 import { makeShip, refreshStats, resetPower, readyAll } from './ships.js';
 import { fillShields, clearStatuses } from './damage.js';
@@ -23,6 +24,8 @@ import { setMode } from './ai.js';
 import { updateMission, missionOnHail, missionOnRespawn, missionWarpBlock, missionBusy, storyInit, reviveMission } from './missions.js';
 import { hubNode, fineNode, victoryNode, welcomeNode } from './dialogs.js';
 import { startEncounter } from './encounters.js';
+import { updateWilds, resetWilds } from './wilds.js';
+import { planetEvent } from './planetevents.js';
 import { tip, tipText, tipsTick, tipsDialog, nudgeSwap } from './tips.js';
 
 export { serialize, deserialize } from './save.js';
@@ -52,8 +55,8 @@ export const newCampaign = (originId) => blankCampaign(originId);
 // The level of trouble the crew is offered: its rank, capped by the class of the hull it flies (20 8.1).
 export const missionLevel = (c) => Math.min(c.rank, CLASS.levelCap[HULLS[c.hull].cls - 1]);
 
-export const rationCap = (c) => 6 + 4 * cls(c);
-export const cellCap = (c) => 2 + cls(c);
+export const rationCap = (c) => 6 + 4 * cls(c) + relicNum(c, 'rationRoom');
+export const cellCap = (c) => 2 + cls(c) + relicNum(c, 'cellRoom');
 
 // The ship being flown carries a heavy weapon that needs ordnance.
 export function heavyUsesOrdnance(c) {
@@ -135,7 +138,9 @@ export function priceAt(c, planet, cat, base) {
   const f = planet.faction, t = tierOf(c, f);
   const k = c.won === f ? PRICE_TIER.HERO : (PRICE_TIER[t] ?? PRICE_TIER.WARY);
   const b = PLANET_INFO[planet.id].bias[cat] ?? 1;
-  return Math.max(1, Math.round(base * k * b));
+  // a discount won on the dock (planetevents.js) and the Penguin Stamp
+  const deal = c.wild && c.wild.deal && c.wild.deal.planet === planet.id ? 1 - c.wild.deal.pct / 100 : 1;
+  return Math.max(1, Math.round(base * k * b * deal * relicNum(c, 'price', 1)));
 }
 
 export const refitRate = (planet) => (planet && planet.id === 'grizzelda' ? REFIT.forgeRefund : REFIT.refund);
@@ -321,6 +326,7 @@ export function startCampaign(w, c) {
   makePlayerShip(w, pl);
   for (const p of w.planets) fillPatrols(w, p, true);
   patrolTeams(w);
+  resetWilds(w);
   w.patrolT = 5; w.patrolTeamT = 2; w.deadT = 0;
 }
 
@@ -397,7 +403,7 @@ function patrolTeams(w) {
 function sweepStrays(w) {
   const p = w.player;
   for (const s of w.ships) {
-    if (s.isPlayer || s.missionId || s.immovable || isPatrol(s) || s.tag === 'wingman') continue;
+    if (s.isPlayer || s.missionId || s.immovable || isPatrol(s) || s.tag === 'wingman' || s.tag === 'wild') continue; // wilds.js sends its own squads home
     if (s.ai && s.ai.mode === 'leave') continue;
     if (Math.hypot(s.x - p.x, s.y - p.y) > 4200) s.gone = true;
   }
@@ -453,7 +459,7 @@ function handleKills(w) {
       c.kills++;
       if (s.bounty > 0 && !s.noBounty) {
         const plunder = c.ally === 'pirates';
-        const g = Math.round(s.bounty * (k.byPlayer ? 1 : 0.5) * (plunder ? 2 : 1));
+        const g = Math.round(s.bounty * (k.byPlayer ? 1 : 0.5) * (plunder ? 2 : 1) * relicNum(c, 'bounty', 1));
         c.gold += g; c.stats.goldEarned += g;
         floatText(w, s.x, s.y, plunder ? fill(PERK_SAY.plunder, { n: g }) : `+${g} gold`, 'gold', plunder ? '#ff5a4a' : '#ffd34d');
         emit(w, { type: 'ui', name: 'coin' });
@@ -461,7 +467,7 @@ function handleKills(w) {
       }
       if (k.byPlayer && p && p.perk === 'keepers' && w.rng.chance(1 / 3)) keepers(w, s);
     }
-    if (!s.missionId && FACTIONS[s.faction] && c.rep[s.faction] > REP.killFloor) addRep(w, s.faction, REP.kill, 'kill');
+    if (!s.missionId && s.tag !== 'wild' && FACTIONS[s.faction] && c.rep[s.faction] > REP.killFloor) addRep(w, s.faction, REP.kill, 'kill');
   }
   w.kills.length = 0;
 }
@@ -498,10 +504,14 @@ export function updateCampaign(w, dt) {
 
   // rations (Feast Hall hulls eat half as often)
   c.rationT += dt;
-  if (c.rationT >= PERIOD() * (p.perk === 'feast' ? 2 : 1)) {
+  if (c.rationT >= PERIOD() * (p.perk === 'feast' ? 2 : 1) * relicNum(c, 'rationTime', 1)) {
     c.rationT = 0;
     if (c.rations > 0 && --c.rations === 0) say(w, MSG.rationsOut, 'warn', 'eng');
   }
+
+  // the Dragon's Odd Sock: a share of the drive's own charge on top (ships.js still brings it to full, and says so)
+  const sock = relicNum(c, 'warp');
+  if (sock > 0 && p.warp < 99 && !stationOff(p, 'engine')) p.warp = Math.min(99, p.warp + warpRate(p) * sock * dt);
 
   // the planet in hail range, and threats near the crew (the planet's own patrol never blocks a hail)
   let near = null, best = Infinity;
@@ -531,10 +541,11 @@ export function updateCampaign(w, dt) {
   if (w.patrolTeamT <= 0) { w.patrolTeamT = 2; patrolTeams(w); }
 
   updateMission(w, dt);
+  updateWilds(w, dt);
   tipsTick(w, dt);
 
   // random encounters out in calm open space (40 §6)
-  const calm = !w.hostilesNear && !near && !w.pendingDialog && !w.dialog && Math.hypot(p.x, p.y) > 1500 && !missionBusy(w);
+  const calm = !w.hostilesNear && !near && !w.nearWild && !w.pendingDialog && !w.dialog && Math.hypot(p.x, p.y) > 1500 && !missionBusy(w);
   if (calm) {
     c.encT -= dt;
     if (c.encT <= 0) { c.encT = w.rng.range(80, 130); startEncounter(w); }
@@ -613,6 +624,7 @@ export function canHail(w) {
 export function dock(w, pl) {
   const c = w.c, p = w.player, r = rt(w);
   c.lastPlanet = pl.id;
+  c.wild.deal = null; // yesterday's discount
   c.visits[pl.id] = (c.visits[pl.id] || 0) + 1;
   c.visitsTotal++;
   fillShields(p); clearStatuses(p);
@@ -646,16 +658,16 @@ export function hail(w) {
   if (w.hostilesNear) { say(w, MSG.cantDock, 'warn'); return false; }
   emit(w, { type: 'ui', name: 'hail' });
   if (tierOf(c, pl.faction) === 'HOSTILE') w.dialog = fineNode(w, pl);
-  else dockAndOpen(w, pl);
+  else dockAndOpen(w, pl, true);
   tipsDialog(w);
   return true;
 }
 
 // The docking half of a hail: bookkeeping, then a mission's own node (a delivery handed in, which may settle the
-// mission) or the hub. Also after a fine is paid.
-export function dockAndOpen(w, pl) {
+// mission), a little adventure on the dock (visit: a plain hail) or the hub. Also after a fine is paid.
+export function dockAndOpen(w, pl, visit = false) {
   dock(w, pl);
-  const node = missionOnHail(w, pl); // only here: past the HOSTILE check, after the dock
+  const node = missionOnHail(w, pl) || (visit ? planetEvent(w, pl) : null); // only here: past the HOSTILE check, after the dock
   emit(w, { type: 'save' });
   w.dialog = node || hubNode(w, pl);
 }
@@ -665,6 +677,7 @@ export function launch(w) {
   const c = w.c;
   w.dialog = null;
   c.flags.swapNudge = 0;
+  c.wild.deal = null;
   ensureWingman(w, true);
   syncHull(c, w.player);
   emit(w, { type: 'save' });

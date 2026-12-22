@@ -23,8 +23,10 @@
 //                    dialog: open the swap screen over it (70 2.1; not over confirms, the oath or incoming calls).
 //                    After the call, menus.preview is null or { rect (CSS px), opts }: main.js renders it with
 //                    scene.renderPreview(rect, opts) (the screen cleared the HUD canvas inside rect).
-//   pause(input, players, opts, fresh, lostName, w, dt) -> null | 'resume' | 'swap' | 'music' | 'hints' | 'reminders' |
-//                    'full' | 'quit' | 'drop'
+//   pause(input, players, opts, fresh, lostName, w, dt, view) -> null | 'resume' | 'swap' | 'view' | 'music' | 'hints' |
+//                    'reminders' | 'full' | 'quit' | 'drop'
+//                    view = { on, can, offer }: the View row (91 4). on: 3D now; can: two players or more, else the row
+//                    says what is missing; offer: 3D is ready again, so the menu opens with the cursor there.
 //                    opts = G.opts { music 0..3, hints, reminders }; fresh: the frame it opened (back/start ignored);
 //                    lostName: a disconnected device's name ('drop' = "Carry on without it": main.js runs seats.leave).
 //                    How to play is handled here (B returns to the list).
@@ -36,17 +38,19 @@
 //   roleCards(rc)    swap.drawRoleCards on the HUD canvas (keep G.roleCardsT from swap.tickRoleCards)
 //   reset()          forget cursors and screen state (quit to title, new world)
 // Exports for tests: screenFor(node), richReady(node), SCREENS, pickToward(planets, from, dx, dy), warpStart(w, hint),
-//   pauseRows(players, opts, lostName, fs).
+//   pauseRows(players, opts, lostName, fs, view).
 import { FACTIONS, PLANETS, BELT } from '../sim/data.js';
 import { PLANET_INFO } from '../sim/campdata.js';
 import { HULLS } from '../sim/hulldata.js';
 import * as TD from '../sim/techdata.js';
 import * as CA from '../sim/campaign.js';
-import * as MI from '../sim/missions.js';
+import * as WI from '../sim/wilds.js';
+import { WILD_BY_ID, RELICS } from '../sim/wilddata.js';
 import * as CORE from '../sim/core.js';
 import * as TX from '../sim/camptext.js';
 import { HudKit, COL, ROLE_COLOR, ROLE_NAME, TIER_COLOR, drawIcon } from '../render/hudkit.js';
 import { drawPortrait } from '../render/portraits.js';
+import { drawWildSpeaker, speakerOf, drawEventSticker, drawRelic, foundRelic, drawGlobe } from './wildart.js';
 import * as BIND from '../bindings.js';
 import * as IN from '../input.js';
 import * as Techbay from './techbay.js';
@@ -183,10 +187,10 @@ export function pickToward(planets, from, dx, dy) {
   return best;
 }
 
-// The planet the map opens on: hint.warpTo, else the one nearest the objective, else the home port, else the nearest
-// planet other than the one we are at.
+// The world the map opens on (an index into w.worlds): hint.warpTo, else the one nearest the objective, else the home port,
+// else the nearest planet other than the one we are at.
 export function warpStart(w, hint) {
-  const P = w.planets || [], s = w.player;
+  const P = w.worlds || w.planets || [], s = w.player;
   if (!P.length) return 0;
   const wt = hint && hint.warpTo, wid = wt && typeof wt === 'object' ? wt.id : wt;
   let i = wid ? P.findIndex((p) => p.id === wid) : -1;
@@ -198,7 +202,7 @@ export function warpStart(w, hint) {
   const here = s ? nearest(P, s.x, s.y, -1) : -1, nearHere = here >= 0 && Math.hypot(P[here].x - s.x, P[here].y - s.y) < P[here].radius * 6;
   if (i >= 0 && !(nearHere && i === here)) return i;
   if (!s) return 0;
-  return nearest(P, s.x, s.y, nearHere ? here : -1);
+  return nearest(w.planets || P, s.x, s.y, nearHere ? here : -1);   // with nothing to go by, somewhere with a dock (planets come first in w.worlds)
 }
 // The sim's shared threat test for warping (90 D14): campaign.js keeps w.hostilesNear (an isThreat ship within 1500 that
 // is not the near planet's own patrol). A world without a campaign (the firing range) never updates it: the plain scan.
@@ -215,12 +219,14 @@ function nearest(P, x, y, skip) {
 
 // ------------------------------------------------------------------ pause rows (70 6.3)
 
-export function pauseRows(players, opts, lostName, fs) {
+export function pauseRows(players, opts, lostName, fs, view = NO) {
   const solo = (players ? players.length : 0) <= 1, o = opts || NO, R = [];
   if (lostName) R.push({ id: 'drop', label: `Carry on without ${lostName}`, sub: 'they can join again later' });
   R.push({ id: 'resume', label: 'Resume', sub: '' });
   R.push(solo ? { id: 'swap', label: 'Add a player', sub: 'hand someone a controller' } : { id: 'swap', label: 'Swap stations', sub: 'take turns' });
   R.push({ id: 'howto', label: 'How to play', sub: 'controls for every station' });
+  R.push({ id: 'view', label: `View: ${view.on ? '3D' : 'classic'}`, off: !view.on && !view.can, hot: !!view.offer,
+    sub: view.on ? 'or go back to the view from above' : view.can ? 'try 3D: fly from the cockpit!' : '3D needs 2 players: add a player first' });
   R.push({ id: 'music', label: `Music: ${MUSIC[clamp(o.music ?? 2, 0, 3)]}`, sub: '' });
   R.push({ id: 'hints', label: `Control hints: ${o.hints === false ? 'off' : 'on'}`, sub: '' });
   R.push({ id: 'reminders', label: `Swap reminders: ${o.reminders === false ? 'off' : 'on'}`, sub: '' });
@@ -238,21 +244,22 @@ export class Menus {
     this.preview = null;
     this.sel = new Map(); this.lastDialog = null; this.dialogT = 0; this.openT = 0; this.denyT = 0; this.denyIdx = -1; this.lastCallT = -9;
     this.lastTalk = null; this.failed = new WeakSet(); this.warned = new Set();
-    this.pauseSel = 0; this.howto = false; this.reminders = true;
-    this.warpSel = 0; this.warpHp = 0; this.warpNear = false; this.warpDir = { on: false, t: 0 }; this.warpDeny = 0; this.lastWarpT = -9; this.warpView = null; this.warpViewT = 0;
+    this.pauseSel = 0; this.pauseT = 0; this.howto = false; this.reminders = true;
+    this.warpSel = 0; this.warpHp = 0; this.warpNear = false; this.warpDir = { on: false, t: 0 }; this.warpDeny = 0; this.lastWarpT = -9; this.warpView = null; this.warpWild = null; this.warpViewT = 0;
     this._devs = []; this._types = [];
     this._chipSig = ''; this._chips = null;
     this.fr = { w: null, t: 0, dt: 0, kit: null, W: 0, H: 0, dpr: 1, players: null, devs: null, chips: null, view: null,
       menuOf: null, input: null, audio: null, first: undefined, sfx: (n) => this._sfx(n), preview: null };
     this.pfr = { dt: 0, audio: null, input: null, kit: null };
-    this.viewNode = null; this.viewT = -9; this.pauseView = null; this.pauseViewT = 0;
+    this.viewNode = null; this.viewT = -9; this.pauseView = null; this.pauseWild = null; this.pauseViewT = 0;
+    this._wo = { world: null, color: '', text: '' };
     this._popts = { sel: 0, talk: false, hostile: false, ally: false, planet: null };
   }
 
   reset() {
     this.sel.clear(); this.lastDialog = null; this.lastTalk = null; this.dialogT = 0; this.openT = 0; this.preview = null;
     this.pauseSel = 0; this.howto = false; this.lastWarpT = -9;
-    this.fr.view = null; this.viewNode = null; this.pauseView = null; this.warpView = null;   // nothing of an old world survives
+    this.fr.view = null; this.viewNode = null; this.pauseView = null; this.pauseWild = null; this.warpView = null; this.warpWild = null;   // nothing of an old world survives
     if (typeof Board.reset === 'function') Board.reset();
     if (typeof Pledge.reset === 'function') Pledge.reset();
   }
@@ -294,7 +301,7 @@ export class Menus {
   }
   // bindings.chipLookup for the crew, rebuilt only when the line-up changes.
   _chipsFor(players) {
-    let sig = '';
+    let sig = typeof BIND.controlView === 'function' ? BIND.controlView() : '';
     for (const p of players || []) sig += `${p.seat ?? '?'}:${BIND.devType(p.device)}:${(p.roles || []).join('+')};`;
     if (sig === this._chipSig && this._chips) return this._chips;
     this._chipSig = sig;
@@ -451,8 +458,10 @@ export class Menus {
     const kit = this._begin(frozen ? 'rgba(4,6,18,0.55)' : 'rgba(4,6,18,0.72)'), c = kit.ctx;
     const opts = node.options || [], n = opts.length;
     const sel = this._selOf(node);
-    const sp = node.speaker || MISSION_CONTROL, f = sp.faction || (PBY[node.planet] && PBY[node.planet].faction) || null, F = fac(f);
-    const cc = w && w.c, d = node.data || NO, hub = node.kind === 'hub';
+    // Out on a wild world nobody belongs to a faction: no emblem, no tier, and the panel wears that world's colour. The
+    // guests of a planet's event (the Bridge Troll) are drawn by wildart.js too; the panel stays the planet's.
+    const cc = w && w.c, d = node.data || NO, hub = node.kind === 'hub', who = speakerOf(node), wild = (d.wild && WILD_BY_ID[d.wild]) || null;
+    const sp = node.speaker || MISSION_CONTROL, f = wild ? null : sp.faction || (PBY[node.planet] && PBY[node.planet].faction) || null, F = wild || fac(f);
     if (!frozen && this.denyT > 0) this.denyT -= dt;
     if (node.kind === 'victory') confetti(c, kit, time);
 
@@ -473,7 +482,7 @@ export class Menus {
     const flash = node.incoming && Math.sin(time * 8) > 0;
     const tcol = node.incoming ? (flash ? NUDGE : BAD) : F.color;
     let lx = x + 24;
-    if (FACTIONS[f]) { kit.emblem(f, x + 40, y + 29, 30); lx = x + 64; }
+    if (FACTIONS[f]) { kit.emblem(f, x + 40, y + 29, 30); lx = x + 64; } else if (wild) { drawGlobe(c, x + 40, y + 29, 13, wild, true, time); lx = x + 64; }
     const gs = cc ? String(cc.gold | 0) : '';
     const gw = gs ? kit.measure(gs, 18, 700) + 26 : 0;
     const tsize = node.big ? 22 : 19;
@@ -483,10 +492,13 @@ export class Menus {
 
     // portrait column: the speaker, the leader's title and the tier badge (hub dressing)
     const pcx = x + 122, pcy = y + HEAD + 96, typing = !frozen && this.dialogT * 90 < text.length;
-    const tier = hub && d.tier ? d.tier : cc && FACTIONS[f] && typeof CA.tierOf === 'function' ? CA.tierOf(cc, f) : null;
+    const tier = who ? null : hub && d.tier ? d.tier : cc && FACTIONS[f] && typeof CA.tierOf === 'function' ? CA.tierOf(cc, f) : null;
     const po = this._popts;
     po.sel = sel; po.talk = typing; po.hostile = tier === 'HOSTILE'; po.ally = !!(cc && f && cc.ally === f); po.planet = node.planet || null;
-    drawPortrait(c, pcx, pcy, 66, sp, time, po);
+    if (who) { const wo = this._wo; wo.world = wild; wo.color = F.color; wo.text = text; drawWildSpeaker(c, pcx, pcy, 66, who, sp.mood, time, typing, wo); } else drawPortrait(c, pcx, pcy, 66, sp, time, po);
+    const prize = wild ? foundRelic(node) : null;
+    if (prize) drawEventSticker(c, pcx + 64, pcy + 48, 31 * pop(this.dialogT), prize, time, true);   // the treasure itself, shown off
+    else if (d.event && node.kind === 'enc') drawEventSticker(c, pcx + 64, pcy + 48, 31, d.event, time, node.id === 'eventdone');
     let py = pcy + 96;
     if (sp.name) { kit.text(kit.fit(sp.name, 210, 15, 700), pcx, py, 15, '#ffffff', 'center', 700); py += 18; }
     const ltitle = hub && d.leader && d.leader.title;
@@ -496,6 +508,15 @@ export class Menus {
       c.beginPath(); c.roundRect(pcx - bw / 2, py, bw, 20, 10); c.fillStyle = 'rgba(10,15,36,0.9)'; c.fill();
       c.lineWidth = 1.5; c.strokeStyle = tc; c.stroke();
       kit.text(label, pcx, py + 10.5, 12, tc, 'center', 700);
+      py += 28;
+    }
+    if (wild) {   // how much of this world is explored, as three lamps
+      const W = (w && w.wilds) || NOWILDS;
+      for (const b of W) if (b.id === wild.id) for (let i = 0; i < b.sites.length; i++) {
+        const q = b.sites[i], lx2 = pcx + (i - 1) * 24, me = q.id === d.site;
+        c.beginPath(); c.arc(lx2, py + 9, 8, 0, TAU); c.fillStyle = q.done ? wild.color : 'rgba(10,15,36,0.9)'; c.fill(); c.lineWidth = me ? 2.5 : 1.5; c.strokeStyle = me ? '#ffffff' : wild.accent; c.stroke();
+        if (q.done) kit.icon('tick', lx2, py + 9, 10, '#0a1024');
+      }
       py += 28;
     }
     // the selected option's hint, at the bottom of the portrait column
@@ -589,17 +610,17 @@ export class Menus {
 
   // ---------------------------------------------------------------- pause (70 6.3)
 
-  pause(input, players, opts, fresh, lostName, w = null, dt = 1 / 60) {
+  pause(input, players, opts, fresh, lostName, w = null, dt = 1 / 60, view = NO) {
     const kit = this._begin('rgba(4,6,18,0.78)'), c = kit.ctx;
     const fs = typeof document !== 'undefined' && !!document.fullscreenElement;
-    const rows = pauseRows(players, opts, lostName, fs), n = rows.length;
+    const rows = pauseRows(players, opts, lostName, fs, view), n = rows.length;
     // while a controller is lost, any device may answer (a lone captain's pad died: the keyboard carries on)
     const m = input ? input.menu(lostName ? null : this._joined(players)) : NO;
     let action = null;
-    if (fresh) { this.howto = false; this.pauseSel = rows.findIndex((r) => r.id === 'resume'); }   // never on "carry on without"
+    if (fresh) { this.howto = false; this.pauseSel = rows.findIndex((r) => r.id === (view.offer && !lostName ? 'view' : 'resume')); this.pauseT = 0; }   // never on "carry on without"
     // FRIENDS AND FOES from the live campaign (70 6.3): built when the menu opens, then twice a second (it allocates)
     if (fresh || !this.pauseView || (this.pauseViewT -= dt) <= 0) {
-      this.pauseView = w && w.c && typeof CA.allegianceView === 'function' ? CA.allegianceView(w.c) : null; this.pauseViewT = 0.5;
+      this.pauseView = w && w.c && typeof CA.allegianceView === 'function' ? CA.allegianceView(w.c) : null; this.pauseWild = wildView(w && w.c); this.pauseViewT = 0.5;
     }
     this.pauseSel = clamp(this.pauseSel, 0, n - 1);
     if (this.howto) {
@@ -608,9 +629,9 @@ export class Menus {
       if (m.up) { this.pauseSel = (this.pauseSel + n - 1) % n; this._sfx('move'); }
       if (m.down) { this.pauseSel = (this.pauseSel + 1) % n; this._sfx('move'); }
       if (m.ok) {
-        const id = rows[this.pauseSel].id;
-        this._sfx('ok');
-        if (id === 'howto') this.howto = true; else action = id;
+        const row = rows[this.pauseSel], id = row.id;
+        this._sfx(row.off ? 'deny' : 'ok');
+        if (id === 'howto') this.howto = true; else if (!row.off) action = id;
       } else if (!fresh && (m.back || m.start)) action = 'resume';
     }
     if (action === 'resume' || action === 'quit') this.howto = false;
@@ -622,18 +643,21 @@ export class Menus {
     kit.text(this.howto ? 'HOW TO PLAY' : 'PAUSED', 640, PY + 32, 22, GOLD, 'center', 700);
     if (this.howto) this._howto(kit, w, players);
     else {
+      const step = n > 9 ? 41 : 44, rh = step - 4; // ten rows (a lost controller) still end above the footer
+      this.pauseT += dt;
       for (let i = 0; i < n; i++) {
-        const r = rows[i], yy = 170 + i * 44, s = i === this.pauseSel;
-        c.beginPath(); c.roundRect(280, yy, 320, 40, 8);
-        c.fillStyle = s ? 'rgba(255,211,77,0.2)' : 'rgba(255,255,255,0.04)'; c.fill();
+        const r = rows[i], yy = 170 + i * step, s = i === this.pauseSel;
+        c.beginPath(); c.roundRect(280, yy, 320, rh, 8);
+        c.fillStyle = r.hot ? `rgba(255,95,162,${0.3 + 0.14 * Math.sin(this.pauseT * 5)})` : s ? 'rgba(255,211,77,0.2)' : 'rgba(255,255,255,0.04)'; c.fill();
         if (s) { c.lineWidth = 2; c.strokeStyle = GOLD; c.stroke(); }
-        const col = r.id === 'drop' ? BAD : s ? '#ffffff' : '#cfd9f5';
+        const col = r.id === 'drop' ? BAD : r.off ? COL.disabled : s ? '#ffffff' : '#cfd9f5';
         if (r.sub) {
-          kit.text(kit.fit(r.label, 296, 16, 700), 294, yy + 14, 16, col, 'left', s ? 700 : 600);
-          kit.text(kit.fit(r.sub, 296, 12, 600), 294, yy + 30, 12, s ? GOLD : COL.dim, 'left', 600);
-        } else kit.text(kit.fit(r.label, 296, 16, 700), 294, yy + 20.5, 16, col, 'left', s ? 700 : 600);
+          kit.text(kit.fit(r.label, 296, 16, 700), 294, yy + rh / 2 - 6, 16, col, 'left', s ? 700 : 600);
+          kit.text(kit.fit(r.sub, 296, 12, 600), 294, yy + rh / 2 + 10, 12, s ? GOLD : COL.dim, 'left', 600);
+        } else kit.text(kit.fit(r.label, 296, 16, 700), 294, yy + rh / 2 + 0.5, 16, col, 'left', s ? 700 : 600);
       }
       this._pauseInfo(kit, w, players);
+      if (this.pauseWild) this._pauseWild(kit, this.pauseWild, PX, PY + PH + 8, PW);
     }
     const types = this._typesOf(players);
     if (this.howto) footerChips(kit, types, 640, PY + PH - 16, [['back', 'back to the menu']]);
@@ -730,10 +754,31 @@ export class Menus {
     }
   }
 
+  // Under the panel: the explorer's shelf. Five wild worlds and how far we are with each, and a place for every treasure.
+  _pauseWild(kit, v, X, Y, W) {
+    const c = kit.ctx, t = this.pauseT, H = 84, TX0 = X + 360;
+    kit.panel(X, Y, W, H, PURPLE, 0.96);
+    kit.text(`WILD WORLDS · ${v.done} of ${v.total} places explored`, X + 20, Y + 17, 12, COL.dim, 'left', 700);
+    for (let i = 0; i < v.worlds.length; i++) {
+      const q = v.worlds[i], x = X + 34 + i * 66, known = q.seen || !!q.lead;
+      drawGlobe(c, x, Y + 44, 12, q, known, t);
+      if (known) kit.text(q.count, x + 17, Y + 44.5, 14, q.done === q.total ? GOOD : '#ffffff', 'left', 700);
+      kit.text(known ? q.name : '???', x - 12, Y + 68, 12, COL.label, 'left', 600);
+    }
+    kit.text('TREASURES', TX0, Y + 17, 12, COL.dim, 'left', 700);
+    const own = v.relics, show = own.length ? own[Math.floor(t / 3.2) % own.length] : null;
+    for (let i = 0; i < RELIC_IDS.length; i++) {
+      const id = RELIC_IDS[i], x = TX0 + 15 + i * 40;
+      let got = false; for (const q of own) if (q.id === id) got = true;
+      if (got) { if (show && show.id === id) { c.beginPath(); c.arc(x, Y + 43, 17, 0, TAU); c.fillStyle = 'rgba(255,211,77,0.22)'; c.fill(); } drawRelic(c, x, Y + 43, 28, id, t); } else { c.beginPath(); c.arc(x, Y + 43, 11, 0, TAU); c.setLineDash(DASH_RING); c.lineWidth = 1.5; c.strokeStyle = COL.disabled; c.stroke(); c.setLineDash(NODASH); }
+    }
+    kit.text(kit.fit(show ? `${show.name}: ${show.text}` : 'Scan the places on a wild world to find some!', W - 380, 12, 600), TX0, Y + 69, 12, show ? GOLD : COL.label, 'left', 600);
+  }
+
   // How to play: one card per taken seat (its bindings as chip + verb pairs) and WHAT POWER DOES (live numbers).
   _howto(kit, w, players) {
     const c = kit.ctx, P = players || [], s = w && w.player, solo = P.length <= 1;
-    const cards = Math.min(3, P.length) + 1, cols = cards <= 2 ? cards : 2, rowsN = Math.ceil(cards / 2);
+    const cards = Math.min(3, P.length) + 1, cols = cards <= 2 || (w && w.fp && cards === 3) ? cards : 2, rowsN = Math.ceil(cards / cols); // 3D: helm + engineering has 12 rows
     const X0 = 280, Y0 = 160, GW = 720, GH = 420, gap = 12;
     const cw = (GW - gap * (cols - 1)) / cols, ch = (GH - gap * (rowsN - 1)) / rowsN;
     for (let i = 0; i < cards; i++) {
@@ -774,7 +819,7 @@ export class Menus {
       const yy = y + 40 + i * rh, r = R[i], pips = pw ? pw[r[1]] | 0 : 0;
       kit.text(r[0], x + 12, yy, 13, r[2], 'left', 700);
       for (let q = 0; q < 4; q++) { const c = kit.ctx; c.beginPath(); c.roundRect(x + 86 + q * 12, yy - 5, 9, 10, 2); c.fillStyle = q < pips ? r[2] : COL.pipOff; c.fill(); }
-      kit.wrap(r[3], x + 12, yy + 17, w - 24, 12, COL.label, 'left', 1.2, 600, 2);
+      kit.wrap(r[3], x + 12, yy + 17, w - 24, 12, COL.label, 'left', 1.2, 600, rh > 60 ? 3 : 2);
     }
   }
 
@@ -783,14 +828,14 @@ export class Menus {
   warpMap(w, pl, input, time, fresh = false) {
     const s = w && w.player;
     if (!s || !s.alive || !pl || !pl.device) return true;
-    const P = w.planets || [], n = P.length, hint = hintOf(w);
+    const P = w.worlds || w.planets || [], n = P.length, hint = hintOf(w);
     const dt = this.lastWarpT > 0 ? clamp(time - this.lastWarpT, 0, 0.1) : 1 / 60;
     if (fresh || time - this.lastWarpT > 0.25) {
       this.warpSel = warpStart(w, hint); this.warpHp = s.hp; this.warpDir.on = true; this.warpDir.t = 0; this.warpDeny = 0; this.warpView = null;
       this.warpNear = threatNear(w, s);
     }
     // the allegiance view is rebuilt twice a second, not every frame (the sim keeps running under the map)
-    if (!this.warpView || time - this.warpViewT > 0.5) { this.warpView = w.c && typeof CA.allegianceView === 'function' ? CA.allegianceView(w.c) : null; this.warpViewT = time; }
+    if (!this.warpView || time - this.warpViewT > 0.5) { this.warpView = w.c && typeof CA.allegianceView === 'function' ? CA.allegianceView(w.c) : null; this.warpWild = wildView(w.c); this.warpViewT = time; }
     this.lastWarpT = time;
     // closes by itself: hull damage, or a hostile coming within 1500 wu after it opened (one already there when it
     // opened keeps it open with "Can't warp: Enemies too close"; the near planet's own patrol never counts)
@@ -821,12 +866,13 @@ export class Menus {
   }
 
   _drawWarp(w, pl, hint, blocked, time) {
-    const kit = this.kit, c = kit.ctx, s = w.player, P = w.planets || [], cc = w.c;
+    const kit = this.kit, c = kit.ctx, s = w.player, P = w.worlds || w.planets || [], cc = w.c, wv = this.warpWild;
     kit.units(); c.textBaseline = 'middle'; c.globalAlpha = 1; c.setLineDash(NODASH);
     const Wu = kit.Wu, Hf = (kit.Hu || 720) - 202, cx = Wu / 2;
     const X = cx - 350, Y = 52 + Math.max(0, (Hf - 456) / 2), PW = 700, PH = 456;
     c.globalAlpha = 0.94; kit.panel(X, Y, PW, PH, PURPLE, 1); c.globalAlpha = 1;
     kit.text('WARP MAP', X + 16, Y + 15, 16, '#d8c8ff', 'left', 700);
+    if (wv) kit.text(`Wild places explored: ${wv.done} of ${wv.total}`, X + PW - 16, Y + 15.5, 13, COL.label, 'right', 600);
     // the map square
     const MX = X + 8, MY = Y + 28, MS = 420, mcx = MX + MS / 2, mcy = MY + MS / 2;
     let far = 1;
@@ -856,6 +902,7 @@ export class Menus {
     const view = this.warpView;
     for (let i = 0; i < P.length; i++) {
       const p = P[i], px = mcx + p.x * sc, py = mcy + p.y * sc, F = fac(p.faction), on = i === this.warpSel;
+      if (p.kind === 'wild') { this._warpWildSpot(kit, p, wv && wv.byId[p.id], px, py, on, time, MX, MS); continue; }
       const pv = view && view.planets ? view.planets[p.id] : null, tier = pv ? pv.tier : cc && typeof CA.tierOf === 'function' ? CA.tierOf(cc, p.faction) : 'NEUTRAL';
       const r = on ? 10 : 7.5;
       if (on) { c.beginPath(); c.arc(px, py, r + 7 + Math.sin(time * 5) * 1.5, 0, TAU); c.lineWidth = 2; c.strokeStyle = '#ffffff'; c.stroke(); }
@@ -886,8 +933,9 @@ export class Menus {
     if (pt && Number.isFinite(pt.x)) {
       const ox = mcx + pt.x * sc, oy = mcy + pt.y * sc;
       c.beginPath(); c.arc(ox, oy, Math.max(6, (hint.radius || 250) * sc), 0, TAU); c.setLineDash(DASH_RING); c.lineWidth = 1.2; c.strokeStyle = COL.objective; c.stroke(); c.setLineDash(NODASH);
-      c.save(); c.translate(ox, oy); c.rotate(time * 2); c.fillStyle = COL.objective; c.fillRect(-4.5, -4.5, 9, 9); c.restore();
-      if (hint.verb) kit.outlined(String(hint.verb), ox, oy - 14, 10, COL.objective, 'center', 700);
+      const onGlobe = !!hint.body;   // a place on a wild world: its globe stays in sight, the word stands clear of the ring round it
+      if (!onGlobe) { c.save(); c.translate(ox, oy); c.rotate(time * 2); c.fillStyle = COL.objective; c.fillRect(-4.5, -4.5, 9, 9); c.restore(); }
+      if (hint.verb) kit.outlined(String(hint.verb), ox, oy - (onGlobe ? 24 : 14), 10, COL.objective, 'center', 700);
     }
     // our ship
     c.save(); c.translate(sx, sy); c.rotate(s.a || 0);
@@ -896,7 +944,8 @@ export class Menus {
     // info column
     const IX = X + 440, IW = 244, d = pl.device, roles = pl.roles || ['helm'];
     let y = Y + 52;
-    if (tgt) {
+    if (tgt && tgt.kind === 'wild') y = this._warpWildInfo(kit, tgt, wv && wv.byId[tgt.id], IX, y, IW, time) + 8;
+    else if (tgt) {
       const F = fac(tgt.faction), pv = view && view.planets ? view.planets[tgt.id] : null, tier = pv ? pv.tier : 'NEUTRAL';
       kit.text(kit.fit(tgt.name, IW, 18, 700), IX, y, 18, '#ffffff', 'left', 700); y += 26;
       y = kit.wrap(pv ? pv.label : `${F.short} · ${tier}`, IX, y, IW, 15, TIER_COLOR[tier] || F.color, 'left', 1.25, 700, 2) + 4;
@@ -914,10 +963,38 @@ export class Menus {
     kit.text(`Warp charge ${Math.floor(s.warp || 0)}% · Energy cells ${cc ? cc.cells | 0 : 0}`, IX, y, 13, COL.label, 'left', 600); y += 26;
     const nav = BIND.devType(d) === 'pad' ? 'L-stick' : BIND.devType(d) === 'kb1' ? 'WASD' : 'Arrows';
     let xx = IX + kit.chip(nav, IX, y) + 6;
-    kit.text('pick a planet', xx, y + 0.5, 13, COL.label, 'left', 600); y += 26;
+    kit.text('pick a world', xx, y + 0.5, 13, COL.label, 'left', 600); y += 26;
     xx = IX + kit.chip(wc, IX, y) + 6;
     kit.text('close', xx, y + 0.5, 13, COL.label, 'left', 600);
     c.setTransform(kit.dpr, 0, 0, kit.dpr, 0, 0); c.globalAlpha = 1;
+  }
+
+  // A wild world on the map: its own small globe with how much of it is explored; a question mark until somebody has been.
+  _warpWildSpot(kit, p, v, px, py, on, time, MX, MS) {
+    const c = kit.ctx, r = on ? 9.5 : 7, known = !!v && (v.seen || !!v.lead);
+    if (on) { c.beginPath(); c.arc(px, py, r + 7 + Math.sin(time * 5) * 1.5, 0, TAU); c.lineWidth = 2; c.strokeStyle = '#ffffff'; c.stroke(); }
+    drawGlobe(c, px, py, r, p, known, time);
+    if (v && v.lead) { const q = 1 + 0.2 * Math.sin(time * 6); kit.icon('star', px + r + 6, py - r - 1, 11 * q, COL.objective); } // a rumour points here
+    else if (v && v.again) kit.icon('crate', px + r + 6, py - r - 1, 11, GOOD);
+    else if (v && v.done === v.total) kit.icon('tick', px + r + 6, py - r - 1, 11, GOOD);
+    const ls = on ? 12 : 10, str = !known ? '???' : on ? p.name : v.label, lw = kit.measure(str, ls, 700) / 2 + 4;
+    kit.outlined(str, clamp(px, MX + lw, MX + MS - lw), py + r + 10, ls, on ? '#ffffff' : p.accent || COL.label, 'center', 700);
+  }
+  // Its page beside the map: the three places on it, by name once the crew has seen it from near by.
+  _warpWildInfo(kit, p, v, x, y, w, time) {
+    const c = kit.ctx, known = !!v && (v.seen || !!v.lead);
+    drawGlobe(c, x + 13, y, 12, p, known, time);
+    kit.text(kit.fit(known ? p.name : '???', w - 34, 18, 700), x + 33, y, 18, '#ffffff', 'left', 700); y += 27;
+    if (!known) return kit.wrap('A wild world. Nobody has been there yet!', x, y, w, 15, COL.label, 'left', 1.3, 600, 3) + 4;
+    kit.text(v.done === v.total ? 'Wild world · all explored!' : `Wild world · explored ${v.done} of ${v.total}`, x, y, 15, p.accent || COL.label, 'left', 700); y += 24;
+    for (const q of p.sites) {
+      const lead = v.lead === q.name;
+      if (q.again) kit.icon('crate', x + 7, y, 13, GOOD); else if (q.done) kit.icon('tick', x + 7, y, 13, GOOD); else if (lead) kit.icon('star', x + 7, y, 13, COL.objective);
+      else { c.beginPath(); c.arc(x + 7, y, 4.5, 0, TAU); c.lineWidth = 1.5; c.strokeStyle = COL.label; c.stroke(); }
+      kit.text(kit.fit(v.seen || lead ? q.name : '???', w - 22, 14, 600), x + 20, y + 0.5, 14, q.done && !q.again ? COL.label : '#ffffff', 'left', 600); y += 20;
+    }
+    if (v.lead) { y += 2; kit.text('You heard a rumour about this!', x, y, 13, COL.objective, 'left', 700); y += 20; } else if (v.again) { y += 2; kit.text('New supplies have turned up!', x, y, 13, GOOD, 'left', 700); y += 20; }
+    return y;
   }
 
   // ---------------------------------------------------------------- the picker screens and role cards
@@ -944,8 +1021,19 @@ export class Menus {
 
 // ------------------------------------------------------------------ helpers
 
+const NOWILDS = [], RELIC_IDS = Object.keys(RELICS);
+const pop = (t) => (t < 0.35 ? 0.4 + 0.9 * (t / 0.35) : t < 0.5 ? 1.3 - 2 * (t - 0.35) : 1);   // a prize jumps up at you
+// exploreView with what the map and the pause page ask it: rows by world id, the counts, their words. It allocates: twice a second.
+function wildView(cc) {
+  if (!cc || !cc.wild) return null;
+  const v = safe(() => WI.exploreView(cc));
+  if (!v) return null;
+  v.byId = {}; v.done = v.total = 0;
+  for (const q of v.worlds) { v.byId[q.id] = q; q.count = `${q.done}/${q.total}`; q.label = `${q.name} ${q.count}`; v.done += q.done; v.total += q.total; }
+  return v;
+}
 function safe(fn) { try { return fn(); } catch { return null; } }
-function hintOf(w) { if (typeof MI.missionHint !== 'function') return null; try { return MI.missionHint(w); } catch { return null; } }
+function hintOf(w) { try { return WI.crewHint(w); } catch { return null; } }   // the mission's, or how to explore a wild world
 const SERVICE_ICONS = ['wrench', 'flask', 'crate'];
 // "Shipyard · Tech lab · Stores" per planet (70 6.6 line 3), built once
 const SERVICE_WORDS = {};

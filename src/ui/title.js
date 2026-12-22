@@ -9,15 +9,22 @@
 //     env.crew, env.players   the seat model and G.players, as for openSwap (swap.js)
 //     env.save                the campaign to continue (storage.readSave()) or null; settable later (loadFixture)
 //     env.trophies            faction ids won with (the trophies key), for the WON WITH row
+//     env.view                '3d' | 'classic' | null: the view the family chose last time (null: never chose)
+//     env.solo3               true: one player may fly in 3D too (?view=3d)
+//     env.onView(view)        somebody flipped the switch: main.js remembers it
 //     env.start(kind, origin, node)   main.js launches: kind 'continue' | 'new', origin 'adventurers' | 'pirates'
 //     env.audioHint           bool or () => bool: show "Sound starts after your first key press or click"
 //     env.makePlayer, env.onJoin, env.onLeave, env.audio   as for openSwap
 //   input(node, menuInput, frame)   per device (menuInput: the Input object, as for swap.js); frame { dt, audio, input }
 //   draw(node, ctx, frame)          frame.kit: the HUD's HudKit (else W, H, dpr); call after the demo world
 //   Options (keys): take:<seat>:<station>, rotate, leave:<seat>, join:<deviceId> (swap.js's), then ready:<seat>,
-//     game:<id> for each game in the selector (continue, new:adventurers, new:pirates), launch, and while the
-//     "Start a new crew?" pop-up is up: keep (node.back) and startNew.
-//   node.closed and node.result = { kind, origin } once launched; main.js then shows the role cards (launch style).
+//     game:<id> for each game in the selector (continue, new:adventurers, new:pirates), view:classic and view:3d, launch,
+//     and while the "Start a new crew?" pop-up is up: keep (node.back) and startNew.
+//   node.closed and node.result = { kind, origin, view } once launched; main.js then shows the role cards (launch style).
+//
+// THE VIEW SWITCH (91 4): CLASSIC or 3D, two little pictures right of the game selector, flipped with alt2 or a click. 3D
+// needs two players: with fewer it is greyed and says so, and the choice waits for the second one. The seats are dealt for
+// the chosen view (seats.setView), and the words on the cards and the dock shells follow it.
 //
 // Input (70 6.5 on top of 2.4): a newcomer's cursor starts on READY; ok on READY toggles your tick; back tapped
 // un-readies, back held 1 s leaves; left/right on READY steps the game selector; Start also toggles your tick.
@@ -26,7 +33,7 @@
 // Esc un-readies everybody, or answers the pop-up with Keep. Choices the contract left open: games are listed in
 // that order with CONTINUE the default when a save exists; the dock shells' rail teaches the swap buttons; a hint line
 // under the origin blurb (one line) says how to reach the station cards from READY, in the crew's own buttons.
-import { STATIONS, count } from '../seats.js';
+import { STATIONS, count, setView } from '../seats.js';
 import { COL, ROLE_COLOR, ROLE_NAME, ROLE_ICON, SEAT_COLOR, FONT } from '../render/hudkit.js';
 import { dockRects } from '../render/dock.js';
 import { ORIGINS } from '../sim/campdata.js';
@@ -40,6 +47,12 @@ const HOWTO = {
   weapons: 'Point near an enemy to lock on, then hold fire. Pick a part to knock out.',
   eng: 'Share power between guns, engines, shields and radar. Hold repair on broken stations. Point the shields FORE or AFT.',
 };
+const HOWTO3 = {
+  helm: 'You sit in the cockpit. Turn left and right, push up to go, and follow the yellow arrow.',
+  weapons: 'Every weapon has its own sight to look through. Shoot the part you want to break: no engines, no escape!',
+  eng: HOWTO.eng,
+};
+const NEEDS2 = '3D needs two players: one in the cockpit, one at the gun sight!';
 const COUNT = 1.5;
 const NOFR = {};
 
@@ -65,6 +78,8 @@ export function openTitle(env) {
   const st = node.st;
   st.games = games(env); st.saveRef = env.save || null;
   st.sel = st.games[0].id; st.countT = null; st.confirm = null; st.confirmSel = 0;
+  st.view = env.view === '3d' ? '3d' : 'classic'; st.fresh3 = env.view == null; st.viewT = -9; st.viewBox = { x: 0, y: 0, w: 0, h: 0 };
+  setView(env.crew, st.view === '3d', true);
   seatPlayers(env.crew, env.players);
   P.afterOp(node);
   for (let i = 0; i < 3; i++) if (st.cur[i]) st.cur[i].row = 1;
@@ -73,6 +88,9 @@ export function openTitle(env) {
 }
 
 const selected = (st) => st.games.find((g) => g.id === st.sel) || st.games[0];
+// The view the crew would launch with now: 3D only with enough people to fill two windows.
+const can3 = (env) => count(env.crew) >= 2 || !!env.solo3;
+const viewOf = (node) => (node.st.view === '3d' && can3(node.env) ? '3d' : 'classic');
 const allReady = (node) => {
   const { crew } = node.env, st = node.st;
   if (!count(crew)) return false;
@@ -104,6 +122,20 @@ function refresh(node) {
       refresh(node);
     } });
   }
+  for (const v of ['classic', '3d']) {
+    const off = v === '3d' && !can3(env);
+    O.push({ key: 'view:' + v, label: v === '3d' ? '3D' : 'Classic', kind: 'view', disabled: off, why: off ? NEEDS2 : null, act: () => {
+      if (st.view !== v) {
+        st.view = v; st.viewT = st.t;
+        if (setView(env.crew, v === '3d', true)) P.afterOp(node);
+        P.say(node, [v === '3d' ? '3D! The helm looks out of the cockpit, and the gunner looks through the gun sight.' : 'Classic: everybody sees the ship from above.']);
+        P.sfx(node, 'swap');
+        if (env.onView) env.onView(v);
+      }
+      st.fresh3 = false; st.countT = null;
+      refresh(node);
+    } });
+  }
   const ready = allReady(node), g = selected(st);
   O.push({ key: 'launch', label: g.label, kind: 'launch', disabled: !ready, why: ready ? null : 'Everybody presses READY first!',
     act: () => {
@@ -122,7 +154,7 @@ function refresh(node) {
     O.push({ key: 'startNew', label: 'Start new', kind: 'confirm', tone: 'warn', act: () => { st.confirm = null; launch(node, 'new', g.origin); } });
   }
   const { crew, players } = env;
-  node.data = { n: count(crew), owner: { ...crew.owner }, ready: st.ready.slice(), game: st.sel, counting: st.countT !== null, confirm: !!st.confirm,
+  node.data = { n: count(crew), owner: { ...crew.owner }, ready: st.ready.slice(), game: st.sel, view: viewOf(node), counting: st.countT !== null, confirm: !!st.confirm,
     seats: players.map((p) => ({ seat: p.seat, type: devType(p.device), roles: p.roles.slice() })) };
   node.text = P.plain(P.lineupSegs(node, P.typesOf(players, st.types)));
 }
@@ -130,7 +162,7 @@ function refresh(node) {
 function launch(node, kind, origin) {
   if (node.closed) return;
   node.closed = true;
-  node.result = { kind, origin };
+  node.result = { kind, origin, view: viewOf(node) };
   P.sfx(node, 'accept');
   if (node.env.start) node.env.start(kind, origin, node);
 }
@@ -181,6 +213,7 @@ export function input(node, menuInput, frame = NOFR) {
     if (b === 'hold') { press(node, 'leave:' + p.seat); st.countT = null; continue; }
     if (b === 'tap') { if (st.ready[p.seat]) press(node, 'ready:' + p.seat); continue; }
     if (m.alt) { press(node, 'rotate'); continue; }
+    if (m.alt2) { flipView(node); continue; }
     P.navigate(node, cur, m, (dir) => {
       const i = st.games.findIndex((x) => x.id === st.sel), n = st.games.length;
       press(node, 'game:' + st.games[(i + dir + n) % n].id);
@@ -196,6 +229,9 @@ export function input(node, menuInput, frame = NOFR) {
     }
   }
   if (g && g.esc) for (let i = 0; i < 3; i++) if (st.ready[i]) press(node, 'ready:' + i);   // Esc: everybody un-readies
+  // the view switch is a pair of pictures, so a mouse may click it too, whoever holds the mouse
+  const ms = mi && mi.mouse, vb = st.viewBox;
+  if (!node.closed && ms && mi.kb1 && mi.kb1.p && mi.kb1.p.Mouse0 && ms.x >= vb.x && ms.x <= vb.x + vb.w && ms.y >= vb.y && ms.y <= vb.y + vb.h) flipView(node, ms.x < vb.x + vb.w / 2 ? 'classic' : '3d');
   // the countdown (70 6.5): 1.5 s for a crew, at once for one player
   if (!node.closed && !st.confirm && allReady(node)) {
     if (st.countT === null) { st.countT = count(env.crew) === 1 ? 0 : COUNT; refresh(node); }
@@ -204,6 +240,9 @@ export function input(node, menuInput, frame = NOFR) {
   } else if (st.countT !== null) { st.countT = null; refresh(node); }
   return node;
 }
+
+// The other view, or the one clicked. While 3D waits for a second player the switch asks for it (and gets the reason).
+function flipView(node, to = viewOf(node) === '3d' ? 'classic' : '3d') { return press(node, 'view:' + to); }
 
 // ------------------------------------------------------------------ drawing (70 6.5)
 
@@ -241,7 +280,7 @@ export function draw(node, ctx, frame = NOFR) {
     const role = STATIONS[k];
     P.cardRect(g, role, _r);
     const shake = st.deny.role === role && t - st.deny.t < 0.3 ? Math.sin((t - st.deny.t) * 70) * 4 * (1 - (t - st.deny.t) / 0.3) : 0;
-    P.stationCard(kit, role, _r, true, t, shake);
+    P.stationCard(kit, role, _r, true, t, shake, viewOf(node) === '3d');
     P.cardRect(g, role, _r);
     P.cursorFrames(kit, node, _r, 0, k, t, 'top');
     const own = crew.owner[role];
@@ -264,6 +303,7 @@ export function draw(node, ctx, frame = NOFR) {
   rich(kit, fresh ? st.msg : P.lineupSegs(node, types), cx, 448 + oy, 16, COL.objective, 'center', 700);
   // game selector, or the countdown over it
   selector(kit, node, ox + 330, 462 + oy, 620, 52, t);
+  viewSwitch(kit, node, ox + 966, 462 + oy, 304, 52, types, t);
   const gsel = selected(st);
   const blurb = gsel.kind === 'continue' ? 'Welcome back, crew!' : ORIGINS[gsel.origin].blurb;
   kit.wrap(blurb, cx, 532 + oy, 1100, 14, gsel.kind === 'continue' ? COL.good : COL.label, 'center', 1.2, 600, 1);
@@ -377,6 +417,94 @@ function selector(kit, node, x, y, w, h, t) {
   }
 }
 
+// CLASSIC | 3D (91 4): two little windows with a picture of what each view looks like, and the button that flips them
+// between them. The one in use is lit; 3D is greyed while there is only one player to fill its two windows.
+const _vk = [];
+function viewSwitch(kit, node, x, y, w, h, types, t) {
+  const c = kit.ctx, st = node.st, env = node.env, on3 = viewOf(node) === '3d', ok3 = can3(env), n = count(env.crew);
+  const vb = st.viewBox, k = kit.k;
+  vb.x = x * k; vb.y = y * k; vb.w = w * k; vb.h = h * k;
+  c.beginPath(); c.roundRect(x, y, w, h, 12); c.fillStyle = 'rgba(10,15,36,0.88)'; c.fill();
+  c.lineWidth = 2; c.strokeStyle = n ? 'rgba(255,211,77,0.55)' : 'rgba(142,160,204,0.45)'; c.stroke();
+  const keys = keysOf(types, 'alt2', _vk);
+  let cw = -3;
+  for (const s of keys) cw += kit.chipWidth(s) + 3;
+  const pw = (w - 12 - cw - 12) / 2, ph = h - 10, pop = Math.max(0, 1 - (t - st.viewT) / 0.35);
+  picture(kit, x + 5, y + 5, pw, ph, !on3, true, false, on3 ? 0 : pop, t);
+  picture(kit, x + w - 5 - pw, y + 5, pw, ph, on3, ok3, true, on3 ? pop : 0, t);
+  let cx = x + w / 2 - cw / 2;
+  c.globalAlpha = n ? 1 : 0.5;
+  for (const s of keys) cx += kit.chip(s, cx, y + h / 2) + 3;
+  c.globalAlpha = 1;
+  if (ok3 && st.fresh3 && n) { // nobody has tried it yet
+    const s = 1 + 0.06 * Math.sin(t * 5);
+    c.save(); c.translate(x + w - 22, y - 1); c.rotate(0.14); c.scale(s, s);
+    c.beginPath(); c.roundRect(-22, -9, 44, 18, 9); c.fillStyle = '#ff5fa2'; c.fill(); c.lineWidth = 2; c.strokeStyle = '#ffffff'; c.stroke();
+    kit.text('NEW!', 0, 0.5, 12, '#ffffff', 'center', 700);
+    c.restore();
+  }
+}
+
+// One window of the switch. Classic: a ship from above beside its planet. 3D: over the nose of the ship, an enemy in the
+// crosshair, stars rushing past.
+function picture(kit, x, y, w, h, on, can, three, pop, t) {
+  const c = kit.ctx, cx = x + w / 2, cy = y + h / 2, grow = 1.5 * pop;
+  c.save();
+  c.beginPath(); c.roundRect(x - grow, y - grow, w + 2 * grow, h + 2 * grow, 9); c.clip();
+  c.fillStyle = three ? '#0b1a44' : '#101a3e'; c.fillRect(x - 2, y - 2, w + 4, h + 4);
+  c.globalAlpha = can ? (on ? 1 : 0.62) : 0.3;
+  c.lineCap = 'round';
+  if (three) {
+    const vx = x + w * 0.66, vy = cy - 4; // where everything rushes out of
+    for (let i = 0; i < 14; i++) {
+      const a = i * 2.4 + 0.4, f = (i * 0.37 + (on ? t * 0.35 : 0)) % 1, r0 = 8 + f * w * 0.75, r1 = r0 + 3 + f * 9;
+      c.beginPath(); c.moveTo(vx + Math.cos(a) * r0, vy + Math.sin(a) * r0 * 0.8); c.lineTo(vx + Math.cos(a) * r1, vy + Math.sin(a) * r1 * 0.8);
+      c.lineWidth = 0.8 + f; c.strokeStyle = `rgba(190,215,255,${0.25 + 0.6 * f})`; c.stroke();
+    }
+    c.beginPath(); c.arc(x + w - 9, y + 5, 11, 0, Math.PI * 2); c.fillStyle = '#ff9fcf'; c.fill(); // a planet up close
+    c.beginPath(); c.arc(x + w - 5, y + 9, 11, 0, Math.PI * 2); c.fillStyle = 'rgba(120,40,110,0.35)'; c.fill();
+    // an enemy, seen from behind, in the crosshair
+    c.beginPath(); c.moveTo(vx - 11, vy + 2); c.lineTo(vx - 3, vy - 3.5); c.lineTo(vx + 3, vy - 3.5); c.lineTo(vx + 11, vy + 2); c.lineTo(vx + 3, vy + 3.5); c.lineTo(vx - 3, vy + 3.5); c.closePath();
+    c.fillStyle = '#ff6a5a'; c.fill();
+    c.beginPath(); c.arc(vx - 3.2, vy + 1, 1.5, 0, Math.PI * 2); c.arc(vx + 3.2, vy + 1, 1.5, 0, Math.PI * 2); c.fillStyle = '#ffe9a0'; c.fill();
+    c.lineWidth = 1.6; c.strokeStyle = '#8dffa8';
+    c.beginPath(); c.arc(vx, vy, 13, 0, Math.PI * 2); c.stroke();
+    for (let i = 0; i < 4; i++) { const a = i * Math.PI / 2; c.beginPath(); c.moveTo(vx + Math.cos(a) * 10, vy + Math.sin(a) * 10); c.lineTo(vx + Math.cos(a) * 17, vy + Math.sin(a) * 17); c.stroke(); }
+    // the ship's own nose, and the canopy bars
+    c.beginPath(); c.moveTo(x + w * 0.3, y + h + 2); c.quadraticCurveTo(vx, y + h - 13, x + w * 1.02, y + h + 2); c.closePath(); c.fillStyle = '#ffd34d'; c.fill();
+    c.lineWidth = 3; c.strokeStyle = '#33437e'; c.beginPath(); c.moveTo(x + w * 0.36 + 3, y - 2); c.lineTo(x + w * 0.27 + 3, y + h + 2); c.stroke();
+    letters3(kit, x + Math.max(w * 0.165, 21), can ? cy : cy - 5, can ? 25 : 19);
+  } else {
+    const px = x + 23, py = cy;
+    for (let i = 0; i < 9; i++) { c.fillStyle = 'rgba(190,210,255,0.6)'; c.fillRect(x + ((i * 47 + 9) % (w - 6)), y + ((i * 23 + 7) % (h - 6)), 1.3, 1.3); }
+    c.beginPath(); c.arc(px, py, 14.5, 0, Math.PI * 2); c.setLineDash([2.5, 3.5]); c.lineWidth = 1.2; c.strokeStyle = 'rgba(178,141,255,0.8)'; c.stroke(); c.setLineDash([]);
+    c.beginPath(); c.arc(px, py, 7, 0, Math.PI * 2); c.fillStyle = '#7fe0c0'; c.fill();
+    c.beginPath(); c.arc(px + 2, py + 2, 6.2, 0, Math.PI * 2); c.fillStyle = 'rgba(20,60,90,0.3)'; c.fill();
+    const a = on ? t * 0.7 : 0.5, sx = px + Math.cos(a) * 14.5, sy = py + Math.sin(a) * 14.5;
+    c.save(); c.translate(sx, sy); c.rotate(a + Math.PI / 2);
+    c.beginPath(); c.moveTo(7, 0); c.lineTo(-5, -5); c.lineTo(-3, 0); c.lineTo(-5, 5); c.closePath(); c.fillStyle = '#ffd34d'; c.fill(); c.lineWidth = 1; c.strokeStyle = '#1b1147'; c.stroke();
+    c.restore();
+    kit.text('CLASSIC', x + (w + 40) / 2, cy + 0.5, w > 118 ? 14 : 12, on ? '#ffffff' : COL.label, 'center', 700);
+  }
+  c.globalAlpha = 1;
+  if (!can) { // why it is grey
+    c.fillStyle = 'rgba(8,12,32,0.72)'; c.fillRect(x, y + h - 16, w, 16);
+    kit.text('needs 2 players', cx, y + h - 7.5, 12, COL.label, 'center', 700);
+  }
+  c.restore();
+  c.beginPath(); c.roundRect(x - grow, y - grow, w + 2 * grow, h + 2 * grow, 9);
+  c.lineWidth = on ? 2.5 : 1.2; c.strokeStyle = on ? '#ffd34d' : 'rgba(142,160,204,0.5)'; c.stroke();
+}
+// "3D" with real sides, in the logo's colours.
+function letters3(kit, x, y, size) {
+  const c = kit.ctx;
+  c.save();
+  c.font = `800 ${size}px ${FONT}`; c.textAlign = 'center'; c.lineJoin = 'round';
+  for (let i = 4; i > 0; i--) { c.fillStyle = i > 3 ? '#1b1147' : '#a8432a'; c.fillText('3D', x + i * 0.8, y + 1 + i * 0.8); }
+  c.fillStyle = '#ffd34d'; c.fillText('3D', x, y + 1);
+  c.restore();
+}
+
 // The dock's own rectangles: header (icon, name, owner tag) and the station's how-to-play text (70 6.5).
 function dockShells(kit, node, t) {
   const c = kit.ctx, { crew, players } = node.env, R = dockRects(kit.Wu, kit.Hu, _rc);
@@ -396,7 +524,7 @@ function dockShells(kit, node, t) {
       kit.text('OPEN', x + 28, cy + 0.5, 12, COL.dim, 'center', 700); x += 60;
     }
     kit.icon('swap', x + 5, cy, 10, COL.dim);
-    kit.wrap(HOWTO[role], p.x + 10, p.y + 40, p.w - 20, 14, COL.label, 'left', 1.25, 600, 4);
+    kit.wrap((viewOf(node) === '3d' ? HOWTO3 : HOWTO)[role], p.x + 10, p.y + 40, p.w - 20, 14, COL.label, 'left', 1.25, 600, 4);
   }
   // the rail: swapping is one button away, all game long
   const rl = R.rail, ry = rl.y + 12;

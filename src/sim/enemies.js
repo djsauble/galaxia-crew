@@ -7,6 +7,7 @@ import { HULLS, partsOf } from './hulldata.js';
 import { MT, SQUADS } from './missiondata.js';
 import { makeShip } from './ships.js';
 import { makeAI, shareFor, initFlagship } from './ai.js';
+import { fitShip } from './fp.js';
 
 // A turret reaches min(800, its gun's reach) (20 3.6); an outpost always 700.
 const TURRET_RANGE = { plasma: 800, disint: 620, bubble: 570, storm: 520, scrap: 300 };
@@ -93,6 +94,7 @@ export function spawnShip(w, type, faction, team, x, y, level = 1, extra = {}) {
     }
     initFlagship(s); // after the starting hull and the cooldown: phase 3 shortens it
   }
+  fitShip(w, s);
   return s;
 }
 

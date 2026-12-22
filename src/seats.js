@@ -19,7 +19,10 @@
 //   roles(crew, i, out = [])    -> the stations seat i holds, in STATIONS order
 //   ownerOf(crew, s)            -> the seat holding station s, or -1
 //   freeSeat(crew)              -> the lowest free seat, or -1
-//   deal(crew)                  v1 line-ups: n=1 all to S[0]; n=2 helm + weapons to S[0], eng to S[1]; n=3 one each
+//   deal(crew)                  v1 line-ups: n=1 all to S[0]; n=2 helm + weapons to S[0], eng to S[1]; n=3 one each.
+//                               In 3D mode (crew.fp) n=2 is helm + eng to S[0], weapons to S[1]
+//   setView(crew, on, lobby = false) -> true when stations moved. 3D mode on or off (crew.fp): each person has one
+//                               window, so the cockpit and the gun sight go to two people whenever two can take them
 //   join(crew, lobby = false)   -> the newcomer's seat, or -1 when full. lobby && !manual: deal(). Else an empty crew
 //                               gives the newcomer all three; otherwise the busiest seat (lowest index on a tie)
 //                               hands over its LAST station (eng before weapons before helm).
@@ -39,6 +42,8 @@
 // Choices the contract left open (documented here): the functions mutate `crew` in place and return small
 // result records so the swap screen can write its result line ("P1● takes WEAPONS. P2▲ gets HELM."); when the
 // last seat leaves in the lobby, every owner goes to -1 and `manual` resets, so the next crew starts fresh.
+// In 3D mode join() and leave() keep the cockpit and the gun sight apart where the rules leave a choice; a crew that wants
+// them together can still take them by hand.
 
 export const STATIONS = Object.freeze(['helm', 'weapons', 'eng']);
 export const SEATS = 3;
@@ -47,7 +52,7 @@ const isStation = (s) => s === 'helm' || s === 'weapons' || s === 'eng';
 const taken = (crew, i) => i >= 0 && i < SEATS && !!crew.on[i];
 
 export function makeCrew() {
-  return { on: [false, false, false], owner: { helm: -1, weapons: -1, eng: -1 }, manual: false };
+  return { on: [false, false, false], owner: { helm: -1, weapons: -1, eng: -1 }, manual: false, fp: false };
 }
 
 export function seats(crew, out = []) {
@@ -86,8 +91,20 @@ export function deal(crew) {
   const S = seats(crew), o = crew.owner;
   if (S.length === 0) { o.helm = o.weapons = o.eng = -1; return; }
   if (S.length === 1) { o.helm = o.weapons = o.eng = S[0]; return; }
-  if (S.length === 2) { o.helm = o.weapons = S[0]; o.eng = S[1]; return; }
+  if (S.length === 2) { o.helm = S[0]; o.weapons = S[crew.fp ? 1 : 0]; o.eng = S[crew.fp ? 0 : 1]; return; }
   o.helm = S[0]; o.weapons = S[1]; o.eng = S[2];
+}
+
+export function setView(crew, on, lobby = false) {
+  if (!!crew.fp === !!on) return false;
+  crew.fp = !!on;
+  const S = seats(crew), o = crew.owner, was = snapshot(crew);
+  if (S.length !== 2) return false;
+  if (lobby && !crew.manual) deal(crew);
+  else if (on ? o.helm === o.weapons : !crew.manual && o.helm === o.eng) { // the pilot trades weapons for engineering, or back
+    const w = o.weapons; o.weapons = o.eng; o.eng = w;
+  }
+  return changed(was, crew);
 }
 
 export function join(crew, lobby = false) {
@@ -104,6 +121,7 @@ export function join(crew, lobby = false) {
     const h = held(crew, j);
     if (h > most) { most = h; donor = j; }
   }
+  if (crew.fp && crew.owner.helm === donor && crew.owner.weapons === donor) { crew.owner.weapons = i; return i; } // 3D mode: the newcomer gets the gun sight
   for (let k = STATIONS.length - 1; k >= 0; k--) {
     const s = STATIONS[k];
     if (crew.owner[s] === donor) { crew.owner[s] = i; break; }
@@ -134,7 +152,7 @@ export function leave(crew, i, lobby = false) {
     let to = -1, fewest = Infinity;
     for (let j = 0; j < SEATS; j++) {
       if (j === i || !crew.on[j]) continue;
-      const h = held(crew, j);
+      const h = held(crew, j) + (crew.fp && crew.owner[s === 'helm' ? 'weapons' : 'helm'] === j && s !== 'eng' ? 0.5 : 0); // 3D: not both windows
       if (h < fewest) { fewest = h; to = j; }
     }
     crew.owner[s] = to;

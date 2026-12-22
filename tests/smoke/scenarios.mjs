@@ -212,7 +212,10 @@ const P5 = [...P4, ...UI.filter((sc) => !P4_RUN.test(sc.name)).map(portableScena
 // firing range with all 17 tech items (each one's event and sound) (ui.mjs P6).
 const P6 = [...P5, ...UI6.map(portableScenario)];
 
-export const SCENARIOS = { p0: P0, p1: P1, p2: P2, p3: P3, p4: P4, p5: P5, p6: P6 };
+// 3d (91): only 3D mode's runs, which p5 has too.
+const P3D = P5.filter((sc) => sc.name.startsWith('3d-'));
+
+export const SCENARIOS = { p0: P0, p1: P1, p2: P2, p3: P3, p4: P4, p5: P5, p6: P6, '3d': P3D };
 
 // `all`: every list, each scenario once (the lists include the earlier phases'; the first copy of a name wins).
 export function allScenarios() {

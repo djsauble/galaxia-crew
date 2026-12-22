@@ -16,7 +16,9 @@
 //            (the map over close hostiles), flows (idle controller toast and join, a lost controller, warp jump, losing
 //            the ship, save and quit, Continue), walk-3p (90 10.7 p5's walk with three pads: hail, tech bay buy and
 //            confirm, the board and brief, accept, launch, the shipyard, the oath held by all three), gallery-* (hulls
-//            under their caps, grey 128 +- 2), v1-migrate. Exported for `npm run smoke -- p6` (not run here): P6, the
+//            under their caps, grey 128 +- 2), v1-migrate, 3d-crew[-1080] and 3d-raid[-1080] (3D mode: the switch on the title, the
+//            cockpit, aiming a stick at an engine until it is offline, the heavy sight, the view in the pause menu, a player
+//            leaving; draw calls). Exported for `npm run smoke -- p6` (not run here): P6, the
 //            title, autopilot, screens, swap, pause and walk runs at 2560 x 1080 and 1024 x 768, and range-items (each of
 //            the 17 tech items at Mk III on the firing range: its button, its event and its sound).
 //            Drawn checks (hudCheck, screenCheck below) read the text the HUD canvas actually drew against the world's
@@ -768,7 +770,7 @@ const FLOWS = {
     { wait: 1000 }, { shot: 'flow-respawn.png' },
     // save and quit to the title, then Continue
     { keyTap: 'Escape' }, { until: `${G}.paused`, label: 'Esc pauses' },
-    { check: keyTo('KeyS', `${G}.menus.pauseSel === 7`, 24, 500), label: 'down to "Save and quit"' },
+    { check: keyTo('KeyS', `${G}.menus.pauseSel === 8`, 24, 500), label: 'down to "Save and quit"' },
     { keyTap: 'Space' }, { until: `${G}.mode === 'title' && !!${G}.titleNode`, label: 'back on the title' },
     { check: `!!${G}.save && ${G}.titleNode.st.sel === 'continue'`, label: 'CONTINUE is offered first' },
     { wait: 500 }, { shot: 'flow-title-again.png' },
@@ -929,6 +931,89 @@ function rangeItems() {
   return { name: 'range-items', url: '?scenario=range&item=plasma&seed=5', size: '1280x720', pads: 1, steps };
 }
 
+// --- 3D mode (91): two pads flip the switch on the title and launch into it, the helm flies from the cockpit, the gunner's
+// stick is worked the way a thumb would (a hand in the page that sees where the sight is and pushes toward the part) until
+// the ENGINE is under the crosshair and then offline, the heavy weapon is fired through its own sight, the pause menu goes
+// to the classic view and back, and when a player's pad drops out the crew carries on in the classic view.
+// Steers pad i's right stick so that the sight finds a part of ship window.__foe, holding RT when fire is set, until cond.
+const hand = (i, part, cond, fire, timeout) => `(async () => { const F = await import(location.origin + '/src/sim/fp.js'), g = ${G}, p = window.__pads[${i}], E = {}, P = {}, t0 = performance.now(); let ok = false;
+  const rt = (on) => { p.buttons[7].pressed = on; p.buttons[7].value = on ? 1 : 0; }, push = (v) => (Math.abs(v) < 0.004 ? 0 : Math.sign(v) * Math.min(1, 0.22 + Math.abs(v) * 2.2));
+  while (!(ok = !!(${cond})) && performance.now() - t0 < ${timeout}) { const w = g.world, o = window.__foe, V = g.view3; F.eyeOf(w.player, w.fp.sight === 'heavy' ? 'heavy' : 'gun', E);
+    const at = F.partPoint(o, ${JSON.stringify(part)}, E.x, E.y, E.z, P) ? P : { x: o.x, y: o.y, z: o.z || 0 }, dx = at.x - E.x, dy = at.y - E.y, ex = Math.atan2(dy, dx) - V.yaw;
+    p.axes[2] = push(Math.atan2(Math.sin(ex), Math.cos(ex))); p.axes[3] = -push(Math.atan2(at.z - E.z, Math.hypot(dx, dy)) - V.pitch); rt(${fire}); await new Promise((r) => setTimeout(r, 30)); }
+  p.axes[2] = p.axes[3] = 0; rt(false); return ok; })()`;
+const RANGE3 = `(async () => { const S = await import(location.origin + '/src/sim/scenarios.js'), w = ${W}, info = S.buildScenario(w, { kind: 'range', level: 4, kit: 'men', fleet: 'plush' }), s = w.player;
+  const o = w.byId.get(info.foes[1]), a = Math.atan2(o.y - s.y, o.x - s.x); o.a = a + 0.35; o.shCapBase = 0; o.shFore = o.shAft = 0; // its back half turned to the crew, shields down
+  s.tech.heavy = { id: 'singularity', mk: 1 }; w.nearPlanet = null; window.__foe = o; window.__r3 = o.radius; const m = ${G}.stats.mine; for (const k in m) delete m[k]; ${G}.rig.snap(); return !!w.fp && o.type === 'frigate'; })()`;
+const VIEW_ROW = `${G}.menus.pauseSel === 3`; // Resume, Swap stations, How to play, View
+const viaPause = (view, shot) => [
+  { padTap: [0, 'start'] }, { until: `${G}.paused`, label: 'Start pauses' },
+  { check: padTo(0, 'down', VIEW_ROW, 5), label: 'down to View' }, ...(shot ? [{ wait: 300 }, { shot }] : []),
+  { check: padTo(0, 'a', `!${G}.paused`, 2), label: 'A changes the view and closes the menu' },
+  { until: `${G}.view === '${view}' && !!${W}.fp === ${view === '3d'}`, label: `the crew flies in the ${view} view` }, inPlay(2),
+];
+const CREW_3D = (size = '1280x720') => { const sh = (n) => n.replace('.png', `${sfxOf(size)}.png`); return {
+  name: `3d-crew${sfxOf(size)}`, url: '?seed=5', size, pads: 2,
+  steps: [
+    { until: `${G} && ${G}.mode === 'title' && !!${G}.titleNode`, label: 'the title is up' },
+    { padTap: [0, 'a'] }, { until: `${G}.players.length === 1`, label: 'pad 0 joins' },
+    { padTap: [0, 'x'] }, { wait: 300 }, { check: `${G}.titleNode.data.view === 'classic'`, label: 'one player alone cannot launch in 3D' },
+    { padTap: [1, 'a'] }, { until: `${G}.players.length === 2`, label: 'pad 1 joins' },
+    { check: padTo(1, 'x', `${G}.titleNode.data.view === '3d'`), label: 'X flips the switch to 3D' },
+    { wait: 500 }, { shot: sh('3d-title.png') },
+    { padTap: [0, 'x'] }, { until: `${G}.titleNode.data.view === 'classic'`, label: 'and back' },
+    { check: padTo(0, 'x', `${G}.titleNode.data.view === '3d'`), label: 'and to 3D again' },
+    { padTap: [0, 'start'] }, { padTap: [1, 'start'] },
+    { until: `${G}.mode === 'play' && ${G}.view === '3d' && !!${W}.fp`, label: 'both ready: the crew launches in 3D' }, inPlay(2),
+    { check: `${G}.crew.owner.helm !== ${G}.crew.owner.weapons`, label: 'one flies and the other shoots: each has a window' },
+    // the helm: the stick turns the ship to the side it is pushed, and up is go
+    { eval: `(window.__h = ${G}.crew.owner.helm, window.__g = ${G}.crew.owner.weapons, window.__a = ${W}.player.a, window.__h === 0 && window.__g === 1)` },
+    { stick: [0, 'l', 1, 0] }, { until: `${W}.player.a - window.__a > 0.25`, label: 'the stick pushed right turns the ship right' },
+    { stick: [0, 'l', 0, -1] }, { until: `Math.hypot(${W}.player.vx - (${W}.nearPlanet ? ${W}.nearPlanet.vx || 0 : 0), ${W}.player.vy) > 25`, timeout: 20000, label: 'pushed up, it flies' },
+    { shot: sh('3d-fly.png') }, { stick: [0, 'l', 0, 0] },
+    NO_ERRORS,
+    // the gunner, on the firing range
+    { check: RANGE3, label: 'on the range: a frigate with its engines half turned to the crew' }, { wait: 800 },
+    { check: hand(1, 'engine', `${W}.fp.hit.ship === window.__foe && ${W}.fp.hit.part === 'engine'`, false, 40000), label: 'the stick brings the ENGINE under the crosshair' },
+    { shot: sh('3d-engine.png') },
+    { check: hand(1, 'engine', `window.__foe.stations.find((q) => q.id === 'engine').offline`, true, 60000), label: 'firing at it puts the engine offline' },
+    { wait: 200 }, { shot: sh('3d-offline.png') },
+    { check: padTo(1, 'x', `${W}.fp.sight === 'heavy'`), label: 'X changes to the heavy sight' },
+    { wait: 700 }, { shot: sh('3d-heavy-sight.png') },
+    { check: hand(1, 'none', `(${G}.stats.mine.heavy || 0) > 0`, true, 20000), label: 'the trigger fires the heavy weapon through its sight' },
+    { wait: 900 }, { shot: sh('3d-heavy.png') },
+    { check: `(${G}.stats.mine.heavy || 0) === 1`, label: 'once' },
+    { check: padTo(1, 'x', `${W}.fp.sight === 'gun'`), label: 'X changes back to the main gun' },
+    // the pause menu: to the classic view and back
+    ...viaPause('classic', sh('3d-pause.png')),
+    { check: `window.__foe.radius < window.__r3 && ${G}.scene.camera.view.width === innerWidth`, label: 'one shared view, ships at their classic size' },
+    { wait: 500 }, { shot: sh('3d-classic.png') }, NO_ERRORS,
+    ...viaPause('3d'),
+    { check: `Math.abs(window.__foe.radius - window.__r3) < 1e-6`, label: 'ships at their 3D size again' },
+    { wait: 500 }, { shot: sh('3d-back.png') },
+    // a player leaves
+    { eval: `(window.__pads[1].connected = false, true)` }, { until: `${G}.paused && !!${G}.lostName`, label: 'a lost controller pauses the game' },
+    { check: padTo(0, 'up', `${G}.menus.pauseSel === 0`), label: 'up to "Carry on without"' }, { padTap: [0, 'a'] },
+    { until: `!${G}.paused && ${G}.players.length === 1 && ${G}.view === 'classic' && !${W}.fp`, label: 'one player left: the view from above' },
+    { check: `!!${G}.toast && ${G}.toast.text.startsWith('3D needs two players')`, label: 'and the crew is told why' },
+    { wait: 500 }, { shot: sh('3d-alone.png') },
+    NO_ERRORS,
+  ],
+}; };
+// A 3D raid flown by the bots: both windows drawn within the budget: under 260 draw calls for the whole page. Measured peaks are
+// 215 to 240 at a steady 60 frames a second, more than half of them the faraway planets, each 10 to 13 parts with its face.
+const RAID_3D = (size = '1280x720') => ({
+  name: `3d-raid${sfxOf(size)}`, url: '?scenario=raid&level=6&view=3d&auto=2&seed=5', size,
+  steps: [
+    inPlay(2), { check: `!!${W}.fp`, label: 'the raid is in 3D' },
+    { eval: `(window.__dc = [], setInterval(() => { if (${G}.mode === 'play' && ${W} && ${W}.fp) window.__dc.push(${G}.stats.drawCalls); }, 200), true)` },
+    { wait: 12000 }, { shot: `3d-raid-a${sfxOf(size)}.png` }, { wait: 12000 }, { shot: `3d-raid-b${sfxOf(size)}.png` }, { wait: 6000 },
+    { eval: `(() => { const d = window.__dc.slice().sort((a, b) => a - b); return { samples: d.length, median: d[d.length >> 1], max: d[d.length - 1], fps: Math.round(${G}.stats.fps) }; })()` },
+    { check: `window.__dc.length > 20 && Math.max(...window.__dc) < 260`, label: 'under 260 draw calls for both windows' },
+    NO_ERRORS,
+  ],
+});
+
 export const SCENARIOS = [
   titlePads(1, '1280x720'), titlePads(2, '1280x720'), titlePads(3, '1280x720'),
   titlePads(1, '1920x1080'), titlePads(2, '1920x1080'), titlePads(3, '1920x1080'),
@@ -936,7 +1021,7 @@ export const SCENARIOS = [
   hudSize('2560x1080', 3), hudSize('1024x768', 2),
   SHIP_SIZE, FINALE, CAM_PUMP,
   hubScreens(), hubScreens('1920x1080'), swapRoutes(), swapRoutes('1920x1080'), pauseWarp(), pauseWarp('1920x1080'),
-  WARP_THREAT, FLOWS, walk3p(), gallery('hulls', '&stats=1'), gallery('grey'), gallery('range'),
+  WARP_THREAT, FLOWS, CREW_3D(), RAID_3D(), CREW_3D('1920x1080'), RAID_3D('1920x1080'), walk3p(), gallery('hulls', '&stats=1'), gallery('grey'), gallery('range'),
   MIGRATE,
 ];
 

@@ -20,6 +20,21 @@
 //   Debris(cap)                                     .spawn(x, y, z, vx, vy, vz, scale, life, colour, stretch, trail) .update(dt)
 //   Decals(cap)                                     .add(shipId, lx, lz, y, rot, size, kind, life, colour) .update(dt, lookup, qAlpha, qAdd)
 //   uniformsFrom(shared)                            the uniform objects the pools read (light.js SHARED by reference)
+//   FP3, FPX, KEEP, setFp3(on)                      3D mode (91 section 3), see below. All zero in the classic view
+//
+// 3D mode. The classic view looks down on the flight plane, so half of these quads lie flat on it; from a cockpit in that
+// plane they are edge on. FP3.uFp = 1 (FxLayer.sync sets it) makes the vertex shaders turn them instead:
+//   flat 1, long shapes (streak, beam, wedge, chev, or anything clearly longer than wide)   an axial billboard: its long axis
+//                       stays put in space (rot = heading, pitch = climb), its width turns to the eye. Its width is capped
+//                       per end by an angle, so a beam that starts under the eye is a line, not a wall
+//   flat 1, round shapes a billboard facing the eye (rings, discs, swirls, glyphs)
+//   flat 2              flat in both modes (hull decals, marks that belong to the plane)
+//   ribbons             the same axial turn, from the tangent in aTan (uploaded only in 3D)
+// Everything also fades close to the eye, and big glows dim as they fill the pane, so no pile of additive quads can burn it
+// white. FP3.uOwn = (x, height, y, radius) of the crew's own ship: what sits inside that sphere wraps the ship the eye is in
+// and is not drawn (radius 0 = off). A quad marked KEEP (aMisc.w + 10) ignores the sphere: shots and beams, own and enemy.
+// FPX is the scratch the CPU side shares: [0] a height every writer adds to what it is given (an event's ev.z, a ship's s.z, so
+// recipes keep their classic heights of 3 to 10 above their ship), [1] KEEP while a drawer writes shots, [2] 1 in 3D mode.
 //
 // Per-frame contract: the owner calls update(fxDt) on every pool once per rendered frame, after every spawn and frame
 // quad of that frame, then upload() (FxLayer.sync does both). Pools are dense: live items fill slots 0..n-1, a dead item
@@ -161,6 +176,16 @@ function drawGlyphs(g) {
   cell('wrench', () => { g.rotate(-0.8); g.fillRect(-24, -4.5, 36, 9); g.beginPath(); g.arc(16, 0, 12, 0, TAU); g.fill(); g.globalCompositeOperation = 'destination-out'; g.fillRect(14, -5, 16, 10); g.globalCompositeOperation = 'source-over'; });
 }
 
+// ---------------------------------------------------------------- 3D mode (91 section 3)
+export const FP3 = { uFp: { value: 0 }, uOwn: { value: new THREE.Vector4(0, 0, 0, 0) } };
+export const FPX = new Float64Array(3), KEEP = 10;
+export function setFp3(on) { FP3.uFp.value = FPX[2] = on ? 1 : 0; if (!on) { FPX[0] = FPX[1] = 0; FP3.uOwn.value.w = 0; } }
+// how much of something at p the crew sees: 0 inside their own ship, 1 clear of it
+const OWN_GLSL = `
+uniform float uFp; uniform vec4 uOwn;
+float ownFade(vec3 p) { return uOwn.w > 0.0 ? smoothstep(0.75, 1.35, distance(p, uOwn.xyz) / uOwn.w) : 1.0; }
+`;
+
 const up = markRange; // allocation-free upload of the first `count` elements (light.js)
 
 // ---------------------------------------------------------------- styles
@@ -199,7 +224,7 @@ export function qstyle(o) {
 
 // ---------------------------------------------------------------- particles (6.4)
 const PF = 28; // 0 x 1 y 2 z 3 vx 4 vy 5 vz 6 drag 7 grav 8 life 9 max 10 s0 11 s1 12 rot 13 spin 14-16 c0 17-19 cm 20-22 c1 23 a0 24 a1 25 glyph 26 fadeIn 27 -
-const P_VS = `
+const P_VS = OWN_GLSL + `
 uniform float uBufH, uPxWorld, uMaxPt;
 attribute vec4 aCol; attribute vec3 aP;
 varying vec4 vCol; varying vec2 vG;
@@ -210,6 +235,12 @@ void main() {
   float minPs = 2.0 * uBufH * uPxWorld * p11;
   vCol = aCol;
   if (ps < minPs) { vCol.a *= ps / minPs; ps = minPs; }
+  if (uFp > 0.5) {
+    float d = max(1.0, -mv.z), f = clamp((d - 16.0) / 90.0, 0.0, 1.0) * ownFade(position);
+    f *= min(1.0, 0.09 * d / max(aP.x, 0.001));      // a puff wider than ~5 degrees thins out
+    vCol.a *= f;
+    if (f < 0.01) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); gl_PointSize = 1.0; vG = aP.yz; return; }
+  }
   gl_PointSize = min(ps, uMaxPt);
   vG = aP.yz;
   gl_Position = projectionMatrix * mv;
@@ -243,7 +274,7 @@ export class Particles {
     g.setAttribute('position', this.aPos); g.setAttribute('aCol', this.aCol); g.setAttribute('aP', this.aP);
     g.setDrawRange(0, 0);
     this.mat = new THREE.ShaderMaterial({
-      uniforms: { uBufH: U.uBufH, uPxWorld: U.uPxWorld, uAtlas: { value: glyphAtlas() }, uCore: { value: additive ? 0.45 : 0 }, uMaxPt: { value: 400 } },
+      uniforms: { uFp: FP3.uFp, uOwn: FP3.uOwn, uBufH: U.uBufH, uPxWorld: U.uPxWorld, uAtlas: { value: glyphAtlas() }, uCore: { value: additive ? 0.45 : 0 }, uMaxPt: { value: 400 } },
       vertexShader: P_VS, fragmentShader: P_FS, transparent: true, depthWrite: false, depthTest: true,
       blending: additive ? THREE.AdditiveBlending : THREE.NormalBlending,
     });
@@ -259,7 +290,7 @@ export class Particles {
     const d = this.d, o = n * PF, lj = st.lifeJ, sj = st.sizeJ;
     fxRandN(5);
     const life = st.life * (1 - lj * 0.5 + lj * FXR[0]), sz = sizeMul * (1 - sj * 0.5 + sj * FXR[1]);
-    d[o] = x; d[o + 1] = y; d[o + 2] = z; d[o + 3] = vx; d[o + 4] = vy; d[o + 5] = vz;
+    d[o] = x; d[o + 1] = y + FPX[0]; d[o + 2] = z; d[o + 3] = vx; d[o + 4] = vy; d[o + 5] = vz;
     d[o + 6] = st.drag; d[o + 7] = st.grav; d[o + 8] = life; d[o + 9] = life; d[o + 10] = st.s0 * sz; d[o + 11] = st.s1 * sz;
     d[o + 12] = FXR[2] * 6.283; d[o + 13] = st.spin * (FXR[3] < 0.5 ? -1 : 1) * (0.5 + FXR[4]);
     const c0 = colour || st.c0, cm = colour ? colour : st.cm, c1 = colour ? (st.c1 === st.c0 ? colour : _c.copy(colour).lerp(st.c1, 0.6)) : st.c1;
@@ -304,11 +335,59 @@ export class Particles {
 }
 
 // ---------------------------------------------------------------- FxQuads (6.3)
-const QF = 28; // 0-2 pos 3-5 vel 6 drag 7 life 8 max 9 w0 10 h0 11 w1 12 h1 13 rot 14 spin|speed0 15-17 rgb 18 a0 19 a1 20 shape 21 param 22 flat 23 minPx 24 seed 25 ease 26 amode 27 orient
-const Q_VS = `
-uniform float uPxWorld;
+const QF = 30; // 0-2 pos 3-5 vel 6 drag 7 life 8 max 9 w0 10 h0 11 w1 12 h1 13 rot 14 spin|speed0 15-17 rgb 18 a0 19 a1 20 shape 21 param 22 flat 23 minPx 24 seed 25 ease 26 amode 27 orient 28 pitch 29 keep
+const Q_VS = OWN_GLSL + `
+uniform float uPxWorld, uAdd;
 attribute vec4 aPos; attribute vec4 aSize; attribute vec4 aCol; attribute vec4 aMisc;
-varying vec2 vUv; varying vec4 vCol; varying vec4 vSh; varying vec4 vDim;
+varying vec2 vUv; varying vec4 vCol; varying vec4 vSh; varying vec4 vDim; varying vec2 vFp;
+// 3D mode. vFp.x: 0..1 near fade (linear in depth), vFp.y: the half-width at this end (vUv.y is multiplied by it, so a quad
+// that tapers toward the eye still interpolates straight).
+void turned(float shape, float prm, vec2 sz, float th) {
+  float keep = aMisc.w > 5.0 ? 1.0 : 0.0, pitch = aMisc.w - 10.0 * keep;
+  vec3 C = aPos.xyz, E = cameraPosition - C;
+  float dist = max(length(E), 1.0), minW = aMisc.y;
+  if (keep < 0.5) vCol.a *= ownFade(C);
+  float n0 = keep > 0.5 ? 5.0 : 16.0, n1 = keep > 0.5 ? 34.0 : 95.0;
+  bool lies = aMisc.x > 0.5, rod = shape == 3.0 || shape == 4.0 || shape == 9.0;
+  if (lies && (rod || shape == 5.0 || sz.x > 1.3 * sz.y)) {
+    float cp = cos(pitch), L = sz.x, hw = 0.5 * sz.y;
+    vec3 ax = vec3(cos(aPos.w) * cp, sin(pitch), sin(aPos.w) * cp), v = E / dist;
+    vec3 across = ax - v * dot(ax, v);                 // the axis as the eye sees it
+    float sn = length(across);
+    across = sn > 0.0005 ? across / sn : normalize(cross(v, vec3(0.0, 1.0, 0.001)));
+    vec3 sd = cross(across, v);
+    vec3 P = C + ax * (position.x * 0.5 * L);
+    // seen end on, a rod keeps a round face instead of vanishing (only when it is short for its distance)
+    float dot1 = rod ? smoothstep(2.4, 1.4, L / dist) : 0.0, seen = L * sn + min(sz.y, 0.06 * dist) * (1.0 - sn);
+    P += across * (position.x * 0.5 * (seen - L * sn) * dot1);
+    float d = max(distance(P, cameraPosition), 1.0);
+    if (rod) {
+      hw = min(hw, (shape == 4.0 ? 0.026 : 0.032) * d);
+      float share = shape == 3.0 ? max(prm, 0.25) : 0.4;
+      hw = max(hw, 0.5 * minW * uPxWorld * d / share);
+    }
+    vDim = vec4(mix(L, seen, dot1), 2.0 * hw, th, 0.0);
+    vUv = vec2(position.x, position.y * hw);
+    vec4 mv = viewMatrix * vec4(P + sd * (position.y * hw), 1.0);
+    vFp = vec2((-mv.z - n0) / (n1 - n0), hw);
+    gl_Position = projectionMatrix * mv;
+    return;
+  }
+  float ang = 0.5 * max(sz.x, sz.y) / dist;
+  bool line = shape == 1.0 || shape == 2.0 || shape == 7.0 || shape == 8.0 || shape == 10.0;
+  vCol.a *= line ? min(1.0, 0.6 / ang) : uAdd > 0.5 ? pow(min(1.0, 0.26 / ang), 1.6) : min(1.0, 1.1 / ang);   // light piles up to white, cloud does not
+  if (line) vDim.z = min(th, max(0.016 * dist / (0.5 * sz.x), 0.008));   // a ring's stroke never grows past about a degree
+  vUv = position.xy;
+  float r0 = lies ? -aPos.w : aPos.w, c = cos(r0), s = sin(r0);
+  vec2 l = position.xy * 0.5 * sz;
+  vec4 mv = viewMatrix * vec4(C, 1.0);
+  if (aMisc.x > 1.5) {                                // stays on the plane
+    c = cos(aPos.w); s = sin(aPos.w); vUv.y = -vUv.y;
+    mv = viewMatrix * vec4(C + vec3(l.x * c - l.y * s, 0.0, l.x * s + l.y * c), 1.0);
+  } else mv.xy += vec2(l.x * c - l.y * s, l.x * s + l.y * c);
+  vFp = vec2((-mv.z - n0) / (n1 - n0), 1.0);
+  gl_Position = projectionMatrix * mv;
+}
 void main() {
   float shape = floor(aSize.z + 0.5), prm = aSize.w;
   vec2 sz = aSize.xy;
@@ -331,6 +410,8 @@ void main() {
   vUv = vec2(position.x, aMisc.x > 0.5 ? -position.y : position.y);
   vSh = vec4(shape, prm, aMisc.z, aMisc.w);
   vDim = vec4(sz, th, pxw);
+  vFp = vec2(1.0);
+  if (uFp > 0.5) { turned(shape, prm, aSize.xy, th); return; }
   float c = cos(aPos.w), s = sin(aPos.w);
   vec2 l = position.xy * 0.5 * sz;
   vec2 r = vec2(l.x * c - l.y * s, l.x * s + l.y * c);
@@ -339,7 +420,7 @@ void main() {
 }`;
 const Q_FS = `
 uniform float uTime, uAdd; uniform sampler2D uAtlas;
-varying vec2 vUv; varying vec4 vCol; varying vec4 vSh; varying vec4 vDim;
+varying vec2 vUv; varying vec4 vCol; varying vec4 vSh; varying vec4 vDim; varying vec2 vFp;
 float sq(float x) { return x * x; }
 float h1(float n) { return fract(sin(n * 12.9898) * 43758.5453); }
 float vn(float x) { float i = floor(x), f = fract(x); return mix(h1(i), h1(i + 1.0), f * f * (3.0 - 2.0 * f)); }
@@ -347,7 +428,7 @@ float band(float d, float th) { th = max(th, 0.001); return 1.0 - smoothstep(th 
 void main() {
   int s = int(vSh.x + 0.5);
   float prm = vSh.y;
-  vec2 p = vUv; float r2 = dot(p, p), r = sqrt(r2);
+  vec2 p = vec2(vUv.x, vUv.y / vFp.y); float r2 = dot(p, p), r = sqrt(r2);   // vFp = (1, 1) in the classic view
   float a = 0.0, core = 0.0; vec3 tint = vec3(1.0);
   if (s == 0) {                                   // glow
     a = exp(-4.0 * r2) * (1.0 - smoothstep(0.7, 1.0, r));
@@ -370,7 +451,11 @@ void main() {
       float nz = vn(q.x * 0.05 - uTime * prm * 0.05 + vSh.z * 40.0) * 0.6 + vn(q.x * 0.16 - uTime * prm * 0.16) * 0.4;
       float body = 1.0 - smoothstep(0.30, 0.42, d);
       halo = halo * (0.5 + 0.7 * nz) + body * (0.55 + 0.45 * nz);
-      if (vSh.z >= 1.0) {
+      if (vSh.z >= 2.0) {                          // 3D mode: a filament winding round the ray, in shares of its width
+        float y1 = 0.22 * sin(q.x * 0.11 - uTime * 26.0), y = p.y;
+        float f = (exp(-sq((y - y1) / 0.07)) + exp(-sq((y + y1) / 0.07))) * (1.0 - smoothstep(0.5, 0.9, d));
+        halo += f * 0.35; core = f * 0.4;
+      } else if (vSh.z >= 1.0) {
         float y1 = 4.0 * sin(q.x * 0.15 - uTime * 30.0);
         float f = exp(-sq((q.y - y1) / 1.3)) + exp(-sq((q.y + y1) / 1.3));
         halo += f * 0.7; core = f * 0.5;
@@ -413,7 +498,7 @@ void main() {
     vec4 t = texture2D(uAtlas, uv);
     a = t.a; tint = t.rgb; core = t.a * t.a * 0.2;
   }
-  a *= vCol.a;
+  a *= vCol.a * clamp(vFp.x, 0.0, 1.0);
   if (a < 0.003) discard;
   gl_FragColor = vec4(mix(vCol.rgb * tint, vec3(1.0), clamp(core, 0.0, 1.0) * uAdd), min(a, 1.0));
   #include <colorspace_fragment>
@@ -439,7 +524,7 @@ export class FxQuads {
     g.instanceCount = 0;
     const add = mode !== 'alpha';
     this.mat = new THREE.ShaderMaterial({
-      uniforms: { uPxWorld: U.uPxWorld, uTime: U.uTime, uAdd: { value: add ? 1 : 0 }, uAtlas: { value: glyphAtlas() } },
+      uniforms: { uFp: FP3.uFp, uOwn: FP3.uOwn, uPxWorld: U.uPxWorld, uTime: U.uTime, uAdd: { value: add ? 1 : 0 }, uAtlas: { value: glyphAtlas() } },
       vertexShader: Q_VS, fragmentShader: Q_FS, transparent: true, depthWrite: false, depthTest: true, side: THREE.DoubleSide,
       blending: add ? THREE.AdditiveBlending : THREE.NormalBlending,
     });
@@ -451,10 +536,11 @@ export class FxQuads {
     const n = this.n;
     if (n >= this.cap || (low && n >= this.cap * 0.85)) { this.skipped++; return -1; }
     const d = this.d, o = n * QF;
-    d[o] = x; d[o + 1] = y; d[o + 2] = z; d[o + 3] = 0; d[o + 4] = 0; d[o + 5] = 0; d[o + 6] = 0;
+    d[o] = x; d[o + 1] = y + FPX[0]; d[o + 2] = z; d[o + 3] = 0; d[o + 4] = 0; d[o + 5] = 0; d[o + 6] = 0;
     d[o + 7] = life; d[o + 8] = life; d[o + 9] = w0; d[o + 10] = h0; d[o + 11] = w1; d[o + 12] = h1;
     d[o + 13] = rot; d[o + 14] = 0; d[o + 15] = r; d[o + 16] = g; d[o + 17] = b; d[o + 18] = a0; d[o + 19] = a1;
     d[o + 20] = shape; d[o + 21] = param; d[o + 22] = flat; d[o + 23] = minPx; d[o + 24] = fxRand(); d[o + 25] = ease; d[o + 26] = amode; d[o + 27] = 0;
+    d[o + 28] = 0; d[o + 29] = FPX[1];
     this.n = n + 1;
     return n;
   }
@@ -473,18 +559,19 @@ export class FxQuads {
   // Tweak a slot right after spawning it (velocity, spin). No-ops for -1.
   setVel(i, vx, vy, vz, drag) { if (i < 0) return; const o = i * QF, d = this.d; d[o + 3] = vx; d[o + 4] = vy; d[o + 5] = vz; d[o + 6] = drag; }
   setSpin(i, spin) { if (i >= 0) this.d[i * QF + 14] = spin; }
+  setPitch(i, p) { if (i >= 0) this.d[i * QF + 28] = p; } // 3D mode: the climb of a long quad's axis
   setParam(i, p) { if (i >= 0) this.d[i * QF + 21] = p; }
   setSeed(i, s) { if (i >= 0) this.d[i * QF + 24] = s; }
   // An immediate quad for this frame only (bolts, beams, footprints, glows that their owner re-submits every frame).
-  frame(shape, x, y, z, sx, sy, rot, r, g, b, a, param, flat, minPx = 0, seed = 0) {
+  frame(shape, x, y, z, sx, sy, rot, r, g, b, a, param, flat, minPx = 0, seed = 0, pitch = 0) {
     if (this.nf >= this.frameCap) { this.skipped++; return; }
     const f = this.fb, o = this.nf * 16;
-    f[o] = x; f[o + 1] = y; f[o + 2] = z; f[o + 3] = rot; f[o + 4] = sx; f[o + 5] = sy; f[o + 6] = shape; f[o + 7] = param;
-    f[o + 8] = r; f[o + 9] = g; f[o + 10] = b; f[o + 11] = a; f[o + 12] = flat; f[o + 13] = minPx; f[o + 14] = seed; f[o + 15] = 0;
+    f[o] = x; f[o + 1] = y + FPX[0]; f[o + 2] = z; f[o + 3] = rot; f[o + 4] = sx; f[o + 5] = sy; f[o + 6] = shape; f[o + 7] = param;
+    f[o + 8] = r; f[o + 9] = g; f[o + 10] = b; f[o + 11] = a; f[o + 12] = flat; f[o + 13] = minPx; f[o + 14] = seed; f[o + 15] = pitch + FPX[1];
     this.nf++;
   }
   update(dt) {
-    const d = this.d, G = this.gpu;
+    const d = this.d, G = this.gpu, fp = FPX[2] > 0;
     let n = this.n;
     for (let i = 0; i < n; i++) {
       const o = i * QF;
@@ -501,6 +588,7 @@ export class FxQuads {
         const sp = hyp(d[o + 3], d[o + 5]);
         if (sp > 1) rot = d[o + 13] = Math.atan2(d[o + 5], d[o + 3]);
         if (orient === 2 && d[o + 14] > 0) w = Math.max(h, w * (sp / d[o + 14]));
+        if (fp) d[o + 28] = Math.atan2(d[o + 4], Math.max(sp, 1e-3));
       } else if (d[o + 14]) rot = d[o + 13] = rot + d[o + 14] * dt;
       const am = d[o + 26];
       let a = am === 1 ? (k < 0.6 ? d[o + 18] : d[o + 18] + (d[o + 19] - d[o + 18]) * ((k - 0.6) / 0.4))
@@ -511,7 +599,8 @@ export class FxQuads {
       G[g] = d[o]; G[g + 1] = d[o + 1]; G[g + 2] = d[o + 2]; G[g + 3] = rot;
       G[g + 4] = w; G[g + 5] = h; G[g + 6] = d[o + 20]; G[g + 7] = d[o + 21];
       G[g + 8] = d[o + 15]; G[g + 9] = d[o + 16]; G[g + 10] = d[o + 17]; G[g + 11] = a;
-      G[g + 12] = d[o + 22]; G[g + 13] = d[o + 23]; G[g + 14] = d[o + 24]; G[g + 15] = k;
+      G[g + 12] = d[o + 22]; G[g + 13] = d[o + 23]; G[g + 14] = d[o + 24]; G[g + 15] = d[o + 28] + d[o + 29];
+      if (fp && orient && !d[o + 22]) G[g + 12] = 1;   // a spark that points along its flight needs an axis, not a screen angle
     }
     this.n = n;
   }
@@ -542,7 +631,7 @@ export class Lightning {
   bolt(x0, y0, z0, x1, y1, z1, life, width, colour, alpha = 1, jitter = 0.14, branches = 2) {
     if (this.n >= this.cap) { this.skipped++; return -1; }
     const i = this.n++, d = this.d, o = i * LF;
-    d[o] = x0; d[o + 1] = y0; d[o + 2] = z0; d[o + 3] = x1; d[o + 4] = y1; d[o + 5] = z1;
+    d[o] = x0; d[o + 1] = y0 + FPX[0]; d[o + 2] = z0; d[o + 3] = x1; d[o + 4] = y1 + FPX[0]; d[o + 5] = z1;
     d[o + 6] = life; d[o + 7] = life; d[o + 8] = width; d[o + 9] = colour.r; d[o + 10] = colour.g; d[o + 11] = colour.b;
     d[o + 12] = alpha; d[o + 13] = jitter; d[o + 14] = 0; d[o + 15] = branches; d[o + 16] = 1; d[o + 17] = fxRand();
     return i;
@@ -564,7 +653,7 @@ export class Lightning {
     d[o + 16] = 0.7 + 0.3 * fxRand();
   }
   update(dt, Q) {
-    const d = this.d, off = this.off, br = this.br;
+    const d = this.d, off = this.off, br = this.br, up3 = FPX[2] > 0 ? 0.8 : 0; // 3D mode: the kinks go up and down too
     let n = this.n;
     for (let i = 0; i < n; i++) {
       let o = i * LF;
@@ -584,9 +673,9 @@ export class Lightning {
       let ax = x0 + px * off[b], az = z0 + pz * off[b], ay = y0;
       for (let s = 1; s < LP; s++) {
         const t = s / (LP - 1);
-        const bx = x0 + dx * t + px * off[b + s], bz = z0 + dz * t + pz * off[b + s], by = y0 + dy * t;
-        const sl = hyp(bx - ax, bz - az);
-        Q.frame(3, (ax + bx) * 0.5, (ay + by) * 0.5, (az + bz) * 0.5, sl + w, w, Math.atan2(bz - az, bx - ax), d[o + 9], d[o + 10], d[o + 11], a, 0.32, 1, 1.5, 0);
+        const bx = x0 + dx * t + px * off[b + s], bz = z0 + dz * t + pz * off[b + s], by = y0 + dy * t + up3 * off[b + LP - 1 - s];
+        const sl = hyp(bx - ax, bz - az), pt = up3 ? Math.atan2(by - ay, sl) : 0;
+        Q.frame(3, (ax + bx) * 0.5, (ay + by) * 0.5, (az + bz) * 0.5, (up3 ? hyp(sl, by - ay) : sl) + w, w, Math.atan2(bz - az, bx - ax), d[o + 9], d[o + 10], d[o + 11], a, 0.32, 1, 1.5, 0, pt);
         ax = bx; ay = by; az = bz;
       }
       for (let j = 0; j < 2; j++) {
@@ -595,7 +684,8 @@ export class Lightning {
         const s = br[q], t = s / (LP - 1);
         const sx = x0 + dx * t + px * off[b + s], sz = z0 + dz * t + pz * off[b + s];
         const ang = Math.atan2(dz, dx) + br[q + 1], bl = br[q + 2];
-        Q.frame(3, sx + Math.cos(ang) * bl * 0.5, y0 + dy * t, sz + Math.sin(ang) * bl * 0.5, bl, w * 0.6, ang, d[o + 9], d[o + 10], d[o + 11], a * 0.7, 0.3, 1, 1.2, 0);
+        const lift = up3 ? br[q + 1] * (j ? -1 : 1) * 0.8 : 0;   // the fork's climb
+        Q.frame(3, sx + Math.cos(ang) * bl * 0.5, y0 + dy * t + up3 * off[b + LP - 1 - s] + Math.sin(lift) * bl * 0.5, sz + Math.sin(ang) * bl * 0.5, bl, w * 0.6, ang, d[o + 9], d[o + 10], d[o + 11], a * 0.7, 0.3, 1, 1.2, 0, lift);
       }
     }
     this.n = n;
@@ -605,15 +695,28 @@ export class Lightning {
 
 // ---------------------------------------------------------------- ribbons (6.5)
 const RP = 24, RM = 20, _rib = new Float32Array((RP + 1) * 4); // points per ribbon; meta: 0 used 1 released 2 head 3 count 4 lastT 5 width 6-8 c0 9-11 c1 12 alpha 13 life 14-16 live head 17 low 18 hasHead 19 -
-const R_VS = `
-attribute vec4 aCol; attribute float aSide;
-varying vec4 vCol; varying float vS;
-void main() { vCol = aCol; vS = aSide; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }`;
+// In 3D mode position is the centre line and aTan = (tangent, half-width): the width turns to the eye here.
+const R_VS = OWN_GLSL + `
+attribute vec4 aCol; attribute float aSide; attribute vec4 aTan;
+varying vec4 vCol; varying float vS; varying float vNear;
+void main() {
+  vCol = aCol; vS = aSide; vNear = 1.0;
+  if (uFp > 0.5) {
+    vec3 E = cameraPosition - position, sd = cross(aTan.xyz, E);
+    float sl = length(sd), d = max(length(E), 1.0);
+    sd = sl > 0.001 ? sd / sl : vec3(0.0);
+    vec4 mv = viewMatrix * vec4(position + sd * (aSide * min(aTan.w, 0.03 * d)), 1.0);
+    vNear = clamp((-mv.z - 24.0) / 150.0, 0.0, 1.0) * ownFade(position);
+    gl_Position = projectionMatrix * mv;
+    return;
+  }
+  gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+}`;
 const R_FS = `
-varying vec4 vCol; varying float vS;
+varying vec4 vCol; varying float vS; varying float vNear;
 void main() {
   float e = 1.0 - vS * vS;
-  float a = vCol.a * (0.25 + 0.75 * e);
+  float a = vCol.a * (0.25 + 0.75 * e) * vNear;
   gl_FragColor = vec4(mix(vCol.rgb, vec3(1.0), e * e * e * 0.4), a);
   #include <colorspace_fragment>
 }`;
@@ -625,15 +728,17 @@ export class Ribbons {
     this.m = new Float32Array(cap * RM);
     const maxV = cap * (RP + 1) * 2;
     this.pos = new Float32Array(maxV * 3); this.col = new Float32Array(maxV * 4); this.side = new Float32Array(maxV);
+    this.tan = new Float32Array(maxV * 4);   // 3D mode only (never uploaded in the classic view)
     this.idx = new Uint16Array(cap * RP * 6);
     const g = (this.geo = new THREE.BufferGeometry());
     this.aPos = new THREE.BufferAttribute(this.pos, 3).setUsage(THREE.DynamicDrawUsage);
     this.aCol = new THREE.BufferAttribute(this.col, 4).setUsage(THREE.DynamicDrawUsage);
     this.aSide = new THREE.BufferAttribute(this.side, 1).setUsage(THREE.DynamicDrawUsage);
+    this.aTan = new THREE.BufferAttribute(this.tan, 4).setUsage(THREE.DynamicDrawUsage);
     this.aIdx = new THREE.BufferAttribute(this.idx, 1).setUsage(THREE.DynamicDrawUsage);
-    g.setAttribute('position', this.aPos); g.setAttribute('aCol', this.aCol); g.setAttribute('aSide', this.aSide); g.setIndex(this.aIdx);
+    g.setAttribute('position', this.aPos); g.setAttribute('aCol', this.aCol); g.setAttribute('aSide', this.aSide); g.setAttribute('aTan', this.aTan); g.setIndex(this.aIdx);
     g.setDrawRange(0, 0);
-    this.mat = new THREE.ShaderMaterial({ vertexShader: R_VS, fragmentShader: R_FS, transparent: true, depthWrite: false, depthTest: true, side: THREE.DoubleSide, blending: THREE.AdditiveBlending });
+    this.mat = new THREE.ShaderMaterial({ uniforms: { uFp: FP3.uFp, uOwn: FP3.uOwn }, vertexShader: R_VS, fragmentShader: R_FS, transparent: true, depthWrite: false, depthTest: true, side: THREE.DoubleSide, blending: THREE.AdditiveBlending });
     this.mesh = new THREE.Mesh(g, this.mat);
     this.mesh.frustumCulled = false; this.mesh.renderOrder = 5; this.mesh.visible = false;
   }
@@ -663,6 +768,7 @@ export class Ribbons {
     if (h < 0) return;
     const m = this.m, o = h * RM;
     if (!m[o] || m[o + 1]) return;
+    y += FPX[0];
     m[o + 14] = x; m[o + 15] = y; m[o + 16] = z; m[o + 18] = 1;
     const cnt = m[o + 3];
     if (cnt > 0) {
@@ -673,7 +779,7 @@ export class Ribbons {
     this._push(h, x, y, z, this.t);
   }
   // Push a stored point directly (a pre-built wake); t0 is its age in seconds.
-  point(h, x, y, z, age = 0) { if (h >= 0 && this.m[h * RM]) this._push(h, x, y, z, this.t - age); }
+  point(h, x, y, z, age = 0) { if (h >= 0 && this.m[h * RM]) this._push(h, x, y + FPX[0], z, this.t - age); }
   _push(h, x, y, z, t) {
     const m = this.m, o = h * RM, hd = (m[o + 2] + (m[o + 3] > 0 ? 1 : 0)) % RP, p = (h * RP + hd) * 4, P = this.pts;
     P[p] = x; P[p + 1] = y; P[p + 2] = z; P[p + 3] = t;
@@ -682,7 +788,7 @@ export class Ribbons {
   release(h) { if (h >= 0 && this.m[h * RM]) { this.m[h * RM + 1] = 1; this.m[h * RM + 18] = 0; } }
   update(dt) {
     this.t += dt;
-    const m = this.m, P = this.pts, V = this.pos, C = this.col, S = this.side, I = this.idx, t = this.t, T = _rib;
+    const m = this.m, P = this.pts, V = this.pos, C = this.col, S = this.side, I = this.idx, t = this.t, T = _rib, N = FPX[2] > 0 ? this.tan : null;
     let nv = 0, ni = 0;
     for (let h = 0; h < this.cap; h++) {
       const o = h * RM;
@@ -710,7 +816,10 @@ export class Ribbons {
         const r = m[o + 6] + (m[o + 9] - m[o + 6]) * f, g = m[o + 7] + (m[o + 10] - m[o + 7]) * f, bl = m[o + 8] + (m[o + 11] - m[o + 8]) * f;
         const al = m[o + 12] * (1 - f) ** 1.2, x = T[j * 4], y = T[j * 4 + 1], z = T[j * 4 + 2];
         const v3 = nv * 3, v4 = nv * 4;
-        V[v3] = x + sx; V[v3 + 1] = y; V[v3 + 2] = z + sz; V[v3 + 3] = x - sx; V[v3 + 4] = y; V[v3 + 5] = z - sz;
+        if (N) {
+          V[v3] = V[v3 + 3] = x; V[v3 + 1] = V[v3 + 4] = y; V[v3 + 2] = V[v3 + 5] = z;
+          N[v4] = N[v4 + 4] = dx; N[v4 + 1] = N[v4 + 5] = T[a * 4 + 1] - T[b * 4 + 1]; N[v4 + 2] = N[v4 + 6] = dz; N[v4 + 3] = N[v4 + 7] = w;
+        } else { V[v3] = x + sx; V[v3 + 1] = y; V[v3 + 2] = z + sz; V[v3 + 3] = x - sx; V[v3 + 4] = y; V[v3 + 5] = z - sz; }
         C[v4] = r; C[v4 + 1] = g; C[v4 + 2] = bl; C[v4 + 3] = al; C[v4 + 4] = r; C[v4 + 5] = g; C[v4 + 6] = bl; C[v4 + 7] = al;
         S[nv] = -1; S[nv + 1] = 1;
         if (j > 0) { const a0 = nv - 2; I[ni] = a0; I[ni + 1] = a0 + 1; I[ni + 2] = nv; I[ni + 3] = a0 + 1; I[ni + 4] = nv + 1; I[ni + 5] = nv; ni += 6; }
@@ -725,6 +834,7 @@ export class Ribbons {
     this.geo.setDrawRange(0, ni);
     if (!ni) return;
     up(this.aPos, nv * 3); up(this.aCol, nv * 4); up(this.aSide, nv); up(this.aIdx, ni);
+    if (FPX[2] > 0) up(this.aTan, nv * 4);
   }
   clear() { this.m.fill(0); this.used = 0; this.nv = 0; this.ni = 0; }
   dispose() { this.geo.dispose(); this.mat.dispose(); }
@@ -799,7 +909,7 @@ export class Debris {
   spawn(x, y, z, vx, vy, vz, scale, life, colour, stretch = 0, trail = false) {
     if (this.n >= this.cap) { this.skipped++; return -1; }
     const i = this.n++, d = this.d, o = i * DF;
-    d[o] = x; d[o + 1] = y; d[o + 2] = z; d[o + 3] = vx; d[o + 4] = vy; d[o + 5] = vz;
+    d[o] = x; d[o + 1] = y + FPX[0]; d[o + 2] = z; d[o + 3] = vx; d[o + 4] = vy; d[o + 5] = vz;
     _ax.set(fxSign(), fxSign(), fxSign()).normalize();
     d[o + 6] = _ax.x; d[o + 7] = _ax.y; d[o + 8] = _ax.z; d[o + 9] = fxRange(2, 8) * (fxRand() < 0.5 ? -1 : 1); d[o + 10] = fxRand() * 6.28;
     d[o + 11] = scale; d[o + 12] = life; d[o + 13] = life; d[o + 14] = colour.r; d[o + 15] = colour.g; d[o + 16] = colour.b;

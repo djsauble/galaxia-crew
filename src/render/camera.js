@@ -27,7 +27,7 @@
 //     update(w, hint, dt[, k, Wu, Hu])   90 8.1's method form of updateCamera; without units it reuses the last ones
 //   updateCamera(cam, w, hint, dt, k, Wu, Hu)
 //                      once per rendered frame, after the sim steps and the events are drained, before the world is drawn.
-//                      hint = missionHint(w) or null; k, Wu, Hu are the HUD's units (70 0.1); dt the frame's dt (0 holds).
+//                      hint = crewHint(w) or null; k, Wu, Hu are the HUD's units (70 0.1); dt the frame's dt (0 holds).
 //                      Look-ahead A (velocity x 0.35 s, cap 140) + B (lock: (lockPoint - ship) x 0.45, cap 260; else a
 //                      stick past 0.3: aim x 100), clamped so the ship stays in the middle 45% of the free view; the
 //                      focus eases at 4/s (10/s after BLINK). Zoom: the points of interest (see "Retuned" below) give
@@ -219,7 +219,7 @@ function zoomWant(cam, w, s, hint) {
 
 // The look-ahead offset of 70 3.0 into OFF[0], OFF[1]. Helpers read Wu and Hf from cam: a double passed to a call
 // V8 does not inline is boxed.
-function lookAhead(cam, w, s) {
+function lookAhead(cam, w, s, hint) {
   const Wu = cam.Wu, Hf = cam.Hf;
   let ax = s.vx * CAM.LEAD_V, ay = s.vy * CAM.LEAD_V;
   let l = Math.sqrt(ax * ax + ay * ay);
@@ -232,9 +232,13 @@ function lookAhead(cam, w, s) {
     l = Math.sqrt(bx * bx + by * by);
     if (l > CAM.LEAD_LOCK_CAP) { bx *= CAM.LEAD_LOCK_CAP / l; by *= CAM.LEAD_LOCK_CAP / l; }
   } else {
-    const sx = cam.aimX || 0, sy = cam.aimY || 0;
+    const sx = cam.aimX || 0, sy = cam.aimY || 0, body = hint && hint.hold ? hint.body : null;
     l = Math.sqrt(sx * sx + sy * sy);
-    if (l > CAM.STICK_DEAD) { bx = (sx / l) * CAM.LEAD_STICK; by = (sy / l) * CAM.LEAD_STICK; }
+    if (body) {   // over a place on a wild world: that world comes into the middle, not the empty space behind us
+      bx = (body.x - s.x) * 0.55; by = (body.y - s.y) * 0.55;
+      l = Math.sqrt(bx * bx + by * by);
+      if (l > CAM.LEAD_LOCK_CAP) { bx *= CAM.LEAD_LOCK_CAP / l; by *= CAM.LEAD_LOCK_CAP / l; }
+    } else if (l > CAM.STICK_DEAD) { bx = (sx / l) * CAM.LEAD_STICK; by = (sy / l) * CAM.LEAD_STICK; }
   }
   const limX = (CAM.MID * Wu) / cam.ppu, limY = (CAM.MID * Hf) / (CAM.SQUASH * cam.ppu);
   const ox = ax + bx, oy = ay + by;
@@ -283,7 +287,7 @@ export function updateCamera(cam, w, hint, dt, k, Wu, Hu) {
         if (cam.zv > 0 && p > hi) { p = hi; cam.zv = 0; } else if (cam.zv < 0 && p < lo) { p = lo; cam.zv = 0; }
         cam.ppu = p < CAM.MIN ? CAM.MIN : p > CAM.MAX ? CAM.MAX : p;
       }
-      lookAhead(cam, w, s);
+      lookAhead(cam, w, s, hint);
     } else { cam.want = cam.ppu; cam.zv = 0; cam.inT = 0; OFF[0] = 0; OFF[1] = 0; }
     cam.offX = OFF[0]; cam.offY = OFF[1];
     // focus

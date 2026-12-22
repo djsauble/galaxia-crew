@@ -14,17 +14,21 @@
 //                    touched: any input this frame (idle-controller toasts). _commit(next, dir, dt, mdir) is the poll
 //                    step (tests drive it); guard() arms the release guard.
 //   Input(target)    poll(dt) once per frame; devices (Map id -> Device: kb1, kb2, pad0..); kb1, kb2; mouse { x, y,
-//                    down, right }; global { esc, p, tab } (edges); kb2Active (main sets it: kb1 borrows the arrows,
+//                    down, right, moved (0: never), over (inside the window) }; global { esc, p, tab } (edges); kb2Active (main sets it: kb1 borrows the arrows,
 //                    Enter, Backspace and M while it is false, 70 1.2; kb1.warpAlt: M pressed this frame); kb2Join;
 //                    anyKey (audio unlock); list (the devices as an array, for per-frame loops);
 //                    menu(devs) -> merged menu verbs of those devices plus the global keys (Esc back, P start, Tab
 //                    crew); menuOf(d) -> d.menu; guard(); rumble(device, strength, ms); joined(players) -> devices.
-//   crewControls(players, mouseAim, safety, noHelm)   -> { c, act, hold } (90 5.1), one reused object. players:
+//   crewControls(players, mouseAim, safety, noHelm)   -> { c, act, hold, look } (90 5.1), one reused object. players:
 //                    [{ device, roles }] (roles derived from the seat model, seats.syncPlayers). mouseAim(player) -> unit
 //                    vector { x, y } from the ship to the cursor (through the one camera) or null. safety: the hint's
 //                    holdFire (trigger safety, 70 1.4). noHelm: the warp map is open, so every helm verb is blanked
 //                    (and a gunner whose aim rides the helm's arrows keeps the last aim direction; a seat that holds
 //                    helm and engineering drops its power cursor and repair pick too, the map's D-pad and stick).
+//                    look: 3D mode's rates for fpview.js (all neutral in the classic view, whose tables never fill it):
+//                    { turn -1..1 (right is +), turnKeys, x, y (right and up are +), keys, mouse (the pointer is the
+//                    crosshair), free (steers and aims with the same keys), sight (the change-sight press), pilot, gunner
+//                    (somebody with a working device holds that station) }. In 3D c.helm.sx, sy and c.weapons.ax, ay stay 0.
 //   verbPressed(device, roles, verb), verbHeld(device, roles, verb)   one verb of one seat, from BINDINGS (warp map,
 //                    screens that read a flight verb).
 //   emptyControls(), SAFETY_HOLD, CELL_HOLD, comboOf. Chips, hint lists and key names for the screen are bindings.js's.
@@ -147,7 +151,7 @@ export class Input {
     this.devices = new Map();
     this.keys = new Set();
     this.keyHits = new Set();
-    this.mouse = { x: 0, y: 0, down: false, right: false, moved: 0 };
+    this.mouse = { x: 0, y: 0, down: false, right: false, moved: 0, over: true };
     this.kb2Active = false; // main.js sets it once the arrow-keys player has joined
     this.anyKey = false;
     this.kb2Join = false;
@@ -169,9 +173,10 @@ export class Input {
       this.anyKey = true;
     });
     window.addEventListener('keyup', (e) => this.keys.delete(e.code));
-    window.addEventListener('blur', () => { this.keys.clear(); this.mouse.down = this.mouse.right = false; });
+    window.addEventListener('blur', () => { this.keys.clear(); this.mouse.down = this.mouse.right = this.mouse.over = false; });
     const tg = target || window;
-    tg.addEventListener('mousemove', (e) => { this.mouse.x = e.clientX; this.mouse.y = e.clientY; this.mouse.moved = performance.now(); });
+    tg.addEventListener('mousemove', (e) => { this.mouse.x = e.clientX; this.mouse.y = e.clientY; this.mouse.moved = performance.now(); this.mouse.over = true; });
+    tg.addEventListener('mouseleave', () => { this.mouse.over = false; });
     tg.addEventListener('mousedown', (e) => {
       this.mouse.x = e.clientX; this.mouse.y = e.clientY;   // a click lands where it is (rail hits), moved or not
       if (e.button === 0) { this.mouse.down = true; this.keyHits.add('Mouse0'); }
@@ -317,7 +322,8 @@ export function emptyControls() {
   };
 }
 
-const OUT = { c: emptyControls(), act: { warp: false, hail: false, pause: false, crew: false }, hold: { cell: 0, safeFire: 0, safeHeavy: 0 } };
+const OUT = { c: emptyControls(), act: { warp: false, hail: false, pause: false, crew: false }, hold: { cell: 0, safeFire: 0, safeHeavy: 0 },
+  look: { turn: 0, turnKeys: false, x: 0, y: 0, keys: false, mouse: false, free: false, sight: false, pilot: false, gunner: false } };
 
 function resetOut() {
   const { helm, weapons, eng } = OUT.c;
@@ -327,14 +333,20 @@ function resetOut() {
   eng.focusStep = 0; eng.focusCycle = false; eng.gadget = false; eng.cell = false;
   const a = OUT.act; a.warp = a.hail = a.pause = a.crew = false;
   const h = OUT.hold; h.cell = h.safeFire = h.safeHeavy = 0;
+  const k = OUT.look; k.turn = k.x = k.y = 0; k.turnKeys = k.keys = k.mouse = k.free = k.sight = k.pilot = k.gunner = false;
 }
 
-// An analog-or-held input as 0..1: pad triggers read their travel, everything else is 0 or 1.
+// One axis of a stick that also does something on its other axis (3D mode: across turns, up goes, down brakes). A thumb
+// pushed to the side always drifts a little up or down, so an axis has to win a share of the other one before it counts.
+const CROSS = 0.3;
+const alone = (v, other, from) => Math.max(0, Math.min(1, (v - CROSS * Math.abs(other) - from) / (0.9 - from)));
+
+// An analog-or-held input as 0..1: pad triggers and 3D mode's stick axes read their travel, everything else is 0 or 1.
 function analog(d, ins) {
   let v = 0;
   for (let i = 0; i < ins.length; i++) {
     const k = ins[i];
-    const a = k === 'rt' && d.type === 'pad' ? d.rt : k === 'lt' && d.type === 'pad' ? d.lt : held(d, k) ? 1 : 0;
+    const a = k === 'lstick.up' ? alone(-d.ly, d.lx, 0.12) : k === 'lstick.down' ? alone(d.ly, d.lx, 0.35) : k === 'rt' && d.type === 'pad' ? d.rt : k === 'lt' && d.type === 'pad' ? d.lt : held(d, k) ? 1 : 0;
     if (a > v) v = a;
   }
   return v;
@@ -389,10 +401,33 @@ function aim(w, b, d, pl, mouseAim, noHelm) {
   if (d.lx || d.ly) { w.ax = d.lx; w.ay = d.ly; }
 }
 
-// players: [{ device, roles }]. Returns { c, act, hold } (90 5.1); the object is reused every call.
+// 3D mode: the helm's left and right, and the gunner's sight. Held keys are read from b, so the release guard holds here too.
+function steer3(d, K) {
+  K.pilot = true;
+  if (d.type === 'pad') { K.turn = Math.sign(d.lx) * alone(Math.abs(d.lx), d.ly, 0); return; }
+  const L = d.type === 'kb1' ? 'KeyA' : 'ArrowLeft', R = d.type === 'kb1' ? 'KeyD' : 'ArrowRight';
+  K.turn = (held(d, R) ? 1 : 0) - (held(d, L) ? 1 : 0); K.turnKeys = true;
+}
+function look3(d, b, t, K) {
+  const ins = b.in;
+  K.gunner = true;
+  if (t.free) { K.free = true; return; }
+  if (d.type === 'pad') { // either stick, the one pushed further; up looks up
+    const R = !has(ins, 'lstick') || Math.hypot(d.rx, d.ry) >= Math.hypot(d.lx, d.ly);
+    K.x = R ? d.rx : d.lx; K.y = -(R ? d.ry : d.ly);
+    return;
+  }
+  const kb1 = d.type === 'kb1';
+  K.keys = true; K.mouse = kb1;
+  if (kb1 && !has(ins, 'KeyW')) return; // W A S D fly the ship: the pointer alone moves the sight
+  K.x = (held(d, kb1 ? 'KeyD' : 'ArrowRight') ? 1 : 0) - (held(d, kb1 ? 'KeyA' : 'ArrowLeft') ? 1 : 0);
+  K.y = (held(d, kb1 ? 'KeyW' : 'ArrowUp') ? 1 : 0) - (held(d, kb1 ? 'KeyS' : 'ArrowDown') ? 1 : 0);
+}
+
+// players: [{ device, roles }]. Returns { c, act, hold, look } (90 5.1); the object is reused every call.
 export function crewControls(players, mouseAim = () => null, safety = false, noHelm = false) {
   resetOut();
-  const { c, act, hold } = OUT;
+  const { c, act, hold, look } = OUT;
   const H = c.helm, W = c.weapons, E = c.eng;
   for (let pi = 0; pi < players.length; pi++) {
     const pl = players[pi], d = pl.device;
@@ -404,22 +439,22 @@ export function crewControls(players, mouseAim = () => null, safety = false, noH
     // the warp map is the helm's device's (70 6.6): on a seat that also flies, the D-pad and stick rows of engineering
     // (the power cursor, the repair pick) wait too, so picking a planet never moves power
     const mapDev = noHelm && t.roles.includes('helm');
-    const A = t.all;
+    const A = t.all, fp = t.view === '3d';
     for (let i = 0; i < A.length; i++) {
       const b = A[i], ins = b.in;
       if (b.role === 'helm' && noHelm) continue;
       if (mapDev && (b.verb === 'power' || b.verb === 'pick')) continue;
       switch (b.verb) {
-        case 'fly': H.sx = d.lx; H.sy = d.ly; break;
+        case 'fly': if (fp) steer3(d, look); else { H.sx = d.lx; H.sy = d.ly; } break;
         case 'thrust': if (!b.share) H.boost = Math.max(H.boost, analog(d, ins)); break; // a shared binding is the stick past half
         case 'brake': H.brake = Math.max(H.brake, analog(d, ins)); break;
         case 'maneuver': if (anyPressed(d, ins)) H.maneuver = true; break;
         case 'warp': if (anyPressed(d, ins) || (kb1Solo && anyPressed(d, KB1_BORROW.flight.warp))) act.warp = true; break;
         case 'hail': if (anyPressed(d, ins)) act.hail = true; break;
-        case 'aim': aim(W, b, d, pl, mouseAim, noHelm); break;
+        case 'aim': if (fp) look3(d, b, t, look); else aim(W, b, d, pl, mouseAim, noHelm); break;
         case 'fire': if (fire(d, ins, safety, hold)) W.fire = true; break;
         case 'heavy': if (heavy(d, ins, safety, hold)) W.heavy = true; break;
-        case 'sub': if (anyPressed(d, ins)) W.sub = true; break;
+        case 'sub': if (anyPressed(d, ins)) { W.sub = true; look.sight = fp; } break;
         case 'power': // the row cursor: auto-repeat on dedicated layouts, plain D-pad presses on the pad's shared one
           if (ded) { for (const k of DIRS) if (d.flick[k]) E[k] = true; } else for (const k of DIRS) if (pressed(d, k)) E[k] = true;
           break;

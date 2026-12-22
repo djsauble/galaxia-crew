@@ -8,8 +8,14 @@
 //                            glow shapes (flame halo shell3), frames (push pop mirror node), detail helpers that read the
 //                            palette (engine cap plinth strip windows rivets stitch emblem), finish() -> { body, glow, tris, verts, glowTris }.
 //                            Bakes are not a hot path: call them from a queue or behind a menu, never per frame.
-//   makeShipMaterials(R, seed)  -> { body, glow, nodes: Matrix4[20], fx: Float32Array(14) }. One pair per ship view; the two
-//                            materials share nodes and fx. R = the ship's radius in world units; seed = soot pattern.
+//   BAKE                     { solid }: true while a bake for 3D mode runs (ShipCache.bakeNow sets it). Lofts then get their end
+//                            caps facing outward. They have always been wound inward, which the camera overhead never sees and
+//                            the classic picture is drawn with, so classic bakes keep them; from behind, a hull was a hole.
+//   makeShipMaterials(R, seed, eye = false)  -> { body, glow, nodes: Matrix4[20], fx: Float32Array(14), zones }. One pair per
+//                            ship view; the two materials share nodes and fx. R = the ship's radius in world units; seed = soot
+//                            pattern. eye: the program of 3D mode, where every part shows its own damage: zones = { at:
+//                            Vector4[ZONE_MAX] (centre in the hull's design units, 1 / radius), hurt: Float32Array (0 sound,
+//                            1 knocked out), n: { value } }; null without eye.
 //   setTint(mats, hex, amount)  flat recolour (decoy, blueprint, silhouette). hex goes through THREE.Color (linear).
 //   disposeShipMaterials(mats), disposeBaked(baked)   free GPU resources the caller created.
 //   SHARED                   uniforms every ship material reads by reference: uTime uPxWorld uInkPx uBufH uKeyDir uSunPos
@@ -25,7 +31,8 @@ import * as THREE from '../../vendor/three.module.min.js';
 import * as LIGHT from './light.js';
 
 export const INK = '#141228';
-export const NODE_MAX = 20, FX_MAX = 14;
+export const NODE_MAX = 20, FX_MAX = 14, ZONE_MAX = 12;
+export const BAKE = { solid: false };
 export const NODE = { root: 0, gun0: 1, heavy: 7, heavyAnim: 8, defense: 9, defenseAnim: 10, drive: 11, driveS: 12, driveP: 13, prow: 14, hullA: 15, hullB: 16, hullC: 17, hullD: 18, spin: 19 };
 export const FX = { on: 0, lights: 1, canopy: 2, engine: 3, gun: 4, heavy: 5, defense: 6, drive: 7, wedge: 8, burn: 9, bubbled: 10, stun: 11, jam: 12, pulse: 13 };
 const WARM = '#ffe9a8', SOCKET = '#ffcf3a';
@@ -119,7 +126,7 @@ function loftGeo(sections, seg, n) {
     const base = gp.length / 3;
     gp.push(s[0], s[1], s[4] || 0); gn.push(dir, 0, 0);
     for (let k = 0; k < seg; k++) { gp.push(pos[(r * seg + k) * 3], pos[(r * seg + k) * 3 + 1], pos[(r * seg + k) * 3 + 2]); gn.push(dir, 0, 0); }
-    for (let k = 0; k < seg; k++) { const a = base + 1 + k, b = base + 1 + (k + 1) % seg; if (dir > 0) gi.push(base, a, b); else gi.push(base, b, a); }
+    for (let k = 0; k < seg; k++) { const a = base + 1 + k, b = base + 1 + (k + 1) % seg; if ((dir > 0) !== BAKE.solid) gi.push(base, a, b); else gi.push(base, b, a); }
   }
   g.dispose();
   const out = new THREE.BufferGeometry();
@@ -508,6 +515,9 @@ const BODY_FS = `
 uniform vec3 uKeyDir, uRimDir, uInkColor, uRimColor, uSunPos, uSunCol; uniform vec4 uTint; uniform vec2 uWipe;
 uniform float uSunAmt, uBufH, uFlash, uDamage, uBurn, uStun, uJam, uWobble, uGhost, uSeed, uTime, uDither;
 varying vec3 vCol, vN, vV, vL; varying float vEmit, vGloss, vInk, vLv, vFocus;
+#ifdef EYE
+uniform vec4 uZone[${ZONE_MAX}]; uniform float uHurt[${ZONE_MAX}]; uniform int uZones;       // the parts a shot can break (sim/fp.js zonesOf)
+#endif
 float bayer2(vec2 a){ a = floor(a); return fract(a.x * 0.5 + a.y * a.y * 0.75); }
 float bayer4(vec2 a){ return bayer2(0.5 * a) * 0.25 + bayer2(a); }                        // 0..15/16 on a 4 x 4 tile
 float h3(vec3 p){ return fract(sin(dot(p, vec3(127.1, 311.7, 74.7))) * 43758.5453); }
@@ -544,6 +554,20 @@ void main(){
     float ember = smoothstep(th - 0.035, th, n) * (1.0 - soot) * smoothstep(0.45, 0.7, uDamage + uBurn);
     c = mix(c, vec3(0.012, 0.010, 0.016) + c * 0.12, soot * 0.9);
     c += vec3(1.0, 0.32, 0.05) * ember * (0.7 + 0.3 * sin(uTime * 9.0 + vL.x));
+#ifdef EYE
+    // each hurt part chars on its own: patches first, then all of it, with cracks that glow for as long as it is out
+    float hurt = 0.0;
+    for (int i = 0; i < ${ZONE_MAX}; i++) {
+      if (i >= uZones) break;
+      if (uHurt[i] > 0.0) hurt = max(hurt, uHurt[i] * (1.0 - smoothstep(0.85, 1.35, length(vL - uZone[i].xyz) * uZone[i].w + (n - 0.5) * 0.7)));
+    }
+    if (hurt > 0.0) {
+      float hz = 1.0 - hurt * 0.86, char = smoothstep(hz, hz + 0.03, n), crack = smoothstep(hz - 0.05, hz, n) * (1.0 - char) + char * smoothstep(0.045, 0.0, abs(vn(vL * 0.55 + uSeed) - 0.5));
+      c = mix(c, vec3(0.014, 0.012, 0.018) + c * 0.10, char * 0.94);
+      c += vec3(1.0, 0.30, 0.04) * crack * smoothstep(0.55, 1.0, hurt) * (0.75 + 0.35 * sin(uTime * 5.0 + vL.x * 0.6));
+      soot = max(soot, char);
+    }
+#endif
     // emissive parts ignore lighting and follow their fx channel
     c = mix(c, vCol * (0.25 + 1.35 * vLv), vEmit * (1.0 - soot * 0.8));
     // status tints
@@ -593,7 +617,7 @@ void main(){
 // mats.glow.uniforms.uGlowAmt (1) dims the whole glow mesh at once (0 for the silhouette test).
 // Preview-only body uniforms (50 §10): uWipe = (x buffer px, side) discards one side of the pledge wipe, on the body and
 // the glow alike (one shared uniform); uDither (0 = off) screen-door fades the uFocus parts with a 4 x 4 Bayer threshold.
-export function makeShipMaterials(R, seed = 0) {
+export function makeShipMaterials(R, seed = 0, eye = false) {
   const nodes = []; for (let i = 0; i < NODE_MAX; i++) nodes.push(new THREE.Matrix4());
   const fx = new Float32Array(FX_MAX); fx[FX.on] = 1; fx[FX.lights] = 1; fx[FX.canopy] = 1; fx[FX.pulse] = 1;
   const uNode = { value: nodes }, uFx = { value: fx }, uWipe = { value: new THREE.Vector2(0, 0) };   // uWipe: body and glow share it
@@ -606,11 +630,18 @@ export function makeShipMaterials(R, seed = 0) {
       uFocus: { value: new THREE.Vector2(-9, -9) }, uTint: { value: new THREE.Vector4(0, 0, 0, 0) }, uWipe, uSeed: { value: seed }, uDither: { value: 0 },
     },
   });
+  let zones = null;
+  if (eye) {
+    zones = { at: [], hurt: new Float32Array(ZONE_MAX), n: { value: 0 } };
+    for (let i = 0; i < ZONE_MAX; i++) zones.at.push(new THREE.Vector4(0, 0, 0, 1));
+    body.defines = { EYE: 1 };
+    body.uniforms.uZone = { value: zones.at }; body.uniforms.uHurt = { value: zones.hurt }; body.uniforms.uZones = zones.n;
+  }
   const glow = new THREE.ShaderMaterial({
     vertexShader: GLOW_VS, fragmentShader: GLOW_FS, uniforms: { uNode, uFx, uTime: SHARED.uTime, uGlowAmt: { value: 1 }, uWipe },
     transparent: true, depthWrite: false, blending: THREE.AdditiveBlending,
   });
-  return { body, glow, nodes, fx };
+  return { body, glow, nodes, fx, zones };
 }
 export function disposeShipMaterials(mats) { if (mats) { mats.body.dispose(); mats.glow.dispose(); } }
 // Flat recolour for props built from ship geometry (cardboard decoy, blueprint, silhouette); the toon bands and the ink

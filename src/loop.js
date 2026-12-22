@@ -8,8 +8,9 @@ export const PRESSES = Object.freeze({
   helm: Object.freeze(['maneuver']),
   weapons: Object.freeze(['heavy', 'sub']),
   eng: Object.freeze(['up', 'down', 'left', 'right', 'push', 'focusStep', 'focusCycle', 'gadget', 'cell']),
+  fp: Object.freeze([]),
 });
-const ROLES = ['helm', 'weapons', 'eng'];
+const ROLES = ['helm', 'weapons', 'eng', 'fp']; // fp: 3D mode's angles (fpview.js), absent in the classic view
 const isPress = (role, k) => PRESSES[role].includes(k);
 const neutral = (v) => (v === null ? null : typeof v === 'number' ? 0 : typeof v === 'boolean' ? false : v);
 

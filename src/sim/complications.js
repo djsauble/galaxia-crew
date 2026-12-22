@@ -92,7 +92,7 @@ export function firstTagged(w, m, t) {
 }
 
 export function planetOf(w, id) {
-  for (const p of w.planets) if (p.id === id) return p;
+  for (const p of w.worlds) if (p.id === id) return p;
   return null;
 }
 // A ref naming a planet (a planet id, 'giverPlanet', or a var holding a planet id) → the planet id, or null.
@@ -233,6 +233,7 @@ export function sayBeat(w, m, st, beat, live = null, dflt = null, role = 'all', 
   const T = MISSIONS[m.tpl];
   let v;
   if (T && T.war && T.war.say && st && WAR_FACTIONS.includes(m.target)) { const ws = T.war.say[st.id]; if (ws && ws[beat] != null) v = ws[beat]; }
+  if (v == null && w.fp && st && st.in3 && st.in3.say) v = st.in3.say[beat]; // 3D mode's words, where the classic ones would mislead
   if (v == null && st && st.say) v = st.say[beat];
   if (v == null) v = dflt;
   if (v == null || v === '') return false;

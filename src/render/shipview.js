@@ -6,6 +6,8 @@
 //                                   makeParams(). Allocates no objects. Every sim field name the ship art reads is in this function.
 //   makeParams()                    A blank params object (the shape readShip fills; the preview and the gallery fill it by hand).
 //   shipKey(modelId, livery, tech, lod, flags)  The cache key of 50 3.11, e.g. 'men2|plush|1|0|disint2|-|aegis1|blink3|close'.
+//                                   lod: 'play' | 'close', or for 3D mode 'eye' | 'eyeclose': the same two with closed hull ends
+//                                   (shipkit BAKE), kept apart so that the classic bakes are byte for byte what they were.
 //   ShipCache                       Baked geometry by key, refcounted. get / prewarm / bakeNow / release / tick / sweep / dispose.
 //                                   tick(camX, camY) bakes at most ONE queued entry per call; sweep(now) every 10 s.
 //   ShipView                        One ship: root Group > model Group > body Mesh + glow Mesh (2 draw calls). The ONLY writer
@@ -35,14 +37,18 @@
 //     (the Plushie turret's spring on hullA is built in).
 //   - Props made of ship geometry (60's decoy and blink blueprint): e = cache.get(...); cache.bakeNow(e); meshes from e.body /
 //     e.glow with their own makeShipMaterials + setTint; cache.release(e) when the prop goes away.
+//   - 3D mode (w.fp; a view is made for one mode, opts.eye, and scene.build remakes them on a switch): heights come from s.z,
+//     banking is cut to EYE.bank because a tilted hull hides its parts from the gunner, the nose follows a climb, the detail
+//     follows the apparent size (_detail) and every station chars its own part of the hull as it breaks (_uniforms).
 //   - view.model and view.root keep matrixAutoUpdate off: _pose() writes their matrices (position fields are kept for readers).
 import * as THREE from '../../vendor/three.module.min.js';
-import { makeShipMaterials, disposeShipMaterials, hashSeed, NODE, FX, Bake } from './shipkit.js';
+import { makeShipMaterials, disposeShipMaterials, hashSeed, NODE, FX, Bake, BAKE, ZONE_MAX } from './shipkit.js';
 import { buildShip, HULL_RECIPES } from './hulls.js';
 import { MUZZLE, RECOIL, LINE_NODES, techPivots } from './modules.js';
 import { modelIdFor, liveryFaction } from './shipdata.js';
 import { ANCHORS, stationsOf } from '../sim/anchors.js';
 import { fleetTech } from '../sim/fleetdata.js';
+import { zonesOf } from '../sim/fp.js';
 
 const TAU = Math.PI * 2;
 const clamp = (v, a, b) => (v < a ? a : v > b ? b : v);
@@ -53,13 +59,16 @@ const STRUCTS = { turret: 1, outpost: 1, gen: 1, shieldgen: 1 };
 const FACTION_IDS = { men: 1, plush: 1, fantasy: 1, pirates: 1 };
 const LINES = ['gun', 'heavy', 'defense', 'drive'];
 const BANK = [0.6, 0.6, 0.42, 0.22], BOB = [1.2, 1.2, 1.0, 0.6], SLEW = [10, 10, 8, 6];
+// 3D mode. near, far: apparent size (radius / distance) above which a ship gets its fine bake, and below which it goes back.
+const EYE = Object.freeze({ bank: 0.35, climb: 0.0045, climbMax: 0.2, near: 0.07, far: 0.052 });   // 0.07: about 50 px in radius through the plasma scope
+const STN = Object.freeze({ helm: 0, engine: 1, reactor: 2, guns: 3, heavy: 4 });   // slots of p.hurt
 const NO_ANCHOR = Object.freeze([0, 0, 0]);   // frozen like every pivot point (see pivot())
 
 // ------------------------------------------------------------------ readShip
 
 export function makeParams() {
   return {
-    id: 0, x: 0, y: 0, a: 0, radius: 20, alive: true, modelId: '', type: '', livery: 'adv', crown: false,
+    id: 0, x: 0, y: 0, z: 0, vz: 0, a: 0, radius: 20, alive: true, modelId: '', type: '', livery: 'adv', crown: false,
     isPlayer: false, boss: false, lod: 'play',
     gun: 'plasma', gunMk: 1, heavy: '', heavyMk: 0, defense: '', defenseMk: 0, drive: '', driveMk: 0,
     hp: 1, maxHp: 1, offHelm: false, offEngine: false, offReactor: false, offGuns: false, offHeavy: false,
@@ -67,12 +76,13 @@ export function makeParams() {
     overT: 0, patchT: 0, braceT: 0, ramT: 0, afterT: 0, smokeT: 0,
     burnT: 0, bubStage: 0, stunT: 0, jamT: 0, invuln: 0, asleep: false, disabled: false,
     teleKind: '', teleT: 0, teleDur: 0, spawnA: 0, preview: false,
+    hurt: new Float32Array(5),   // per station (STN): 0 sound .. 1 knocked out. Drawn in 3D mode only
   };
 }
 
 // The only place that reads sim field names (50 12.1). Missing fields fall back to the neutral values of that table.
 export function readShip(s, o) {
-  o.id = s.id; o.x = s.x; o.y = s.y; o.a = s.a || 0; o.radius = s.radius || 20; o.alive = s.alive !== false;
+  o.id = s.id; o.x = s.x; o.y = s.y; o.z = s.z || 0; o.vz = s.vz || 0; o.a = s.a || 0; o.radius = s.radius || 20; o.alive = s.alive !== false;
   o.modelId = modelIdFor(s); o.type = s.type || '';
   o.livery = s.livery || s.faction || 'adv'; o.crown = !!s.crown;
   o.isPlayer = !!s.isPlayer; o.boss = !!s.boss;
@@ -87,7 +97,8 @@ export function readShip(s, o) {
   o.offHelm = o.offEngine = o.offReactor = o.offGuns = o.offHeavy = false;
   const st = s.stations;
   if (st) for (let i = 0; i < st.length; i++) {
-    const x = st[i];
+    const x = st[i], q = STN[x.id];
+    if (q !== undefined) o.hurt[q] = x.offline ? 1 : (x.integ ?? 100) >= 99 ? 0 : 0.7 - 0.0034 * clamp(x.integ, 0, 100);   // soot shows from about 0.4 on
     if (!x.offline) continue;
     if (x.id === 'helm') o.offHelm = true; else if (x.id === 'engine') o.offEngine = true;
     else if (x.id === 'reactor') o.offReactor = true; else if (x.id === 'guns') o.offGuns = true;
@@ -165,8 +176,10 @@ export class ShipCache {
     if (e.ready) return e;
     const t0 = performance.now();
     let out;
-    try { out = buildShip(e.modelId, { livery: e.livery, emblem: e.flags.emblem, crown: e.flags.crown, tech: e.tech, lod: e.lod }); }
+    BAKE.solid = e.lod === 'eye' || e.lod === 'eyeclose';
+    try { out = buildShip(e.modelId, { livery: e.livery, emblem: e.flags.emblem, crown: e.flags.crown, tech: e.tech, lod: e.lod === 'close' || e.lod === 'eyeclose' ? 'close' : 'play' }); }
     catch (err) { console.warn('ship bake failed', e.key, err); out = null; }
+    BAKE.solid = false;
     if (!out || !out.body) out = missingModel(e.modelId);
     e.body = out.body; e.glow = out.glow; e.tris = out.tris || 0; e.glowTris = out.glowTris || 0;
     e.ms = e.ms0 = performance.now() - t0; this.lastBakeMs = e.ms; this.bakes++;
@@ -281,14 +294,15 @@ const boingScale = (t) => {
 };
 
 export class ShipView {
-  // ship: a sim ship, or null with opts.params (preview, gallery). opts: { emblem, crown, params, preview, seed, bakeNow }
+  // ship: a sim ship, or null with opts.params (preview, gallery). opts: { emblem, crown, params, preview, seed, bakeNow, eye }
   constructor(cache, ship, opts = {}) {
     this.cache = cache;
     this.p = makeParams();
     if (ship) readShip(ship, this.p); else if (opts.params) Object.assign(this.p, opts.params);
     this.p.preview = !!opts.preview;
     this.id = this.p.id;
-    this.lod = opts.lod || this.p.lod;   // fixed for the life of the view (50 3.10)
+    this.eye = !!opts.eye;   // drawn for 3D mode
+    this.lod = opts.lod || (this.eye ? (this.p.lod === 'close' ? 'eyeclose' : 'eye') : this.p.lod);   // fixed for the life of the view (50 3.10), but see _detail
     this.root = new THREE.Group();
     this.model = new THREE.Group();
     this.root.matrixAutoUpdate = this.model.matrixAutoUpdate = false;   // _pose() writes both matrices
@@ -310,7 +324,7 @@ export class ShipView {
     this.u = { damage: 0, burn: 0, wobble: 0, stun: 0, jam: 0, ghost: 0, lights: 1, canopy: 1 };
     this.pop = new Float64Array([1, 1, 1, 1]); this.popT = new Float64Array([9, 9, 9, 9]);   // install pop per line (gun heavy defense drive)
     this.focusLine = ''; this.focusT = 0; this.focusHold = null; this.focusNow = '';   // focusHold: a line held lit (the preview's highlight)
-    this.sdt = 0; this.fdt = 0; this.readyH = 1; this.aimH = 0; this.frozen = false; this.defOn = false; this.posX = this.p.x; this.posZ = this.p.y;
+    this.sdt = 0; this.fdt = 0; this.readyH = 1; this.aimH = 0; this.frozen = false; this.defOn = false; this.posX = this.p.x; this.posZ = this.p.y; this.posH = this.p.z || 0;
     this.emblem = !!(opts.emblem ?? (FACTION_IDS[this.p.livery] && !this.p.isPlayer));
     this.crown = !!(opts.crown ?? this.p.crown);
     this._setModel(this.p.modelId, opts.seed);
@@ -343,7 +357,12 @@ export class ShipView {
     // the Plushie turret's head rides a coil spring on hullA (npchulls: helix from y = gun mount - 2.3 up to the mount)
     this.springBase = modelId === 'turret' && liveryFaction(this.p.livery) === 'plush' && A2.guns.length ? frz(0, A2.guns[0][1] - 2.3, 0) : null;
     if (this.mats) disposeShipMaterials(this.mats);
-    this.mats = makeShipMaterials(this.p.preview ? A2.R0 : this.p.radius, seed ?? (this.p.preview ? hashSeed(modelId) : (this.p.id * 0.6180339 % 1) * 50));
+    this.mats = makeShipMaterials(this.p.preview ? A2.R0 : this.p.radius, seed ?? (this.p.preview ? hashSeed(modelId) : (this.p.id * 0.6180339 % 1) * 50), this.eye);
+    if (this.eye) {   // zonesOf at the design radius is in design units, ship axes (x forward, y starboard, z up)
+      const Z = A ? zonesOf(modelId, A.R0) : [], q = this.mats.zones, n = q.n.value = Math.min(ZONE_MAX, Z.length);
+      this.zoneSt = new Uint8Array(ZONE_MAX);
+      for (let i = 0; i < n; i++) { q.at[i].set(Z[i].x, Z[i].z, Z[i].y, 1 / Z[i].r); this.zoneSt[i] = STN[Z[i].id]; q.hurt[i] = this.p.hurt[this.zoneSt[i]]; }
+    }
     for (let i = 0; i < this.mats.nodes.length; i++) this.mats.nodes[i].identity();
   }
   // The key parts this view was baked with, kept as plain fields so a change is found without building strings.
@@ -378,6 +397,15 @@ export class ShipView {
     if (now) this.cache.bakeNow(e);
     if (e.ready) this._attach(); else e.waiters.push(this);   // the old meshes keep drawing until the new bake is ready
     this.cache.release(old);
+  }
+  // 3D mode: the fine bake for what is big in a window (it queues like any bake; the coarse one draws until it is there).
+  // px, pz: the crew's ship. The crew's own ship is seen only when it is lost, and then from close by.
+  _detail(px, pz) {
+    if (this.p.lod === 'close' || !this.entry) return;
+    const dx = this.p.x - px, dz = this.p.y - pz, k = this.p.radius / Math.sqrt(dx * dx + dz * dz + 1), fine = this.lod === 'eyeclose';
+    if (fine ? k > EYE.far : k < EYE.near) return;
+    this.lod = fine ? 'eye' : 'eyeclose';
+    this.rekey();
   }
   _unwait(e) { if (!e) return; const i = e.waiters.indexOf(this); if (i >= 0) e.waiters.splice(i, 1); }
   _attach() {
@@ -473,8 +501,8 @@ export class ShipView {
     if (!this.dead) {
       if (sdt > 0 && !p.preview) {   // the preview's turntable neither banks nor pitches
         const turn = wrap(p.a - this.lastA) / sdt;
-        this.bank += (clamp(turn * 0.25, -this.bankMax, this.bankMax) - this.bank) * Math.min(1, sdt * 6);
-        const pt = (0.05 * p.thrust - 0.04 * p.brake) * (this.cls === 3 ? 0.4 : 1);
+        this.bank += (clamp(turn * 0.25, -this.bankMax, this.bankMax) * (this.eye ? EYE.bank : 1) - this.bank) * Math.min(1, sdt * 6);
+        const pt = (0.05 * p.thrust - 0.04 * p.brake) * (this.cls === 3 ? 0.4 : 1) + (this.eye ? clamp(p.vz * EYE.climb, -EYE.climbMax, EYE.climbMax) : 0);
         this.pitch += (pt - this.pitch) * Math.min(1, sdt * 4);
       }
       this.lastA = p.a;
@@ -485,12 +513,12 @@ export class ShipView {
       this.baseY = this.structure ? Math.sin(t + id) * this.bob : Math.sin(2 * t + id) * this.bob;
       this.baseX = this.kickX * ke; this.baseZ = this.kickZ * ke;
       this.heading = this.isTurret ? p.spawnA : p.a;
-      this.posX = p.x; this.posZ = p.y;
+      this.posX = p.x; this.posZ = p.y; this.posH = p.z || 0;   // p.z: 3D mode's height off the plane
     }
     // root = T(ship); model = T(offset) · Ry(-heading) · Rx(roll) · Rz(pitch) · S (three's 'YXZ' order), written directly
     const re = this.root.matrix.elements;
-    re[12] = this.posX; re[13] = 0; re[14] = this.posZ;
-    const rp = this.root.position; rp.x = this.posX; rp.z = this.posZ;
+    re[12] = this.posX; re[13] = this.posH; re[14] = this.posZ;
+    const rp = this.root.position; rp.x = this.posX; rp.y = this.posH; rp.z = this.posZ;
     const sc = p.radius / A.R0, sx = sc * pose.sx, sy = sc * pose.sy, sz = sc * pose.sz;
     const ax = this.baseRoll + pose.roll, ay = -this.heading, az = this.basePitch + pose.pitch;
     const a = Math.cos(ax), b = Math.sin(ax), c = Math.cos(ay), d = Math.sin(ay), e = Math.cos(az), f = Math.sin(az);
@@ -704,7 +732,12 @@ export class ShipView {
     if (U.uStun.value !== u.stun) U.uStun.value = u.stun;
     if (U.uJam.value !== u.jam) U.uJam.value = u.jam;
     if (U.uGhost.value !== u.ghost) U.uGhost.value = u.ghost;
-    if (U.uFlash.value !== this.flash) U.uFlash.value = this.flash;
+    const fv = this.eye ? this.flash * 0.35 : this.flash;   // in a gun sight a full white flash would fill the glass
+    if (U.uFlash.value !== fv) U.uFlash.value = fv;
+    if (this.eye && !this.dead) {   // a part chars within half a second of the hit, and is clean again as fast as it is mended
+      const q = this.mats.zones, k = 2.5 * this.fdt;
+      for (let i = 0; i < q.n.value; i++) q.hurt[i] = toward(q.hurt[i], this.p.hurt[this.zoneSt[i]], k);
+    }
     const fl = this.focusHold || (this.focusT > 0 ? this.focusLine : '');
     if (fl !== this.focusNow) {
       this.focusNow = fl;
@@ -771,6 +804,7 @@ function muzzleOf(id, mk) {
 
 // ------------------------------------------------------------------ layer
 
+const LOD = Object.freeze({ play: 'play', close: 'close' }), LOD3 = Object.freeze({ play: 'eye', close: 'eyeclose' });
 const BOOM_HOLD = { M: 0.3, L: 2.2 };   // death-scene lengths of 60 5.6
 const tierOf = (v) => {
   const ty = v.p.type, c = v.cls;
@@ -790,13 +824,15 @@ export class ShipLayer {
     this.views = new Map(); this.list = [];
     this.stamp = 0; this.t = 0; this.lastSweep = 0;
     this.allegiance = null; this.playerId = -1;
+    this.fp = false;   // 3D mode, as of the last build
   }
   // A new world (new game, load): drop every view, prewarm the small craft every fight starts with (3.11).
   build(w) {
     for (let i = this.list.length - 1; i >= 0; i--) this._remove(i);
     this.playerId = w && w.player ? w.player.id : -1;
+    this.fp = !!(w && w.fp);
     for (const f of ['men', 'plush', 'fantasy', 'pirates']) for (const type of ['scout', 'fighter']) {
-      this.cache.prewarm(modelIdFor({ type, faction: f }), f, { gun: { id: 'plasma', mk: 1 } }, 'play', { emblem: true, crown: false });
+      this.cache.prewarm(modelIdFor({ type, faction: f }), f, { gun: { id: 'plasma', mk: 1 } }, this.fp ? 'eye' : 'play', { emblem: true, crown: false });
     }
   }
   setAllegiance(ally) { this.allegiance = ally || null; }
@@ -808,14 +844,14 @@ export class ShipLayer {
       if (!(intel.counts[type] > 0)) continue;
       const modelId = modelIdFor({ type, faction: f });
       if (!ANCHORS[modelId]) continue;
-      this.cache.prewarm(modelId, f, fleetTech(type, f, level, false), type === 'flagship' ? 'close' : 'play', { emblem: !!FACTION_IDS[f], crown: false });
+      this.cache.prewarm(modelId, f, fleetTech(type, f, level, false), (this.fp ? LOD3 : LOD)[type === 'flagship' ? 'close' : 'play'], { emblem: !!FACTION_IDS[f], crown: false });
     }
   }
   view(id) { return this.views.get(id); }
   get player() { return this.views.get(this.playerId); }
   _emblem(v) { const p = v.p; return p.isPlayer ? p.livery === this.allegiance && !!FACTION_IDS[p.livery] : !!FACTION_IDS[p.livery]; }
   _create(s) {
-    const v = new ShipView(this.cache, s, { emblem: s.isPlayer ? s.livery === this.allegiance && !!FACTION_IDS[s.livery] : undefined, bakeNow: !!s.isPlayer });
+    const v = new ShipView(this.cache, s, { emblem: s.isPlayer ? s.livery === this.allegiance && !!FACTION_IDS[s.livery] : undefined, bakeNow: !!s.isPlayer, eye: this.fp });
     this.views.set(v.id, v); this.list.push(v);
     this.group.add(v.root);
     if (s.isPlayer) this.playerId = v.id;
@@ -857,6 +893,7 @@ export class ShipLayer {
       const em = this._emblem(v);
       v.emblem = em; v.crown = v.p.crown;
       if (v.keyChanged()) v.rekey(v.p.isPlayer);
+      if (this.fp && w.player) v._detail(w.player.x, w.player.y);
     }
     for (let i = this.list.length - 1; i >= 0; i--) {
       const v = this.list[i];

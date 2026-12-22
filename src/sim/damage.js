@@ -3,6 +3,7 @@
 import { clamp } from './util.js';
 import { TUNE } from './data.js';
 import { emit, say, floatText, arcOf, stationOf, stationOff, radarPips, heft, shieldPowerMul, shieldRegenRate, shieldDelayFor } from './core.js';
+import { FP, nearestStation } from './fp.js';
 import { MT } from './missiondata.js';
 import { TECH, COMBAT_LINES } from './techdata.js';
 
@@ -78,6 +79,7 @@ export function damageShip(w, t, amount, o) {
   if (o.src && o.src.spar) amount *= MT.sparDmg;
   if (t.perk === 'squishy' && isBump(o.why)) amount *= TUNE.squishyMul;
   if (t.braceT > 0) amount *= TECH.plate?.dmgMul ?? 0.25;
+  if (w.fp) amount *= t.isPlayer ? FP.hurt : fp ? (t.boss ? FP.punchBoss : FP.punch) : t.team === 'E' ? 1 : FP.friend / (t.size3 || 1);
 
   // 6: the arc facing the impact
   let through = amount;
@@ -197,7 +199,10 @@ export function wearStation(w, t, raw, o = NO_OPTS) {
   let loss = (raw / (t.maxHp * (t.isPlayer ? TUNE.stationFracPlayer : TUNE.stationFracAI))) * 100 * (o.stationMul ?? 1);
   if (fromPlayerOf(o) && w.player && w.player !== t) loss *= RADAR_WEAR[radarPips(w.player)] || 1;
   let st = subStation(t, o.sub);
-  if (!st) { st = sts[Math.floor(w.rng() * sts.length)]; loss *= 0.5; }
+  if (!st) { // no part: a random one at half wear; in 3D mode the one nearest where the shot landed
+    st = w.fp && !t.isPlayer && fromPlayerOf(o) && o.x != null ? nearestStation(t, o.x, o.y) : sts[Math.floor(w.rng() * sts.length)];
+    loss *= 0.5;
+  } else if (w.fp && !t.isPlayer && fromPlayerOf(o)) loss *= t.boss ? FP.wearBoss : FP.wear;
   if (st.offline || w.t < st.safeUntil) return;
   st.integ -= loss; st.hitT = w.t;
   if (st.integ <= 0) {
@@ -226,7 +231,7 @@ export function stationsTick(w, s, dt) {
   const stitch = player && s.tech && s.tech.defense && s.tech.defense.id === 'nanostitch';
   const N = TECH.nanostitch || NO_OPTS;
   const regen = TUNE.stationRegen * (stitch ? N.stationRegenMul ?? 1.5 : 1) * (player && w.c && w.c.rations <= 0 ? 0.5 : 1);
-  const quiet = stitch ? N.stationDelay ?? 1.5 : 2.5;
+  const quiet = stitch ? N.stationDelay ?? 1.5 : w.fp && !player ? FP.mend : 2.5;
   const fix = s.ctl.repair;
   for (let i = 0; i < sts.length; i++) {
     const st = sts[i];
@@ -264,7 +269,7 @@ function overflow(s) {
 
 export function shieldTick(w, s, dt) {
   if (!(s.shCapBase > 0)) return; // outposts and generators have nothing to tick
-  const target = s.oneArc ? 1 : s.shareTarget ?? TUNE.focusShare[s.focus] ?? 0.5;
+  const target = s.oneArc ? 1 : w.fp && s.capture && s.focus === 'aft' ? FP.runner : s.shareTarget ?? TUNE.focusShare[s.focus] ?? 0.5;
   const slew = TUNE.focusSlew * dt;
   s.foreShare += clamp(target - s.foreShare, -slew, slew);
   syncCaps(s);
@@ -274,7 +279,7 @@ export function shieldTick(w, s, dt) {
   if (!stationOff(s, 'reactor') && !(s.burnT > 0) && !(s.noRegenT > 0)) {
     const over = s.overT > 0;
     if (over) { s.delayFore = 0; s.delayAft = 0; }
-    const R = shieldRegenRate(s) * (over ? TECH.aegis?.regenMul ?? 3 : 1);
+    const R = shieldRegenRate(s) * (over ? TECH.aegis?.regenMul ?? 3 : 1) * (w.fp && s.team === 'E' ? FP.charge : 1);
     const gF = s.delayFore <= 0 ? R * s.foreShare * dt : 0;
     const gA = s.delayAft <= 0 ? R * (1 - s.foreShare) * dt : 0;
     const addF = Math.min(gF, Math.max(0, s.capFore - s.shFore));
@@ -319,7 +324,10 @@ function statusLine(w, s, id) {
     if (s.tech && s.tech.drive) line(w, 'bubbledMan', 'BUBBLED! Helm, use your maneuver to pop free!', 'warn', 'helm', 'maneuver');
     else line(w, 'bubbledNoMan', 'BUBBLED! Hang on, it will pop in a moment.', 'warn', 'helm');
   } else if (id === 'stun') line(w, 'stunned', 'STUNNED!', 'warn', 'all');
-  else if (id === 'jammed') line(w, 'jammed', "JAMMED! Can't lock on. Aim by eye!", 'warn', 'weapons');
+  else if (id === 'jammed') {
+    if (w.fp) line(w, 'jammed3', 'JAMMED! The sight is scrambled. Aim by eye!', 'warn', 'weapons'); // nothing locks on in 3D mode
+    else line(w, 'jammed', "JAMMED! Can't lock on. Aim by eye!", 'warn', 'weapons');
+  }
 }
 
 // The enemy status words over a ship the crew affected (10 §2): COMBAT_LINES 'float.<id>'.

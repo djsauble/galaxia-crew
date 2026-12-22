@@ -12,6 +12,7 @@ import { SUN } from './data.js';
 import { hostile, isThreat, stationOf, stationOff, topSpeed, thrustMul } from './core.js';
 import { gunReach } from './weapons.js';
 import { powerDonor } from './crew.js';
+import { eyeOf, partPoint } from './fp.js';
 import { MT } from './missiondata.js';
 
 const POWER_SYS = ['guns', 'engines', 'shields', 'radar'];
@@ -31,7 +32,7 @@ function state() {
     fx: 0, fy: 0, planT: 0, goalX: 0, goalY: 0, wpX: 0, wpY: 0, // the sneak's smoothed heading and waypoint
     scanKey: -1, scanProg: 0, scanStall: 0, scanTry: -1, // a scan that will not move: which system to feed
     escId: 0, aimId: 0, aim: 0, // escorts before the boss: which one, and the gunner's aim on it
-    focusT: 0,
+    focusT: 0, partT: 0, // partT (3D mode): seconds the wanted part has been in sight
     beh: null,
   };
 }
@@ -41,7 +42,7 @@ export function missionBehaviour(w, bot, hint, out, dt) {
   const s = w.player;
   if (!s || !s.alive || !hint) return null;
   const mb = bot.mb || (bot.mb = state());
-  const pt = safePoint(s, hint.point);
+  const pt = safePoint(s, hint.body ? roundTo(s, hint) : hint.point);
   trackPoint(mb, pt, dt);
   const quiet = !!hint.noise; // a sneak before the alarm (the hint clears noise when the alarm goes up)
   const tgt = bot.tgtId != null ? w.byId.get(bot.tgtId) : null;
@@ -85,10 +86,18 @@ export function missionBehaviour(w, bot, hint, out, dt) {
   if (beh === 'fight' && !quiet) clearShot(w, s, tg, hint, out);
   // a target that turns tail (a bounty, a smuggler, a thief): cut it off, ENGINE, engines up ("Target the ENGINE!")
   const runner = beh === 'fight' && !quiet && tg.ai && (tg.ai.mode === 'flee' || tg.ai.mode === 'thief') && !tg.immovable && !tg.disabled;
-  if (runner) cutOff(w, s, tg, hint, out);
+  if (runner && !w.fp) cutOff(w, s, tg, hint, out);
   mb.subT -= dt;
   if (runner && !hint.part && w.lock === tg && (s.ctl.sub || null) !== 'engine' && stationOf(tg, 'engine') && !stationOff(tg, 'engine') && mb.subT <= 0) {
     out.weapons.sub = true; mb.subT = 0.4;
+  }
+
+  // 3D mode has no part button: a part is hurt by shooting at it, so the helm flies round to where it shows
+  if (w.fp && beh === 'fight' && !quiet) {
+    const part = tg === tgt && hint.part && hint.marks && hint.marks.includes(tg.id) ? hint.part : runner && stationOf(tg, 'engine') && !stationOff(tg, 'engine') ? 'engine' : null;
+    bot.fp.part = part;
+    if (part) showPart(w, s, mb, tg, part, runner, hint, out, dt);
+    else if (runner) cutOff(w, s, tg, hint, out);
   }
 
   // ---- engineering
@@ -126,6 +135,19 @@ function safePoint(s, pt) {
   SAFE.x = d ? pt.x * k : R; SAFE.y = d ? pt.y * k : 0; SAFE.vx = 0; SAFE.vy = 0;
   P = SAFE;
   return SAFE;
+}
+
+// A place on a wild world (hint.body) that is round the corner: steer() does not avoid a circle that holds the target, so
+// fly along an arc well above the ground until the place is in front of us.
+const ARC = { x: 0, y: 0, vx: 0, vy: 0 };
+function roundTo(s, hint) {
+  const b = hint.body, pt = hint.point;
+  if (!pt) return pt;
+  const at = Math.atan2(s.y - b.y, s.x - b.x), off = angDiff(at, Math.atan2(pt.y - b.y, pt.x - b.x));
+  if (Math.abs(off) < 0.6) return pt;
+  const a = at + clamp(off, -0.7, 0.7), R = b.radius + 340;
+  ARC.x = b.x + Math.cos(a) * R; ARC.y = b.y + Math.sin(a) * R; ARC.vx = pt.vx || 0; ARC.vy = pt.vy || 0;
+  return ARC;
 }
 
 function trackPoint(mb, pt, dt) {
@@ -178,7 +200,7 @@ function gather(w, s, hint, quiet, skipPlanet) {
   obN = 0;
   const R = s.radius;
   ob(0, 0, SUN.heatR + R + 120, 'sun');
-  for (const p of w.planets) if (p !== skipPlanet) ob(p.x, p.y, p.radius + R + 120, 'planet');
+  for (const p of w.worlds) if (p !== skipPlanet) ob(p.x, p.y, p.radius + R + 120, 'planet');
   const reach = 2600;
   for (const a of w.asteroids) if (Math.abs(a.x - s.x) < reach && Math.abs(a.y - s.y) < reach) ob(a.x, a.y, a.radius + R + 35, 'rock');
   for (const o of w.ships) {
@@ -608,6 +630,27 @@ function cutOff(w, s, tgt, hint, out) {
   const u = steer(s, ax, ay, lookOf(s));
   if (ad < 260) fly(s, tgt.vx + u.x * ad * 0.8, tgt.vy + u.y * ad * 0.8, out, false);
   else fly(s, u.x * topSpeed(s) * 1.3, u.y * topSpeed(s) * 1.3, out, true);
+}
+
+// 3D mode: get the wanted part of a ship into the gunner's sight, and keep it there. From a side where the hull hides it
+// the helm goes round the way it is already on, to the nearest side it shows from (engines: astern); where it shows, a
+// ship that sits still is fought as usual and a runner is followed. Shots at a mark that cannot find the part are saved.
+const EYE = { x: 0, y: 0, z: 0 }, PT = { x: 0, y: 0, z: 0 };
+const ROUND = { engine: 2.5, reactor: 1.6, helm: 0.6 }; // the bearing from its nose that shows a part best on every hull
+function showPart(w, s, mb, o, part, runner, hint, out, dt) {
+  eyeOf(s, 'gun', EYE);
+  const seen = partPoint(o, part, EYE.x, EYE.y, EYE.z, PT);
+  if (!seen && o.capture) out.weapons.fire = false;
+  mb.partT = seen ? mb.partT + dt : 0;
+  if (seen && !runner && mb.partT > 0.5) return;
+  const at = angDiff(o.a, Math.atan2(s.y - o.y, s.x - o.x)), want = ROUND[part] ?? 1.3;
+  const a = o.a + (at >= 0 ? 1 : -1) * (seen ? clamp(Math.abs(at), want - 0.3, want + 0.3) : want);
+  const reach = gunReach(s) || 600, R = Math.min(reach * 0.6, 240) + o.radius, lead = clamp(Math.hypot(o.x - s.x, o.y - s.y) / Math.max(120, topSpeed(s)), 0, 1.5);
+  const x = o.x + (o.vx || 0) * lead + Math.cos(a) * R, y = o.y + (o.vy || 0) * lead + Math.sin(a) * R, d = Math.hypot(x - s.x, y - s.y) || 1;
+  gather(w, s, hint, false, null);
+  ob(o.x, o.y, o.radius + s.radius + 50, 'struct'); // round it, not through it
+  const u = steer(s, x, y, lookOf(s)), v = Math.min(topSpeed(s) * 1.3, stopSpeed(d - 30, 20), 40 + d);
+  fly(s, (o.vx || 0) + u.x * v, (o.vy || 0) + u.y * v, out, d > 400);
 }
 
 // ---------------------------------------------------------------- weapons: mark, part, ceasefire

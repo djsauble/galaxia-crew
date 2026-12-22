@@ -7,6 +7,12 @@
 //                     Every layer positions itself in its vertex shader from the camera actually used to render
 //                     (cameraPosition and viewMatrix), so it follows the game camera, shake, the preview and the
 //                     gallery's orbit cameras with no per-frame CPU work. SHARED.uTime must be advanced (light.tick).
+//     setFp(on)       3D mode's sky, built the first time it is asked for (build and sync call it from w.fp): L1 to L5 look
+//                     down on a plane and are empty at eye level, so they are hidden and three layers take over that
+//                     are right in every direction: a painted dome (a galactic band and clouds in the colours of the
+//                     part of the system the crew is in), 2,900 stars on it (four sizes, twinkle, animal constellations in thin
+//                     lines) and space dust in a box that wraps round the camera, drawn out into streaks by the ship's
+//                     speed. Four draw calls per pane against classic's six.
 //     event(ev)       unused.
 //     dispose()       removes and frees everything it made (the shared detail texture stays; it is a singleton).
 //   detailTexture()   the 256 x 256 tileable greyscale noise (period 8, NoColorSpace, repeat wrap), baked once on first
@@ -241,6 +247,207 @@ void main(){
   #include <colorspace_fragment>
 }`;
 
+// ================================================================ 3D MODE
+// The dome's data (NoColorSpace; the shader colours it): r = cloud density, g = hue (0 the zone's first colour, 1 its
+// second), b = the galactic band's light, a = the dust lanes that eat into it. u runs round the horizon, v from the nadir up.
+const BAND = [0.34, 0.80, -0.50]; // the band's pole: the band crosses the horizon at a slant and passes well above it
+function bakeDome3() {
+  const W = 1024, H = 512, data = new Uint8Array(W * H * 4), l = Math.hypot(...BAND), bx = BAND[0] / l, by = BAND[1] / l, bz = BAND[2] / l;
+  const ss = (a, b, x) => { const t = Math.min(1, Math.max(0, (x - a) / (b - a))); return t * t * (3 - 2 * t); };
+  for (let j = 0; j < H; j++) {
+    const th = ((j + 0.5) / H - 0.5) * Math.PI, y = Math.sin(th), c = Math.cos(th);
+    for (let i = 0; i < W; i++) {
+      const ph = ((i + 0.5) / W) * Math.PI * 2, x = -Math.cos(ph) * c, z = Math.sin(ph) * c; // three's sphere
+      const wx = noise3(x * 1.7 + 3, y * 1.7 + 8, z * 1.7 + 5) - 0.5, wy = noise3(x * 1.7 + 31, y * 1.7 + 18, z * 1.7 + 25) - 0.5;
+      const n = fbm3(x * 2.1 + wx * 1.5 + 7, y * 3.0 + wy * 1.5 + 7, z * 2.1 + wx + 7, 4);
+      const d = x * bx + y * by + z * bz + wy * 0.22;
+      const band = Math.exp(-(d * d) / 0.045), core = Math.exp(-(d * d) / 0.008);
+      const lane = ss(0.50, 0.66, fbm3(x * 4.3 + 40, y * 4.3 + 12, z * 4.3 + 21, 3)) * Math.exp(-(d * d) / 0.02);
+      const cloud = ss(0.46, 0.78, n);
+      const o = (j * W + i) * 4;
+      data[o] = srgbByte(cloud * (0.75 + 0.25 * band)); data[o + 1] = srgbByte(ss(0.3, 0.7, noise3(x * 1.3 + 60, y * 1.3 + 61, z * 1.3 + 62)));
+      data[o + 2] = srgbByte(0.55 * band * (0.45 + 0.9 * n) + 0.45 * core * n); data[o + 3] = srgbByte(1 - lane);
+    }
+  }
+  const t = new THREE.DataTexture(data, W, H, THREE.RGBAFormat);
+  t.colorSpace = THREE.NoColorSpace; t.magFilter = THREE.LinearFilter; t.minFilter = THREE.LinearMipmapLinearFilter;
+  t.generateMipmaps = true; t.wrapS = THREE.RepeatWrapping; t.needsUpdate = true;
+  return t;
+}
+const DOME3_VS = `
+varying vec2 vUv; varying vec3 vD;
+void main(){ vUv = uv; vD = position; gl_Position = projectionMatrix * vec4(mat3(viewMatrix) * position * 1000.0, 1.0); }`;
+const DOME3_FS = `
+uniform sampler2D uMap, uDetail; uniform vec3 uA, uB; uniform float uTime;
+varying vec2 vUv; varying vec3 vD;
+void main(){
+  vec4 m = texture2D(uMap, vUv);
+  float d1 = texture2D(uDetail, vUv * vec2(7.0, 3.5) + uTime * 0.0004).r, d2 = texture2D(uDetail, vUv * vec2(19.0, 9.5)).r;
+  float fine = 0.62 * d1 + 0.38 * d2;
+  float up = vD.y;
+  vec3 c = mix(vec3(0.0038, 0.0048, 0.0200), vec3(0.0066, 0.0090, 0.0400), smoothstep(-0.7, 0.5, up));   // deep indigo, a touch lighter above
+  float cloud = m.r * (0.35 + 1.1 * fine);
+  c += mix(uA, uB, m.g) * cloud * cloud * 1.25;                                                         // clouds in the zone's two colours
+  float band = m.b * m.b * (0.35 + 1.25 * fine) * m.a;
+  c += band * mix(vec3(0.075, 0.040, 0.300), vec3(0.330, 0.120, 0.330), smoothstep(0.25, 0.85, m.b)) * 1.2; // the galactic band, violet with a rosy core
+  c += (fract(sin(dot(gl_FragCoord.xy, vec2(12.9898, 78.233))) * 43758.5453) - 0.5) * 0.0011;            // hides banding in the dark
+  gl_FragColor = vec4(max(c, 0.0), 1.0);
+  #include <colorspace_fragment>
+}`;
+const STAR3_VS = `
+attribute vec4 aLook;   // rgb (linear, brightness folded in), twinkle rate
+attribute vec3 aMore;   // size in px of a 518 px pane, phase, 1 for a four-point sparkle
+uniform float uBufH, uTime;
+varying vec3 vC; varying float vA, vSp;
+void main(){
+  gl_Position = projectionMatrix * vec4(mat3(viewMatrix) * position * 1000.0, 1.0);
+  gl_Position.z = gl_Position.w * 0.999999;   // at the far plane: transparent things draw after the opaque ones, so depth hides them
+  float big = smoothstep(1.6, 3.4, aMore.x), s = aMore.x * uBufH / 518.0;
+  float tw = sin(uTime * aLook.w + aMore.y) * sin(uTime * aLook.w * 0.37 + aMore.y * 2.1);
+  gl_PointSize = max(1.25, s * (1.0 + 0.16 * big * tw));
+  vC = aLook.rgb * min(1.0, s * s / 1.5); vA = 1.0 + (0.12 + 0.26 * big) * tw; vSp = aMore.z;
+}`;
+const STAR3_FS = `
+varying vec3 vC; varying float vA, vSp;
+void main(){
+  vec2 p = gl_PointCoord - 0.5; float r = length(p) * 2.0, a;
+  if (vSp > 0.5) a = (max(1.0 - abs(p.x) * 16.0, 0.0) * (1.0 - abs(p.y) * 2.0) + max(1.0 - abs(p.y) * 16.0, 0.0) * (1.0 - abs(p.x) * 2.0)) * 0.8 + exp(-20.0 * r * r) + 0.10 * (1.0 - smoothstep(0.0, 0.9, r));
+  else a = 1.0 - smoothstep(0.35, 1.0, r);
+  if (a <= 0.003) discard;
+  gl_FragColor = vec4(vC * a * vA, 1.0);
+  #include <colorspace_fragment>
+}`;
+const LINE3_VS = `
+void main(){ gl_Position = projectionMatrix * vec4(mat3(viewMatrix) * position * 1000.0, 1.0); gl_Position.z = gl_Position.w * 0.999999; }`;
+const LINE3_FS = `
+uniform vec3 uCol;
+void main(){ gl_FragColor = vec4(uCol, 1.0);
+  #include <colorspace_fragment>
+}`;
+// Space dust: specks in a box of side uBox that wraps round the camera (so they stand still in the world), drawn as
+// quads from the speck back along the ship's motion: dots at rest, streaks at speed.
+const DUST3_VS = `
+attribute vec4 aSeed;   // xyz in the box (0..1), w size and brightness
+uniform float uBox, uPxWorld, uLen; uniform vec3 uVel;
+varying vec2 vQ; varying float vA;
+void main(){
+  vec3 q = mod(aSeed.xyz * uBox - cameraPosition + 0.5 * uBox, uBox) - 0.5 * uBox;
+  float d = length(q);
+  vec3 tail = uVel * uLen, dir = normalize(tail + vec3(1e-4, 0.0, 0.0));
+  vec3 side = cross(dir, normalize(q)); side /= max(length(side), 1e-3);
+  float w = max(0.22 + 0.5 * aSeed.w, 0.62 * uPxWorld * d);
+  vec3 p = q + tail * (position.y - 0.5) + dir * w * (position.y - 0.5) * 2.0 + side * w * position.x * 2.0;
+  vQ = position.xy * 2.0;
+  vA = (1.0 - smoothstep(0.30, 0.48, d / uBox)) * smoothstep(12.0, 60.0, d) * (0.35 + 0.65 * aSeed.w) * min(1.0, (0.22 + 0.5 * aSeed.w) / (0.35 * w) + 0.25);
+  gl_Position = projectionMatrix * vec4(mat3(viewMatrix) * p, 1.0);
+}`;
+const DUST3_FS = `
+uniform vec3 uCol; uniform float uAlpha; varying vec2 vQ; varying float vA;
+void main(){
+  float a = (1.0 - smoothstep(0.2, 1.0, abs(vQ.x))) * (1.0 - smoothstep(0.5, 1.0, abs(vQ.y))) * vA * uAlpha;
+  if (a <= 0.003) discard;
+  gl_FragColor = vec4(uCol * a, 1.0);
+  #include <colorspace_fragment>
+}`;
+// Constellations: the seven worlds' animals, each a handful of stars joined by thin lines. at = [turn round the horizon,
+// height above it] in radians, r = half its width; points in its own square (x right, y up), lines by point number.
+const CONSTELLATIONS = [
+  { at: [0.35, 0.36], r: 0.17, p: [[-0.7, 0.9], [-0.75, 0.1], [-0.4, -0.6], [0.4, -0.6], [0.75, 0.1], [0.7, 0.9], [0.3, 0.45], [-0.3, 0.45]], l: [0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 0] },                     // the Cat
+  { at: [1.45, 0.42], r: 0.19, p: [[-0.35, 1.1], [-0.55, 0.3], [-0.5, -0.45], [0, -0.75], [0.5, -0.45], [0.55, 0.3], [0.35, 1.1], [0.12, 0.35], [-0.12, 0.35]], l: [0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 0] }, // the Bunny
+  { at: [2.5, 0.31], r: 0.20, p: [[-1, 0.8], [-0.8, -0.1], [0, -0.9], [0.8, -0.1], [1, 0.8], [0.35, 0.35], [-0.35, 0.35]], l: [0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 0] },                                                   // the Fox
+  { at: [-2.75, 0.45], r: 0.18, p: [[-0.8, 0.85], [-0.85, 0], [-0.45, -0.75], [0.45, -0.75], [0.85, 0], [0.8, 0.85], [0, 0.45], [0, -0.1]], l: [0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 0, 6, 7] },                          // the Owl
+  { at: [-1.75, 0.34], r: 0.18, p: [[-0.85, 0.65], [-0.8, 0], [-0.45, -0.65], [0.45, -0.65], [0.8, 0], [0.85, 0.65], [0.45, 0.7], [0, 0.6], [-0.45, 0.7]], l: [0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 0] },      // the Bear
+  { at: [-0.75, 0.40], r: 0.21, p: [[-1, -0.3], [-0.2, 0.05], [0.5, 0.1], [1, 0.5], [0.35, -0.35], [-0.3, -0.45], [-0.25, 0.6]], l: [0, 1, 1, 2, 2, 3, 2, 4, 4, 5, 5, 0, 1, 6] },                                              // the Rocket
+];
+const STARS3 = [ // share, size range, brightness range, twinkle range
+  { n: 1750, size: [1.1, 1.6], bright: [0.35, 0.75], tw: [0.5, 1.6] },
+  { n: 860, size: [1.5, 2.4], bright: [0.50, 0.95], tw: [0.6, 2.0] },
+  { n: 190, size: [2.5, 3.9], bright: [0.80, 1.0], tw: [0.8, 2.6] },
+  { n: 34, size: [13, 21], bright: [0.65, 1.0], tw: [0.7, 1.6], sparkle: 1 },
+];
+const COLS3 = [['#dbe6ff', 0.50], ['#9fc4ff', 0.16], ['#ffe2b0', 0.16], ['#ffb98a', 0.06], ['#ffc8e8', 0.07], ['#b8ffe6', 0.05]];
+// The nebula colours of ZONES as linear colours: [outer edge, first, second].
+const ZONE3 = ZONES.slice(0, 6).map((z) => [z[0], new THREE.Color(z[1]).multiplyScalar(z[3] * 2.4), new THREE.Color(z[2]).multiplyScalar(z[3] * 2.4)]);
+
+class Sky3 {
+  constructor() {
+    this.g = new THREE.Group(); this.g.name = 'sky3'; this.g.visible = false;
+    this.tex = bakeDome3();
+    this.alpha = 0; this.placed = false;
+    const add = (o, order) => { o.renderOrder = order; o.frustumCulled = false; this.g.add(o); return o; };
+    this.dome = add(new THREE.Mesh(new THREE.SphereGeometry(1, 48, 24), new THREE.ShaderMaterial({
+      vertexShader: DOME3_VS, fragmentShader: DOME3_FS, side: THREE.DoubleSide, depthTest: false, depthWrite: false,
+      uniforms: { uMap: { value: this.tex }, uDetail: { value: detailTexture() }, uTime: SHARED.uTime, uA: { value: ZONE3[4][1].clone() }, uB: { value: ZONE3[4][2].clone() } },
+    })), -100);
+    this._stars(add);
+    this._dust(add);
+  }
+  _stars(add) {
+    const rnd = mulberry(31337), col = new THREE.Color(), pos = [], look = [], more = [], lines = [];
+    const l = Math.hypot(...BAND), put = (x, y, z, hex, br, tw, size, sp) => {
+      col.set(hex); pos.push(x, y, z); look.push(col.r * br, col.g * br, col.b * br, tw); more.push(size, rnd() * 6.28, sp);
+    };
+    const pick = () => { let u = rnd(); for (const [h, share] of COLS3) { if (u < share) return h; u -= share; } return COLS3[0][0]; };
+    const mixr = (r) => r[0] + rnd() * (r[1] - r[0]);
+    for (const S of STARS3) for (let i = 0; i < S.n; i++) {
+      let x, y, z;
+      for (let k = 0; k < 12; k++) { // even over the sphere, thicker along the band
+        y = rnd() * 2 - 1; const a = rnd() * Math.PI * 2, c = Math.sqrt(1 - y * y); x = Math.cos(a) * c; z = Math.sin(a) * c;
+        const d = (x * BAND[0] + y * BAND[1] + z * BAND[2]) / l;
+        if (rnd() < 0.3 + 0.7 * Math.exp(-(d * d) / 0.05)) break;
+      }
+      put(x, y, z, pick(), mixr(S.bright), mixr(S.tw), mixr(S.size), S.sparkle ? 1 : 0);
+    }
+    for (const C of CONSTELLATIONS) {
+      const ca = Math.cos(C.at[0]), sa = Math.sin(C.at[0]), P = C.p.map(([u, v]) => {
+        const h = C.at[1] + 0.08 + v * C.r * 0.8, a = C.at[0] + (u * C.r * 0.8) / Math.cos(h), c = Math.cos(h);
+        return [Math.cos(a) * c, Math.sin(h), Math.sin(a) * c];
+      });
+      for (const q of P) put(q[0], q[1], q[2], '#e8f0ff', 0.9, 1.2, 3.3, 0);
+      for (let i = 0; i < C.l.length; i += 2) { // each line stops short of its stars
+        const a = P[C.l[i]], b = P[C.l[i + 1]], s = 0.09;
+        for (const t of [s, 1 - s]) lines.push(a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t);
+      }
+    }
+    const g = new THREE.BufferGeometry();
+    g.setAttribute('position', new THREE.BufferAttribute(new Float32Array(pos), 3));
+    g.setAttribute('aLook', new THREE.BufferAttribute(new Float32Array(look), 4));
+    g.setAttribute('aMore', new THREE.BufferAttribute(new Float32Array(more), 3));
+    const lit = { transparent: true, blending: THREE.AdditiveBlending, depthWrite: false, depthTest: true };
+    add(new THREE.Points(g, new THREE.ShaderMaterial({ ...lit, vertexShader: STAR3_VS, fragmentShader: STAR3_FS, uniforms: { uBufH: SHARED.uBufH, uTime: SHARED.uTime } })), -95);
+    const lg = new THREE.BufferGeometry();
+    lg.setAttribute('position', new THREE.BufferAttribute(new Float32Array(lines), 3));
+    add(new THREE.LineSegments(lg, new THREE.ShaderMaterial({ ...lit, vertexShader: LINE3_VS, fragmentShader: LINE3_FS, uniforms: { uCol: { value: new THREE.Color('#7f9be0').multiplyScalar(0.12) } } })), -96);
+  }
+  _dust(add) {
+    const N = 420, rnd = mulberry(8086), base = new THREE.PlaneGeometry(1, 1), g = new THREE.InstancedBufferGeometry(), seed = new Float32Array(N * 4);
+    for (let i = 0; i < N * 4; i++) seed[i] = rnd();
+    g.index = base.index; g.setAttribute('position', base.attributes.position);
+    g.setAttribute('aSeed', new THREE.InstancedBufferAttribute(seed, 4)); g.instanceCount = N;
+    this.dustU = { uBox: { value: 1500 }, uPxWorld: SHARED.uPxWorld, uLen: { value: 0.03 }, uVel: { value: new THREE.Vector3() }, uCol: { value: new THREE.Color('#b9c9ff') }, uAlpha: { value: 0 } };
+    this.dust = add(new THREE.Mesh(g, new THREE.ShaderMaterial({
+      vertexShader: DUST3_VS, fragmentShader: DUST3_FS, uniforms: this.dustU, side: THREE.DoubleSide,
+      transparent: true, blending: THREE.AdditiveBlending, depthWrite: false, depthTest: true,
+    })), -55);
+  }
+  // The clouds take the colours of the part of the system the crew is in; the dust follows the ship's speed.
+  sync(w, dt) {
+    const p = w && w.player, d = p ? Math.sqrt(p.x * p.x + p.y * p.y) : 9000, U = this.dome.material.uniforms;
+    let i = 0;
+    while (i < ZONE3.length - 1 && d > ZONE3[i][0]) i++;
+    const k = this.placed ? Math.min(1, dt * 0.5) : 1;
+    U.uA.value.lerp(ZONE3[i][1], k); U.uB.value.lerp(ZONE3[i][2], k);
+    this.placed = true;
+    const live = p && p.alive !== false, vx = live ? p.vx || 0 : 0, vy = live ? p.vy || 0 : 0, sp = Math.sqrt(vx * vx + vy * vy);
+    const rush = live && (p.afterT > 0 || p.ramT > 0) ? 1 : 0, want = Math.min(0.85, 0.30 + sp / 420) + 0.25 * rush;
+    this.alpha += (want - this.alpha) * Math.min(1, dt * 4);
+    this.dustU.uAlpha.value = this.alpha;
+    this.dustU.uVel.value.set(vx, 0, vy);
+    this.dustU.uLen.value += ((rush ? 0.16 : 0.055) - this.dustU.uLen.value) * Math.min(1, dt * 5);
+  }
+  dispose() { for (const o of this.g.children) { o.geometry.dispose(); o.material.dispose(); } this.tex.dispose(); }
+}
+
 // ---------------------------------------------------------------- the layer
 export const STAR_LAYERS = [
   { name: 'far', n: 2200, T: 36000, y: -9000, size: [1.0, 1.6], bright: [0.35, 0.7], sparkle: 0, order: -80 },
@@ -254,6 +461,7 @@ export class SkyLayer {
     this.parent = parent;
     this.objs = [];
     this.moteA = 0;
+    this.fp = false; this.sky3 = null;   // 3D mode's sky (setFp)
     const add = (o, order) => { o.renderOrder = order; o.frustumCulled = false; parent.add(o); this.objs.push(o); return o; };
 
     // L0 dome
@@ -318,11 +526,22 @@ export class SkyLayer {
     this.motes.visible = false;
   }
 
-  build() {}
+  build(w) { this.setFp(!!(w && w.fp)); }
+
+  setFp(on) {
+    if (this.dead || on === this.fp) return;
+    this.fp = on;
+    if (on && !this.sky3) { this.sky3 = new Sky3(); this.parent.add(this.sky3.g); }
+    for (const o of this.objs) o.visible = !on;
+    this.motes.visible = false; this.moteA = 0;
+    if (this.sky3) { this.sky3.g.visible = on; this.sky3.placed = false; }
+  }
 
   sync(w, simDt, fxDt) {
     if (this.dead) return;
     if (!(fxDt > 0)) fxDt = 0;
+    if (w && !!w.fp !== this.fp) this.setFp(!!w.fp);
+    if (this.fp) { this.sky3.sync(w, fxDt); return; }
     const p = w && w.player;
     let want = 0;
     if (p && p.alive !== false) {
@@ -341,5 +560,6 @@ export class SkyLayer {
     for (const o of this.objs) { this.parent.remove(o); o.geometry.dispose(); o.material.dispose(); }
     this.objs.length = 0;
     this.domeTex.dispose(); this.nebTex.dispose();
+    if (this.sky3) { this.parent.remove(this.sky3.g); this.sky3.dispose(); this.sky3 = null; }
   }
 }

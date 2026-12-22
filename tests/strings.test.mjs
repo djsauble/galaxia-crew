@@ -483,7 +483,7 @@ function missionLimit(tpl, path, s) {
   const top = parts[0] === 'war' ? parts.slice(1) : parts;
   const story = !!tpl.story || tpl.pool === 'story';
   if (top.length === 1 && key === 'title') return story ? 34 : 26;
-  if (top.length === 1 && key === 'brief') return 320;
+  if (top.length === 1 && (key === 'brief' || key === 'brief3')) return 320;
   if (path === 'bonus.text') return 40;
   if (key === 'hud') return 40;
   if (parts.includes('advice')) return 30;

@@ -421,7 +421,7 @@ function counterFor(c) {
 
 export function chatNode(w, planet) {
   const c = w.c, pl = planetOf(planet), lines = TX.CHAT[pl.id], CH = M().chat;
-  const text = counterFor(c) || lines[(c.chat[pl.id] || 0) % lines.length];
+  const q = lines[(c.chat[pl.id] || 0) % lines.length], text = counterFor(c) || (w.fp && q.text3) || q.text || q; // text3: 3D mode's wording
   const opts = [opt('more', CH.more, { act: () => openChat(w, pl) }), toHub(w, pl, CH.back)];
   return mkNode('chat', 'talk', pl, text, opts, { back: 'back', data: {} });
 }

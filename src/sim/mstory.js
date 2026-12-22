@@ -565,6 +565,7 @@ export const STORY = deep({
     ...chapter('pirates', 2), id: 'st_pir_2', shine: ['helm', 'weapons'], main: 'disable',
     title: 'The Key to the Vault',
     brief: 'The vault needs a key, and the key is on a {E} courier that never stops and never looks back. Runners keep their shields aft, so get out in FRONT of it. Knock out the ENGINE, hold alongside while Nimble Nell nips aboard, then lose the law in the keg field. The kegs are ours. Mostly.',
+    brief3: 'The vault needs a key, and the key is on a {E} courier that never stops and never looks back. Its engine is at the back, so get BEHIND it. Knock out the ENGINE, hold alongside while Nimble Nell nips aboard, then lose the law in the keg field. The kegs are ours. Mostly.',
     vars: {
       A: { site: 'rs', r: [2600, 2600], prefer: 'dock-2' },
       Kf: { rel: 'A', d: 2600, dir: 'out' },
@@ -580,6 +581,10 @@ export const STORY = deep({
       ],
       hud: 'Stop the courier: get ahead, ENGINE',
       advice: { helm: 'Get in FRONT of it', weapons: 'Target ENGINE, then STOP' },
+      in3: { // 3D mode: an engine only shows from behind
+        hud: 'Stop the courier: get behind, ENGINE', advice: { helm: 'Get BEHIND it' },
+        say: { start: 'Sally: "There\'s the courier. Get BEHIND it, where the engine glows. ENGINE only!"' },
+      },
       say: {
         start: 'Sally: "There\'s the courier. Shields all at the back, so get in FRONT. ENGINE only!"',
         disabled: "She's stopped! Alongside, quick. Nimble Nell is going across.",

@@ -19,7 +19,7 @@
 //
 // ui, filled by the HUD each frame (every field optional):
 //   t | time     HUD clock in seconds (blinks, pulses, flashes)
-//   hint         missionHint(w) or null (advice, part, targets, holdFire, power, focus, noise, speedMax, noWarp)
+//   hint         crewHint(w) or null    (advice, part, targets, holdFire, power, focus, noise, speedMax, noWarp)
 //   owner, devs  seats owner map { helm, weapons, eng } -> seat 0..2, and the device type per seat index
 //                ('pad' | 'kb1' | 'kb2' | null). Or players: [{ device (type or { type }), seat, roles }] (G.players),
 //                or crew: the seats model ({ owner }) plus devs. Default: seat 0 on a pad holds all three.
@@ -30,6 +30,9 @@
 //   radarPips(s), powerDonor(s, sys), topSpeed(s), maneuverRate(s), gadgetRate(s)   the sim's pure readers
 //   warpBlocked  warpBlocked(w) as a function, or its value (string | null) for this frame
 //                Readers are optional (local fallbacks), so the dock never imports sim behaviour modules.
+// In 3D mode (w.fp, sim/fp.js) the target card shows the ship the gunner looks at: all its parts, and the bracket sits on
+// the one under the crosshair (w.fp.hit.part). There is no part to cycle, so its chip changes the sight instead, and the
+// box of the weapon being looked through wears a bright rim.
 // Reads from the sim: w.player (90 3.2), w.lock, w.c (cells, rations, ordnance), TECH and FOCUS_SHARE (techdata.js).
 import { COL, ROLE_COLOR, ROLE_NAME, ROLE_ICON, ROLES, STATUS_COLOR, FACTION_COLOR, hullColor } from './hudkit.js';
 import { TECH, FOCUS_SHARE } from '../sim/techdata.js';
@@ -82,6 +85,7 @@ const SYS = ['guns', 'engines', 'shields', 'radar'];
 const SYS_LABEL = ['GUNS', 'ENGINES', 'SHIELDS', 'RADAR'];
 const ST_IDS = ['helm', 'engine', 'reactor', 'guns', 'heavy'];
 const PART_NAME = { null: 'HULL', engine: 'ENGINE', weapons: 'WEAPONS', weapon: 'WEAPONS', helm: 'HELM', reactor: 'REACTOR' };
+const PART_3D = { engine: 'ENGINES', guns: 'GUNS', heavy: 'HEAVY', helm: 'COCKPIT', reactor: 'REACTOR' };   // as on the reticle (fphud.js)
 const PART_OF_ST = { helm: 'helm', engine: 'engine', reactor: 'reactor', guns: 'weapons', heavy: 'weapons' };
 const REPAIR_SLOTS = ['auto', 'hull', 'helm', 'engine', 'reactor', 'guns', 'heavy'];
 const REPAIR_ICON = { auto: 'wand', hull: 'hull', helm: 'helm', engine: 'engine', reactor: 'reactor', guns: 'guns', heavy: 'heavy' };
@@ -195,6 +199,7 @@ export class Dock {
     const t = ui.t, c = kit.ctx, rc = dockRects(kit.Wu, kit.Hu, this.rects);
     this.t = t;
     const s = w && w.player;
+    ui.three = !!(w && w.fp);
     const owner = ui.owner || DEF_OWNER, devs = ui.devs || DEF_DEVS;
     for (let i = 0; i < 3; i++) {
       const r = ROLES[i];
@@ -321,9 +326,11 @@ export class Dock {
     const dxF = shakeX(t, this.sh.fire);
     if (dxF) { c.save(); c.translate(dxF, 0); }
     this._box(kit, X + 8, Y + 46, gOff ? '#59607a' : gcol, 0);
+    if (w.fp && s.tech && s.tech.heavy && w.fp.sight !== 'heavy') this._inUse(c, X + 8, Y + 46);
     this._icon(kit, gid, X + 24, Y + 64, gOff, t);
+    const far = !!(w.fp && w.fp.sight === 'heavy'); // 3D: the trigger fires what is looked through
     let chipL = X + 194;
-    if (hints) chipL -= kit.chipWidth(L.fire);
+    if (hints && !far) chipL -= kit.chipWidth(L.fire);
     this._nameMk(kit, gid === 'plasma' ? 0 : g.mk || 1, shortOf(gid), X + 42, Y + 57, chipL - 6, gOff, gcol);
     let st = 'ready', sc = COL.label;
     if (gOff) { st = 'OFFLINE'; sc = blink(t, 2) ? COL.offline : '#9a5048'; }
@@ -332,7 +339,7 @@ export class Dock {
     // gun.on is true only on the tick a shot leaves, so "firing" follows the held trigger (or a lit beam)
     else if ((s.ctl && s.ctl.fire) || (s.gun && (s.gun.on || s.gun.beamOn))) { st = 'firing'; sc = COL.energy; }
     kit.text(st, X + 42, Y + 74.5, 14, sc, 'left', 600);
-    if (hints) {
+    if (hints && !far) {
       if (safety) kit.holdChip(L.fire, X + 194, Y + 64, hold.safeFire || 0, RED_RING);
       else kit.chip(L.fire, X + 194, Y + 64, R);
     }
@@ -344,10 +351,12 @@ export class Dock {
       const dxH = shakeX(t, this.sh.heavy);
       if (dxH) { c.save(); c.translate(dxH, 0); }
       this._box(kit, X + 8, Y + 84, hOff ? '#59607a' : hcol, Math.max(fade(t, this.fl.heavy, 0.45), 0.6 * fade(t, this.fl.shot, 0.3)));
+      if (w.fp && w.fp.sight === 'heavy') this._inUse(c, X + 8, Y + 84);
       const cd = hs.cd > 0 ? hs.cd : 0, frac = cd > 0 ? clamp01(cd / (hs.cdMax || 1)) : 0;
       this._icon(kit, hv.id, X + 24, Y + 102, hOff, t, frac);
+      const hc = far ? L.fire : L.heavy;
       let cl = X + 194;
-      if (hints) cl -= kit.chipWidth(L.heavy);
+      if (hints) cl -= kit.chipWidth(hc);
       this._nameMk(kit, hv.mk || 1, shortOf(hv.id), X + 42, Y + 95, cl - 6, hOff, hcol);
       const ord = usesOrdnance(hv.id) && !!w.c, have = ord ? w.c.ordnance || 0 : 0;   // no campaign (the range): no count
       let x = X + 42;
@@ -367,8 +376,8 @@ export class Dock {
         kit.text(xn(have), x + 19, yy, 14, have > 0 ? COL.ordnance : COL.offline, 'left', 700);
       }
       if (hints) {
-        if (safety) kit.holdChip(L.heavy, X + 194, Y + 102, hold.safeHeavy || 0, RED_RING);
-        else kit.chip(L.heavy, X + 194, Y + 102, hOff || cd > 0 || (ord && have <= 0) ? RDIM : R);
+        if (safety) kit.holdChip(hc, X + 194, Y + 102, Math.max(hold.safeHeavy || 0, far ? hold.safeFire || 0 : 0), RED_RING);
+        else kit.chip(hc, X + 194, Y + 102, hOff || cd > 0 || (ord && have <= 0) ? RDIM : R);
       }
       if (dxH) c.restore();
     }
@@ -384,6 +393,11 @@ export class Dock {
     c.globalAlpha = ga * 0.16; c.fillStyle = col; c.fill();
     c.globalAlpha = ga; c.lineWidth = 1.5; c.strokeStyle = col; c.stroke();
     if (flash > 0) { c.globalAlpha = ga * flash * 0.45; c.fillStyle = '#ffffff'; c.fill(); c.globalAlpha = ga; }
+  }
+  // 3D mode: this is the weapon on the gunner's glass right now.
+  _inUse(c, x, y) {
+    c.beginPath(); c.roundRect(x - 2, y - 2, 196, 40, 8); c.lineWidth = 2.5; c.strokeStyle = '#ffffff'; c.stroke();
+    c.beginPath(); c.moveTo(x - 4, y + 11); c.lineTo(x + 4, y + 18); c.lineTo(x - 4, y + 25); c.closePath(); c.fillStyle = '#ffffff'; c.fill();
   }
   // Tech icon 24u, a dark clockwise wipe for a cooldown, greyed and crossed when its station is down.
   _icon(kit, id, x, y, off, t, wipe = 0) {
@@ -420,8 +434,12 @@ export class Dock {
       const ga = c.globalAlpha; c.globalAlpha = ga * 0.55;
       kit.icon('weapons', x0 + 112, Y + 42, 18, COL.dim);
       kit.text('NO TARGET', x0 + 112, Y + 62.5, 14, COL.dim, 'center', 700);
-      kit.text('Point at an enemy', x0 + 112, Y + 84.5, 14, COL.label, 'center', 600);
+      kit.text(w.fp ? 'Look at an enemy' : 'Point at an enemy', x0 + 112, Y + 84.5, 14, COL.label, 'center', 600);
       c.globalAlpha = ga;
+      if (w.fp && hints && s.tech && s.tech.heavy) {   // two weapons: say how to look through the other one
+        const cw = kit.chipWidth(L.sub), tw = kit.measure('change sight', 14, 600), xx = x0 + 112 - (cw + 6 + tw) / 2;
+        kit.chip(L.sub, xx, Y + 108); kit.text('change sight', xx + cw + 6, Y + 108.5, 14, COL.label, 'left', 600);
+      }
       return;
     }
     const tagged = !!(h && Array.isArray(h.targets) && h.targets.includes(lock.id));
@@ -459,7 +477,8 @@ export class Dock {
     // arcs row
     this._arcs(kit, s, lock, x0, Y, t);
     // stations row
-    this._parts(kit, s, ui, lock, x0, xr, Y, L, hints, tagged, t);
+    if (w.fp) this._parts3(kit, w, s, h, lock, x0, xr, Y, L, hints, tagged, t);
+    else this._parts(kit, s, ui, lock, x0, xr, Y, L, hints, tagged, t);
   }
   _status(kit, id, secsLeft, right, y) {
     const str = secs(secsLeft), col = STATUS_COLOR[id], tw = kit.measure(str, 14, 700);
@@ -547,6 +566,34 @@ export class Dock {
     if (want && sel === want) { kit.icon('tick', px + 6, yc, 12, COL.good); px += 14; }
     kit.text(pn, px, yc + 0.5, 14, COL.objective, 'left', 700);
     if (hints) kit.chip(chips.sub, xr, yc, R);
+  }
+
+  // 3D mode: every part with its health, the bracket on the one under the crosshair right now.
+  _parts3(kit, w, s, h, L, x0, xr, Y, chips, hints, tagged, t) {
+    const c = kit.ctx, yc = Y + 109, want = h && typeof h.part === 'string' && tagged ? normPart(h.part) : null, H = w.fp.hit, on = H.ship === L ? H.part : null;
+    if (L.disabled || (L.capture && want && partOff(L, want))) {
+      kit.icon('tick', x0 + 8, yc, 16, COL.good);
+      kit.text('DONE! HOLD FIRE', x0 + 22, yc + 0.5, 14, COL.good, 'left', 700);
+      return;
+    }
+    let cx = x0 + 10;
+    for (let i = 0; i < 5; i++) {
+      const id = ST_IDS[i], st = stationOf(L, id);
+      if (!st) continue;
+      const f = integOf(st), hot = id === on, wish = want && PART_OF_ST[id] === want;
+      kit.icon(id, cx, yc, hot ? 17 : 15, st.offline ? (blink(t, 2) ? '#ff5a4a' : '#9a3a34') : hot ? '#ffffff' : COL.label);
+      if (st.offline) kit.icon('cross', cx, yc, 14, '#ff5a4a');
+      else if (f < 0.995) { c.beginPath(); c.arc(cx, yc, 10.5, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * f); c.lineWidth = 2; c.strokeStyle = hullColor(f, t); c.stroke(); }
+      if (hot) brackets(c, cx, yc, 11.5, COL.objective);
+      if (wish && !st.offline) {
+        const ga = c.globalAlpha; c.globalAlpha = ga * (hot ? 1 : 0.45 + 0.55 * Math.abs(Math.sin(t * 5)));
+        c.beginPath(); c.moveTo(cx - 4.5, Y + 93.5); c.lineTo(cx + 4.5, Y + 93.5); c.lineTo(cx, Y + 98.5); c.closePath(); c.fillStyle = COL.objective; c.fill(); c.globalAlpha = ga;
+      }
+      cx += 22.5;
+    }
+    const chip = hints && s.tech && s.tech.heavy ? chips.sub : null;
+    if (chip) { const cw = kit.chipWidth(chip); kit.chip(chip, xr, yc, R); kit.icon('swap', xr - cw - 9, yc, 12, COL.label); }
+    if (H.ship === L) kit.text(PART_3D[on] || 'HULL', x0 + 117, yc + 0.5, 14, PART_OF_ST[on] === want && want ? COL.good : COL.objective, 'left', 700);
   }
 
   // ---- 3.12 ENGINEERING
@@ -742,7 +789,7 @@ export class Dock {
 
   // ---- tabs (70 3.3): a station alert, else the mission's advice for that station
   _tab(kit, s, ui, role, P, t) {
-    const alert = alertFor(s, role);
+    const alert = alertFor(s, role, ui.three);
     const a = !alert && ui.hint && ui.hint.advice ? ui.hint.advice[role] : null, adv = typeof a === 'string' && a ? a : null;
     if (!alert && !adv) return;
     const c = kit.ctx, str = kit.fit(alert || adv, P.w - 16 - 40, 14, 700);
@@ -885,7 +932,7 @@ function cursorBox(c, x, y, w, h) {
   c.lineWidth = 1.5; c.strokeStyle = COL.eng; c.stroke();
 }
 // Station alerts per panel, in priority order (70 3.7, 3.8, 3.12).
-function alertFor(s, role) {
+function alertFor(s, role, three) {
   if (!s || s.alive === false) return null;
   if (role === 'helm') {
     if (isOff(s, 'helm')) return "HELM OFFLINE: can't steer!";
@@ -898,7 +945,7 @@ function alertFor(s, role) {
     if (isOff(s, 'guns')) return 'MAIN GUN OFFLINE!';
     if (s.tech && s.tech.heavy && isOff(s, 'heavy')) return 'HEAVY OFFLINE!';
     if (s.stunT > 0) return 'STUNNED!';
-    if (s.jamT > 0) return 'JAMMED: aim by eye!';
+    if (s.jamT > 0) return three ? 'JAMMED: shoot at the middle!' : 'JAMMED: aim by eye!';
     return null;
   }
   if (isOff(s, 'reactor')) return 'REACTOR OFFLINE: power is locked!';

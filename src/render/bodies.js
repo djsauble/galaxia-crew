@@ -1,10 +1,11 @@
 // Planets, the sun, asteroids and the pirate belt (60 §2): the seven fluffy animal planets with their v1 faces, moods,
 // atmospheres, clouds, rings, moons, satellites, landmarks and role stations; the sun in sunglasses with a living
-// corona; asteroid variety and the belt dressing; allied and home-port dressing.
+// corona; asteroid variety and the belt dressing; allied and home-port dressing. The five wild worlds (91 5) have a file of
+// their own, wildview.js: this layer makes, places, squishes and frees them like its planets, and lends them its glow batch.
 //
 // Exports
 //   BodyLayer         scene layer (90 8.2). new BodyLayer(parent) adds its objects to `parent` (the THREE.Scene).
-//     build(w)        (re)link to a world: reads w.planets, w.asteroids, w.sun (v1 shapes: planets are PLANETS rows with
+//     build(w)        (re)link to a world: reads w.planets, w.wilds, w.asteroids, w.sun (v1 shapes: planets are PLANETS rows with
 //                     x, y, w; asteroids { orbitR, ang0, w, radius, x, y, seed }). Planet and sun models are baked once per
 //                     planet id and kept across worlds. sync() calls it by itself when it sees a different world.
 //     sync(w, simDt, fxDt, cam)   once per frame. Allocates no objects: the per-frame glows and instance matrices pass their
@@ -16,6 +17,11 @@
 //                     cam.h (camera height = visible world height) and cam.aspect (optional, default 16/9) to switch
 //                     whole groups off when they cannot be on screen (60 3.2). With cam = null everything is drawn.
 //                     The caller advances SHARED.uTime with light.tick(fxDt) and calls light.setView before rendering.
+//                     3D mode (w.fp, read by build and sync): the crew looks at these bodies from the side, so faces, the
+//                     sun's rays and upright moons turn toward the crew's ship (all its viewports stand on it) instead of
+//                     up to the shared camera; what lies flat on the flight plane there (hazes, lighthouse beams, the
+//                     flare's ring) turns to the eye; the belt's pebbles and dust spread above and below the plane.
+//                     Hand it a cam with a large h (fpcams.js cull) and nothing is ever switched off. Classic is untouched
 //     event(ev)       dock {planet, home} and ui {name: 'hail'} (head pop, eyes widen; hearts at the home port),
 //                     flareWarn {secs} and flare (sun swell, O mouth, flare ring), crash near a planet (it squishes).
 //     setAllegiance(ally, homePort, crown)   allied bunting and gold rim on the ally's planets; at the home port a
@@ -26,6 +32,7 @@
 //     stats()         { draws, tris } of what is switched on (dev pages and the gallery; walks the scene, not per frame).
 //     onSound         null, or (name, x, y) => void: called once per home-port firework burst ('firework') and per
 //                     sunglasses glint ('glint'), with sim-plane x, y; main.js points it at the audio router's at().
+//     planets, wilds  Map id -> view: the seven planets, and apart from them the wild worlds (WildView)
 //     dispose()       removes and frees what it made (shared materials stay; they are module singletons).
 // Budgets as built: 9 to 15 draw calls per visible planet (atmosphere, fluff, face, 2 pupils, 2 lids when shut,
 // expression, clouds, rings, moons, role station; +3 allied) and 17,400 to 20,100 triangles (at most 21,900 with the
@@ -40,6 +47,7 @@ import { SHARED, GLSL, ToonLit, INK, markRange } from './light.js';
 import { detailTexture, noise2, fbm3, mulberry } from './sky.js';
 import { FACTIONS, SUN } from '../sim/data.js';
 import { PLANET_INFO } from '../sim/campdata.js';
+import { WildView } from './wildview.js';
 
 const TAU = Math.PI * 2;
 const FACE_TILT = -1.02; // tips the face up toward the camera (v1)
@@ -67,7 +75,7 @@ function zmat(e, o) {
 }
 
 // ---------------------------------------------------------------- the glow batch (FxQuads layout, frame mode only)
-const SHAPE = { glow: 0, ring: 1, star4: 2, wedge: 3, disc: 4, zee: 5, heart: 6 };
+const SHAPE = { glow: 0, ring: 1, star4: 2, wedge: 3, disc: 4, zee: 5, heart: 6, beam: 7, note: 8 };
 const GLOW_VS = `
 attribute vec4 aPos, aSize, aCol, aMisc;
 varying vec2 vUv; varying vec4 vCol; varying float vShape, vParam;
@@ -77,7 +85,10 @@ void main(){
   float cr = cos(aPos.w), sr = sin(aPos.w);
   c = vec2(cr * c.x - sr * c.y, sr * c.x + cr * c.y);
   vec4 mv;
-  if (aMisc.x > 0.5) mv = viewMatrix * vec4(aPos.x + c.x, aPos.y, aPos.z + c.y, 1.0);
+  if (aMisc.x > 1.5) {                                          // a beam along (cos rot, 0, sin rot), its width turned to the eye
+    vec3 d = vec3(cr, 0.0, sr), w = cross(d, cameraPosition - aPos.xyz);
+    mv = viewMatrix * vec4(aPos.xyz + d * (position.x * aSize.x) + w / max(length(w), 1.0) * (position.y * aSize.y), 1.0);
+  } else if (aMisc.x > 0.5) mv = viewMatrix * vec4(aPos.x + c.x, aPos.y, aPos.z + c.y, 1.0);
   else { mv = viewMatrix * vec4(aPos.xyz, 1.0); mv.xy += c; }
   gl_Position = projectionMatrix * mv;
 }`;
@@ -93,6 +104,9 @@ void main(){
   else if (s == 4) a = 1.0 - smoothstep(1.0 - max(vParam, 0.02), 1.0, r);
   else if (s == 5) { vec2 q = abs(p); float bar = step(q.x, 0.62) * (step(abs(p.y - 0.62), 0.14) + step(abs(p.y + 0.62), 0.14));
     float dg = step(abs(p.x + p.y * 0.95), 0.16) * step(q.y, 0.62); a = clamp(bar + dg, 0.0, 1.0); }
+  else if (s == 7) { float u = vUv.x, wd = 0.10 + 0.90 * u, v = abs(p.y) / wd; a = (1.0 - u) * (1.0 - u) * exp(-3.5 * v * v) * (1.0 - smoothstep(0.7, 1.0, v)) / (0.35 + u); }
+  else if (s == 8) { vec2 q = vec2(p.x + 0.26, (p.y + 0.55) * 1.3); float st = step(abs(p.x - 0.02), 0.07) * step(abs(p.y - 0.12), 0.68);  // a quaver
+    float fl = step(0.0, p.x) * step(p.x, 0.5) * step(abs(p.y - 0.62 + p.x * 0.75), 0.17); a = max(max(1.0 - smoothstep(0.30, 0.36, length(q)), st), fl); }
   else { vec2 q = vec2(p.x, p.y * 1.1 + 0.25); float h = pow(q.x * q.x + q.y * q.y - 0.45, 3.0) - q.x * q.x * q.y * q.y * q.y; a = 1.0 - smoothstep(-0.01, 0.01, h); }
   if (a <= 0.002) discard;
   gl_FragColor = vec4(vCol.rgb * a * vCol.a, 1.0);
@@ -100,7 +114,7 @@ void main(){
 }`;
 // The glows drawn every frame pass their numbers in GQ = [x, y, z, sx, sy, rot, alpha, param, flat] and call
 // G.put(shape, col): a double passed to a call V8 does not inline is boxed (garbage per frame). gqv(v) sets the position
-// from a Vector3 and zeroes rot, param and flat. G.add(...) with plain arguments stays for the occasional glows.
+// from a Vector3 and zeroes rot, param and flat. flat: 0 faces the eye, 1 lies on the plane, 2 is a beam (3D mode). G.add(...) with plain arguments stays for the occasional glows.
 const GQ = new Float64Array(9);
 const gqv = (v) => { GQ[0] = v.x; GQ[1] = v.y; GQ[2] = v.z; GQ[5] = 0; GQ[7] = 0; GQ[8] = 0; };
 class GlowBatch {
@@ -573,9 +587,26 @@ class PlanetView {
     this.lookX = 0; this.lookY = 0; this.lidRest = 0;
     this.faction = p.faction; this.fcol = new THREE.Color(FACTIONS[p.faction]?.color || '#ffffff');
     this.allied = false; this.home = false; this.crown = false;
+    this.fp = false; this.faceSet = false; this.yaw3 = 0;   // 3D mode (setFp)
     this.build();
   }
 
+  // 3D mode: the head turns to the crew's ship (face3) instead of up to the shared camera. The yaw is taken first ('YXZ').
+  setFp(on) {
+    if (on === this.fp) return;
+    this.fp = on; this.faceSet = false;
+    this.head.rotation.set(FACE_TILT, 0, 0, on ? 'YXZ' : 'XYZ');
+    if (this.strap) { this.strap.visible = !on; this.strap3.visible = on; }
+  }
+  face3(w, dt) {
+    const pl = w && w.player, p = this.p;
+    if (!pl) return;
+    const dx = pl.x - p.x, dz = pl.y - p.y, yaw = Math.atan2(dx, dz), up = Math.min(0.32, Math.atan2(0.3 * this.R + 12, hyp(dx, dz)));
+    if (!this.faceSet) { this.faceSet = true; this.yaw3 = yaw; }
+    const d = Math.atan2(Math.sin(yaw - this.yaw3), Math.cos(yaw - this.yaw3)); // it follows a fast ship a little late
+    this.yaw3 += d * Math.min(1, dt * 2.5);
+    this.head.rotation.set(-0.05 - up, this.yaw3, 0, 'YXZ');
+  }
   addGlow(o, x, y, z, shape, size, hex, a, mode = 0, f = 1, ph = 0, flat = 0) {
     const g = { o, x, y, z, shape: SHAPE[shape], size, col: new THREE.Color(hex), a, mode, f, ph, flat };
     this.glows.push(g); return g;
@@ -604,6 +635,7 @@ class PlanetView {
     this.extras(kb);
     this.fluff = this.mesh(fb, this.fluffM, this.tiltG);
     this.face = this.mesh(kb, L.face, this.tiltG);
+    if (this.strapOpt) this.straps(L.face);
     this.buildEyes();
     for (const t of TIERS) { this.moods[t] = this.buildMood(t); this.moods[t].visible = t === this.mood; }
     // atmosphere
@@ -764,7 +796,7 @@ class PlanetView {
       for (const s of [-1, 1]) this.skin(kb, acc, s * 0.34 * R, 0.2 * R, 0.3 * R, 0.24 * R, 0.02 * R, s * 0.3); // bandit mask
       this.eye(kb, -0.3, 0.2, 0.12);
       put(kb, GEO.sph, '#141218', M(0.3 * R, 0.2 * R, 0.95 * R, 0.16 * R, 0.16 * R, 0.07 * R), feat);                     // eyepatch, arr
-      put(kb, GEO.box, '#141218', M(0.36 * R, 0.4 * R, 0.86 * R, 0.8 * R, 0.035 * R, 0.035 * R, 0, 0, 0.55), feat);
+      this.strapOpt = feat;   // the patch's strap is its own mesh: see straps()
       F.surf(0, -0.14 * R, 0.86 * R, 0.26 * R, 0.2 * R, 0.2 * R);
       put(fb, GEO.sph, '#f2f2f4', M(0, -0.14 * R, 0.86 * R, 0.26 * R, 0.2 * R, 0.2 * R), smooth);
       put(kb, GEO.sph, '#141218', M(0, -0.06 * R, 1.03 * R, 0.08 * R, 0.06 * R, 0.06 * R), { ...feat, gloss: 0.7 });
@@ -781,6 +813,17 @@ class PlanetView {
       this.browCol = tint(body, 0.45);
     }
     if (this.tail) this.buildTail();
+  }
+  // The eyepatch's strap: a straight bar reads well from above, but at eye level it sticks out past the head like a stick,
+  // so 3D mode shows one that goes round it (setFp).
+  straps(mat) {
+    const R = this.R, a = new Bake('close'), b = new Bake('close'), n = new THREE.Vector3(0.3, 0.2, 0.95).normalize();
+    put(a, GEO.box, '#141218', M(0.36 * R, 0.4 * R, 0.86 * R, 0.8 * R, 0.035 * R, 0.035 * R, 0, 0, 0.55), this.strapOpt);
+    const t = new THREE.Vector3(Math.cos(0.5), -Math.sin(0.5), 0); t.addScaledVector(n, -t.dot(n)).normalize();
+    const pts = [];
+    for (let i = 0; i <= 16; i++) { const k = -1.7 + 0.2125 * i; pts.push(n.clone().multiplyScalar(Math.cos(k)).addScaledVector(t, Math.sin(k)).multiplyScalar(1.03 * R)); }
+    put(b, new THREE.TubeGeometry(new THREE.CatmullRomCurve3(pts), 40, 0.021 * R, 5, false), '#141218', new THREE.Matrix4(), this.strapOpt);
+    this.strap = this.mesh(a, mat, this.tiltG); this.strap3 = this.mesh(b, mat, this.tiltG); this.strap3.visible = false;
   }
   buildTail() {
     // the tail wraps round the outline of the head (face plane), thick in the middle, flicking out at the tip
@@ -1295,6 +1338,7 @@ class PlanetView {
     this.root.position.set(p.x, -0.3 * R, p.y);
     const k0 = p.orbitR;
     this.wob.rotation.set(0, Math.sin(t * 0.31 + k0) * 0.08, Math.sin(t * 0.5 + k0) * 0.05);
+    if (this.fp) this.face3(w, dt);
     // hail pop and crash squish
     let sc = 1;
     if (this.popT > 0) { this.popT -= dt; const k = 1 - Math.max(0, this.popT) / 0.25; sc *= 1 + 0.08 * Math.sin(k * Math.PI); }
@@ -1305,7 +1349,7 @@ class PlanetView {
     for (let i = 0; i < this.spins.length; i++) { const s = this.spins[i]; if (s.z) s.g.rotation.z = s.ph + t * s.w; else s.g.rotation.y = s.ph + t * s.w; }
     for (let i = 0; i < this.selfSpins.length; i++) { const s = this.selfSpins[i]; s.a += s.w * dt; s.o.quaternion.setFromAxisAngle(s.ax, s.a); }
     this.animate(w, dt, t);
-    for (let i = 0; i < this.faceCam.length; i++) { const f = this.faceCam[i]; f.h.rotation.set(FACE_TILT * 0.85, -f.s.g.rotation.y, 0); }
+    for (let i = 0; i < this.faceCam.length; i++) { const f = this.faceCam[i]; f.h.rotation.set(this.fp ? 0 : FACE_TILT * 0.85, (this.fp ? this.yaw3 : 0) - f.s.g.rotation.y, 0); }
     for (let i = 0; i < this.pivots.length; i++) {
       const pv = this.pivots[i];
       _q.setFromEuler(_e.set(pv.rx, pv.ry, pv.rz));
@@ -1412,6 +1456,7 @@ class PlanetView {
       if (g.at) _v.set(g.at[0], g.at[1], g.at[2]); else _v.set(g.x, g.y, g.z);
       _v.applyMatrix4(g.o.matrixWorld);
       gqv(_v); GQ[3] = GQ[4] = g.size; GQ[5] = g.flat ? 0 : t * 0.3; GQ[6] = a; GQ[7] = g.param || 0.15; GQ[8] = g.flat ? 1 : 0;
+      if (g.flat && this.fp) { GQ[1] = -0.3 * R; GQ[3] = GQ[4] = g.size * 0.5; GQ[6] = a * 0.8; GQ[8] = 0; }   // seen from the side: a halo round the world
       G.put(g.shape, g.col);
     }
     // solar panel glints (Whiskeron): the panel facing the sun flashes
@@ -1472,7 +1517,9 @@ class PlanetView {
       for (let s = 0; s < 2; s++) {
         const aa = a + s * Math.PI, L = 5 * R;
         GQ[0] = cx + Math.cos(aa) * L * 0.5; GQ[1] = -7; GQ[2] = cz + Math.sin(aa) * L * 0.5; GQ[3] = L; GQ[4] = L * 0.5; GQ[5] = aa;
-        GQ[6] = 0.10; GQ[7] = 0.122; GQ[8] = 1; G.put(SHAPE.wedge, this.fcol); // alpha 0.10 (60 2.5)
+        GQ[6] = 0.10; GQ[7] = 0.122; GQ[8] = 1; // alpha 0.10 (60 2.5)
+        if (this.fp) { GQ[1] = 0.2 * R; GQ[4] = L * 0.34; GQ[6] = 0.34; GQ[8] = 2; } // from the side: a soft beam out of the world
+        G.put(this.fp ? SHAPE.beam : SHAPE.wedge, this.fcol);
       }
       if (this.homeOrbit) for (let i = 0; i < 3; i++) {
         const an = (i / 3) * TAU, so = 1.9 * R;
@@ -1487,7 +1534,8 @@ class PlanetView {
         const k = clamp(1.6 - this.hearts - (i % 8) * 0.08, 0, 1);
         if (k <= 0 || k >= 1) continue;
         const an = i * 2.4;
-        G.add(i % 2 ? SHAPE.heart : SHAPE.star4, this.p.x + Math.cos(an) * R * 0.6, -0.3 * R + R * (0.8 + k * 1.2), this.p.y + Math.sin(an) * R * 0.4, 0.15 * R, 0.15 * R, 0, i % 2 ? PINK : GOLD, Math.sin(k * Math.PI), 0);
+        const hx = Math.cos(an) * R * 0.6, hz = Math.sin(an) * R * 0.4, c3 = this.fp ? Math.cos(this.yaw3) : 1, s3 = this.fp ? Math.sin(this.yaw3) : 0;
+        G.add(i % 2 ? SHAPE.heart : SHAPE.star4, this.p.x + hx * c3 + hz * s3, -0.3 * R + R * (0.8 + k * 1.2), this.p.y + hz * c3 - hx * s3, 0.15 * R, 0.15 * R, 0, i % 2 ? PINK : GOLD, Math.sin(k * Math.PI), 0);
       }
     }
   }
@@ -1497,14 +1545,19 @@ class PlanetView {
     if (k > 0.35) return;
     const an = hash1(n * 97 + this.p.orbitR) * TAU;
     // bursts pop round the outline (on screen), never over the face
-    const cx = this.p.x + Math.cos(an) * R * 1.75, cz = this.p.y + Math.sin(an) * R * 1.3 - 0.5 * R, cy = 0.9 * R;
+    let cx = this.p.x + Math.cos(an) * R * 1.75, cz = this.p.y + Math.sin(an) * R * 1.3 - 0.5 * R, cy = 0.9 * R, ux = 1, uz = 0;
+    if (this.fp) { // seen from the side: over the shoulders and the crown, spreading across the viewer's own left and right
+      ux = Math.cos(this.yaw3); uz = -Math.sin(this.yaw3);
+      cx = this.p.x + ux * Math.cos(an) * R * 1.7; cz = this.p.y + uz * Math.cos(an) * R * 1.7; cy = (0.35 + 1.1 * Math.abs(Math.sin(an))) * R;
+    }
     const life = k / 0.35, cols = this.fwCols || (this.fwCols = [this.fcol, GOLD, WHITE]);
     if (n !== this.fwN) { this.fwN = n; const S = this.layer && this.layer.onSound; if (S) S('firework', cx, cz); }
     G.add(SHAPE.ring, cx, cy, cz, 180 * life, 180 * life, 0, cols[n % 3], 1 - life, 0.06);
     for (let i = 0; i < 24; i++) {
       const a = (i / 24) * TAU + hash1(n * 31 + i) * 0.2, sp = 140 * 0.9 * (0.6 + hash1(n * 17 + i * 3) * 0.5);
-      G.add(SHAPE.glow, cx + Math.cos(a) * sp * life, cy + Math.sin(a) * sp * life * 0.8 - 40 * life * life, cz + Math.sin(a * 1.3) * sp * life * 0.3, 20, 20, 0, cols[i % 3], (1 - life) * 0.9, 0);
-      G.add(SHAPE.star4, cx + Math.cos(a) * sp * life, cy + Math.sin(a) * sp * life * 0.8 - 40 * life * life, cz + Math.sin(a * 1.3) * sp * life * 0.3, 12, 12, 0, WHITE, (1 - life) * 0.8, 0);
+      const gx = cx + Math.cos(a) * sp * life * ux, gz = cz + Math.cos(a) * sp * life * uz + Math.sin(a * 1.3) * sp * life * 0.3;
+      G.add(SHAPE.glow, gx, cy + Math.sin(a) * sp * life * 0.8 - 40 * life * life, gz, 20, 20, 0, cols[i % 3], (1 - life) * 0.9, 0);
+      G.add(SHAPE.star4, gx, cy + Math.sin(a) * sp * life * 0.8 - 40 * life * life, gz, 12, 12, 0, WHITE, (1 - life) * 0.8, 0);
     }
   }
 
@@ -1621,11 +1674,19 @@ class SunView {
     // the heat shimmer annulus on the flight plane
     const hg = new THREE.RingGeometry(R * 0.96, SUN.heatR, 128, 1);
     this.heatMat = new THREE.ShaderMaterial({ vertexShader: HEAT_VS, fragmentShader: HEAT_FS, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, uniforms: { uTime: SHARED.uTime, uR: { value: R }, uHeatR: { value: SUN.heatR } } });
-    const heat = add(hg, this.heatMat, this.root, -45); heat.rotation.x = -Math.PI / 2; heat.position.y = -8 + 0.3 * R;
+    const heat = (this.heat = add(hg, this.heatMat, this.root, -45)); heat.rotation.x = -Math.PI / 2; heat.position.y = -8 + 0.3 * R;
     // state
     this.glintT = 2; this.burpT = 4; this.burp = { a: 0, t: 0, on: false }; this.react = 0; this.browPop = 0;
     this.warn = 0; this.warnLeft = 0; this.flareT = -1; this.swell = 1;
+    this.fp = false;
     this.burpDots = new Float32Array(20 * 4);
+  }
+  // 3D mode: the face, the corona and the rays (all in one plane) turn to the crew's ship; the heat shimmer, a flat ring on
+  // the flight plane, would be a line across the view, and a wide warm glow stands in for it (update).
+  setFp(on) {
+    this.fp = on; this.heat.visible = !on;
+    this.corMat.uniforms.uAmt.value = on ? 0.72 : 1;
+    this.head.rotation.set(FACE_TILT, 0, 0, on ? 'YXZ' : 'XYZ');
   }
   flareWarn(secs) { this.warn = Math.max(0.5, secs || 3); this.warnLeft = this.warn; }
   flare() { this.flareT = 0; this.warnLeft = 0; }
@@ -1650,6 +1711,10 @@ class SunView {
     this.brows.visible = this.react > 0.05;
     this.brows.position.y = this.react * 0.04 * R; this.brows.scale.setScalar(0.6 + 0.4 * this.react);
     this.grin.scale.set(1 + 0.25 * this.react, 1 + 0.1 * this.react, 1);
+    if (this.fp && pl) {
+      const dx = pl.x - this.root.position.x, dz = pl.y - this.root.position.z;
+      this.head.rotation.set(-Math.min(0.3, Math.atan2(0.3 * R, hyp(dx, dz))), Math.atan2(dx, dz), 0, 'YXZ');
+    }
     // rays breathe
     const RA = this.rays.instanceMatrix.array, RB = this.raysB.instanceMatrix.array, PA = this.prom.instanceMatrix.array;
     for (let i = 0; i < 12; i++) {
@@ -1680,10 +1745,11 @@ class SunView {
     // halos and the star flare (glow batch)
     const cx = this.root.position.x, cy = this.root.position.y, cz = this.root.position.z;
     const pulse = warning ? 1 + 0.25 * Math.sin(t * TAU * 2) : 1 + 0.05 * Math.sin(t * TAU * 0.3);
-    gqv(this.root.position); GQ[3] = GQ[4] = 3.4 * R * pulse * this.swell; GQ[6] = 0.5; G.put(SHAPE.glow, SUN_HALO);
+    gqv(this.root.position); GQ[3] = GQ[4] = 3.4 * R * pulse * this.swell; GQ[6] = this.fp ? 0.26 : 0.5; G.put(SHAPE.glow, SUN_HALO); // level with it the halo lies behind the corona, not beside it: less of it
     GQ[1] = cy - 20; GQ[3] = GQ[4] = 7.5 * R * pulse; GQ[6] = 0.2; G.put(SHAPE.glow, SUN_HALO2);
     GQ[1] = cy; GQ[3] = GQ[4] = 9 * R; GQ[5] = t * 0.02; GQ[6] = 0.08; G.put(SHAPE.star4, SUN_HALO);
     GQ[3] = GQ[4] = 7 * R; GQ[5] = t * 0.02 + Math.PI / 4; GQ[6] = 0.06; G.put(SHAPE.star4, SUN_HALO);
+    if (this.fp) { GQ[3] = GQ[4] = 4.2 * SUN.heatR; GQ[5] = 0; GQ[6] = 0.16 + 0.10 * this.react; G.put(SHAPE.glow, SUN_HALO2); }
     if (this.glintT < -0.5 && this.glintT > -0.65) {
       if (!this.glinted) { this.glinted = true; const S = this.layer && this.layer.onSound; if (S) S('glint', cx, cz); }
       _v.set(0.55 * R, 0.3 * R, 0.95 * R).applyMatrix4(this.head.matrixWorld);
@@ -1713,8 +1779,9 @@ class SunView {
       const k = this.flareT / 1.2;
       if (k < 1) {
         const rr = 2200 * ease(k);
-        G.add(SHAPE.ring, cx, -6, cz, rr * 2, rr * 2, 0, FLARE, 1 - k, 40 / Math.max(rr, 40), 1);
-        G.add(SHAPE.glow, cx, -10, cz, rr * 2.2, rr * 2.2, 0, FLARE, 0.25 * (1 - k), 0, 1);
+        const lie = this.fp ? 0 : 1; // in 3D a shell of light bursting past the viewer
+        G.add(SHAPE.ring, cx, -6, cz, rr * 2, rr * 2, 0, FLARE, 1 - k, 40 / Math.max(rr, 40), lie);
+        G.add(SHAPE.glow, cx, -10, cz, rr * 2.2, rr * 2.2, 0, FLARE, 0.25 * (1 - k), 0, lie);
       }
     }
   }
@@ -1891,11 +1958,55 @@ class Belt {
     this.deco = meshOf(b, mats().prop, this.g);
     this.lantern = new THREE.Color('#ff4a4a'); this.shackGlow = new THREE.Color('#ffd27a');
   }
+  // 3D mode: from inside, 360 pebbles along a ring 44000 long are an empty sky, and drawing all of them costs more than
+  // the fight. So only those near the ship are drawn (near3), three times as dense, in a band 560 deep above and below the
+  // plane but clear of the flight path: nothing solid-looking may drift through the ship. Dust puffs replace the dust lane.
+  setFp(on) {
+    this.fp = on; this.dust.visible = !on; this.deco.visible = true;
+    const M = this.peb.instanceMatrix, C = this.peb.instanceColor;
+    if (on && !this.peb0) {
+      this.peb0 = M.array.slice(); this.col0 = C.array.slice();   // the classic belt, put back as it was
+      this.field = new Float32Array(FIELD * 5);
+      for (let i = 0; i < FIELD; i++) {
+        const o = i * 5, a = ((i + hash1(i * 4.7)) / FIELD) * TAU, rr = 6350 + 1300 * hash1(i * 2.9 + 3), h = hash1(i * 7.3 + 1);
+        this.field[o] = Math.cos(a) * rr; this.field[o + 1] = (i % 2 ? 1 : -1) * (50 + 230 * h * h); this.field[o + 2] = Math.sin(a) * rr;
+        this.field[o + 3] = 3 + 8 * hash1(i * 3.3 + 5) ** 2; this.field[o + 4] = i % 360;   // size, and the classic pebble whose turn and tint it has
+      }
+    }
+    this.nearX = this.nearZ = 1e9;
+    if (!on && this.peb0) { M.array.set(this.peb0); C.array.set(this.col0); this.peb.count = 360; this.peb.visible = true; markRange(M, 360 * 16); markRange(C, 360 * 3); }
+  }
+  // px, pz: the ship in the turning belt's own frame. The far ones grow out of nothing, so none pops in.
+  near3(px, pz) {
+    if (Math.abs(px - this.nearX) + Math.abs(pz - this.nearZ) < 40) return;
+    this.nearX = px; this.nearZ = pz;
+    const F = this.field, M = this.peb.instanceMatrix.array, C = this.peb.instanceColor.array, B = this.peb0, K = this.col0;
+    let n = 0;
+    for (let i = 0; i < FIELD && n < 360; i++) {
+      const o = i * 5, dx = F[o] - px, dz = F[o + 2] - pz, d2 = dx * dx + dz * dz;
+      if (d2 > FIELD_R * FIELD_R) continue;
+      const src = F[o + 4], b = src * 16, m = n * 16, k = F[o + 3] * Math.min(1, (FIELD_R - Math.sqrt(d2)) / 500);
+      const old = Math.sqrt(B[b] * B[b] + B[b + 1] * B[b + 1] + B[b + 2] * B[b + 2]) || 1;
+      for (let j = 0; j < 12; j++) M[m + j] = B[b + j] / old * k;
+      M[m + 12] = F[o]; M[m + 13] = F[o + 1]; M[m + 14] = F[o + 2]; M[m + 15] = 1;
+      C[n * 3] = K[src * 3]; C[n * 3 + 1] = K[src * 3 + 1]; C[n * 3 + 2] = K[src * 3 + 2];
+      n++;
+    }
+    this.peb.count = n; this.peb.visible = n > 0;
+    markRange(this.peb.instanceMatrix, n * 16); markRange(this.peb.instanceColor, n * 3);
+  }
   update(w, t, G) {
     const rock = this.rock;
     this.g.rotation.y = rock ? -rock.w * w.t : 0;
     if (!this.g.visible) return;
     this.g.updateMatrixWorld(true);
+    if (this.fp) {
+      const pl = w.player, e = this.g.matrixWorld.elements, x = pl ? pl.x : 0, z = pl ? pl.y : 0;
+      this.near3(e[0] * x + e[2] * z, e[8] * x + e[10] * z);   // the inverse of a turn about y
+      const r = hyp(x, z);
+      this.deco.visible = r > 6300 - DECO_R && r < 7700 + DECO_R;   // wrecks and buoys: about 20 across, a dot from further off
+      this.puffs(w, G);
+    }
     for (let i = 0; i < this.buoys.length; i++) {
       const B = this.buoys[i], rank = B[3] > 300 ? 0 : 1;          // outer pair first, then the inner pair: toward the rock
       const k = (t * 2 + 2 - rank * 0.5) % 2;
@@ -1908,6 +2019,17 @@ class Belt {
       gqv(_v); GQ[3] = GQ[4] = 30; GQ[6] = 0.7 + 0.2 * Math.sin(t * 5 + a.seed); G.put(SHAPE.glow, this.shackGlow);
     }
   }
+  // Dust seen from inside: big soft puffs round the belt, brighter in the distance and gone before they reach the eye.
+  puffs(w, G) {
+    const pl = w.player, px = pl ? pl.x : 0, pz = pl ? pl.y : 0;
+    for (let i = 0; i < 84; i++) {
+      const a = (i / 84) * TAU, rr = 6500 + 1000 * hash1(i * 3.1), s = 700 + 600 * hash1(i * 5.7);
+      _v.set(Math.cos(a) * rr, (hash1(i * 9.1) - 0.5) * 260, Math.sin(a) * rr).applyMatrix4(this.g.matrixWorld);
+      const d = hyp(_v.x - px, _v.z - pz);
+      gqv(_v); GQ[3] = s * 1.5; GQ[4] = s * 0.62; GQ[6] = 0.055 * ease(clamp((d - 350) / 900, 0, 1)) * (1 - 0.6 * clamp((d - 1500) / 3000, 0, 1)); // from afar they add up along the band
+      G.put(SHAPE.glow, i % 3 ? DUST_A : DUST_B);
+    }
+  }
   dispose() {
     this.parent.remove(this.g);
     this.peb.geometry.dispose(); this.peb.material.dispose(); this.peb.dispose();
@@ -1916,16 +2038,25 @@ class Belt {
   }
 }
 
+const FIELD = 1080, FIELD_R = 2300, DECO_R = 5000; // 3D mode: pebbles round the belt, and how far they and the wrecks are drawn
+const DUST_A = new THREE.Color('#b0764a'), DUST_B = new THREE.Color('#8a5a6e');
+
+// What wildview.js shares with the planets here (handed over, so the two files do not import each other).
+const WILD_KIT = { SHAPE, GQ, GEO, STAR, HEART, MUp, upEuler, fluffMat, atmoMat, AURORA_VS, AURORA_FS };
+
 // ================================================================ THE LAYER
 export class BodyLayer {
   constructor(parent) {
     this.parent = parent;
     this.planets = new Map();            // id -> PlanetView (kept across worlds)
     this.list = [];                      // views for the current world, in w.planets order
+    this.wilds = new Map();              // id -> WildView (wildview.js): the empty worlds, kept apart from the planets
+    this.wildList = [];                  // the same for the current world, in w.wilds order
     this.sun = null; this.rocks = null; this.belt = null; this.w = null;
     this.glow = new GlowBatch(parent, 1536, 0);
     this.moods = {}; this.ally = null; this.homePort = null; this.crown = false;
     this.rockTints = null;
+    this.fp = false;                     // 3D mode (setFp)
     this.onSound = null;                 // (name, x, y) => void: 'firework' and 'glint' moments for router.at (audio)
   }
 
@@ -1945,11 +2076,19 @@ export class BodyLayer {
       this.parent.add(v.root);
       this.list.push(v);
     }
+    for (const v of this.wildList) this.parent.remove(v.root);
+    this.wildList = [];
+    for (const p of w.wilds || []) {
+      let v = this.wilds.get(p.id);
+      if (!v) { v = new WildView(p, this, WILD_KIT); this.wilds.set(p.id, v); } else if (v.p !== p) { v.p = p; v.seen = false; } // another save: places change without a fanfare
+      this.parent.add(v.root); this.wildList.push(v);
+    }
     if (!this.sun) { this.sun = new SunView(w.sun ? w.sun.radius : SUN.radius); this.sun.layer = this; }
     if (!this.sun.root.parent) this.parent.add(this.sun.root);
     if (!this.rocks) this.rocks = new Rocks(this.parent, 44 + 72);
     if (this.belt) this.belt.dispose();
     this.belt = new Belt(this.parent, w);
+    this.setFp(!!w.fp);
     // per-rock look, worked out once
     this.rockTints = w.asteroids.map((a) => {
       const k = rockKind(a.seed), hex = k === 0 ? ROCK_TINT.stone[a.seed % 3] : ['', ROCK_TINT.rust, ROCK_TINT.ice, ROCK_TINT.gold, ROCK_TINT.crystal][k];
@@ -1958,6 +2097,14 @@ export class BodyLayer {
       return { col: new THREE.Color(hex), kind: k, ax, spin: a.seed % 9 === 0 ? 0 : (0.05 + r() * 0.35) * (r() < 0.5 ? -1 : 1), ph: r() * TAU, shape: a.seed % 6 };
     });
     this.setAllegiance(this.ally, this.homePort, this.crown);
+  }
+  // 3D mode on or off for everything built so far (build and sync call it from w.fp).
+  setFp(on) {
+    this.fp = on;
+    for (const v of this.list) { v.setFp(on); v.faceSet = false; }
+    for (const v of this.wildList) { v.setFp(on); v.faceSet = false; }
+    if (this.sun) this.sun.setFp(on);
+    if (this.belt) this.belt.setFp(on);
   }
   addFlag(v) {
     const fa = v.flagAt, R = v.R, m = pirateFlag(R), holder = new THREE.Group();
@@ -1994,12 +2141,14 @@ export class BodyLayer {
     else if (ev.type === 'flare') this.sun && this.sun.flare();
     else if (ev.type === 'crash' && ev.x != null) {
       for (const v of this.list) if (Math.hypot(ev.x - v.p.x, ev.y - v.p.y) < v.R * 1.6) v.squish = 1;
+      for (const v of this.wildList) if (Math.hypot(ev.x - v.p.x, ev.y - v.p.y) < v.R * 1.6) v.squish = 1;
     }
   }
 
   sync(w, simDt, fxDt, cam) {
     if (this.dead || !w) return;
     if (w !== this.w) this.build(w);
+    if (!!w.fp !== this.fp) this.setFp(!!w.fp);
     if (!(fxDt > 0)) fxDt = 0;
     const G = this.glow;
     G.begin();
@@ -2009,6 +2158,12 @@ export class BodyLayer {
     for (let i = 0; i < this.list.length; i++) {
       const v = this.list[i], gr = (v.home ? 5 : 2.5) * v.R;
       const vis = hyp(v.p.x - fx, v.p.y - fz) < gr + 1.2 * Dv;
+      v.root.visible = vis;
+      if (vis) v.update(w, fxDt, this);
+    }
+    // the wild worlds
+    for (let i = 0; i < this.wildList.length; i++) {
+      const v = this.wildList[i], vis = hyp(v.p.x - fx, v.p.y - fz) < 2 * v.R + 1.2 * Dv;
       v.root.visible = vis;
       if (vis) v.update(w, fxDt, this);
     }
@@ -2060,7 +2215,7 @@ export class BodyLayer {
   owns(o) {
     for (let p = o; p; p = p.parent) {
       if (p === this.glow.mesh || (this.sun && p === this.sun.root) || (this.belt && p === this.belt.g)) return true;
-      if (p.name && p.name.startsWith('planet:')) return true;
+      if (p.name && (p.name.startsWith('planet:') || p.name.startsWith('wild:'))) return true;
       if (this.rocks && this.rocks.shapes.includes(p)) return true;
     }
     return false;
@@ -2070,6 +2225,8 @@ export class BodyLayer {
     this.dead = true;
     for (const v of this.planets.values()) { this.parent.remove(v.root); v.dispose(); }
     this.planets.clear(); this.list = [];
+    for (const v of this.wilds.values()) { this.parent.remove(v.root); v.dispose(); }
+    this.wilds.clear(); this.wildList = [];
     if (this.sun) { this.parent.remove(this.sun.root); this.sun.dispose(); this.sun = null; }
     if (this.rocks) { this.rocks.dispose(); this.rocks = null; }
     if (this.belt) { this.belt.dispose(); this.belt = null; }

@@ -57,6 +57,9 @@ export const JOB = {
   eng: 'Move power, fix things, point the shields.',
 };
 const YOU = { helm: 'You fly the ship.', weapons: 'You aim and fire.', eng: 'You run power, shields and repairs.' };
+// The same in 3D mode (crew.fp), where the pilot sits in the cockpit and the gunner has the other window.
+const JOB3 = { ...JOB, helm: 'Fly from the cockpit. Turn, thrust, brake, warp and hail planets.', weapons: 'Look through the gun sight. Shoot the part you want to break.' };
+const YOU3 = { ...YOU, helm: 'You sit in the cockpit: left window.', weapons: 'You look through the gun sight: right window.' };
 const TXT = {
   yours: 'That one is already yours. Pick a different station to trade for it.',
   last: 'Somebody has to fly this thing!',
@@ -494,7 +497,7 @@ function tokenRect(g, role, compact, out) {
 function benchRect(g, i, out) { out.x = g.cx - 470 + i * 320; out.y = g.benchY; out.w = 300; out.h = 76; return out; }
 const _r = { x: 0, y: 0, w: 0, h: 0 }, _r2 = { x: 0, y: 0, w: 0, h: 0 };
 
-function stationCard(kit, role, R, compact, t, shake) {
+function stationCard(kit, role, R, compact, t, shake, fp = false) {
   const c = kit.ctx, col = ROLE_COLOR[role], rgb = ROLE_RGB[role];
   const x = R.x + shake, y = R.y, w = R.w, h = R.h;
   c.save();
@@ -514,7 +517,7 @@ function stationCard(kit, role, R, compact, t, shake) {
   c.beginPath(); c.arc(x + 16 + is / 2, y + 16 + is / 2, is * 0.62, 0, Math.PI * 2); c.fillStyle = rgba(rgb, 0.14); c.fill();
   kit.icon(ROLE_ICON[role], x + 16 + is / 2, y + 16 + is / 2, is, col, { lw: 1.7 });
   kit.text(ROLE_NAME[role], x + (compact ? 68 : 76), y + (compact ? 36 : 40) + 0.5, compact ? 20 : 24, col, 'left', 700);
-  kit.wrap(JOB[role], x + 16, y + (compact ? 72 : 84), w - 32, compact ? 14 : 15, COL.label, 'left', 1.2, 600, 2);
+  kit.wrap((fp ? JOB3 : JOB)[role], x + 16, y + (compact ? 72 : 84), w - 32, compact ? 14 : 15, COL.label, 'left', 1.2, 600, 2);
 }
 
 // The owner token: a pill in the seat colour with the seat tag and HAS IT (an empty seat: a dashed OPEN token).
@@ -689,7 +692,7 @@ export function draw(node, ctx, frame = NOFR) {
     const role = STATIONS[k];
     cardRect(g, role, _r);
     const shake = st.deny.role === role && t - st.deny.t < 0.3 ? Math.sin((t - st.deny.t) * 70) * 4 * (1 - (t - st.deny.t) / 0.3) : 0;
-    stationCard(kit, role, _r, false, t, shake);
+    stationCard(kit, role, _r, false, t, shake, crew.fp);
     cardRect(g, role, _r);
     cursorFrames(kit, node, _r, 0, k, t, 'top');
     // prompt lines from y 188, one per cursor on this card
@@ -735,7 +738,7 @@ export function roleCards(crew, players, o = {}) {
     const type = devType(p && p.device), roles = p ? p.roles : STATIONS.slice();
     cards.push({ role, seat, type, verbs: stationVerbs(type, roles, role, o.tech || null) });
   }
-  return { t: 0, dur: o.dur ?? 2.5, launch: !!o.launch, cards };
+  return { t: 0, dur: o.dur ?? 2.5, launch: !!o.launch, fp: !!crew.fp, cards };
 }
 export function tickRoleCards(rc, dt) {
   if (!rc) return 0;
@@ -776,7 +779,7 @@ export function drawRoleCards(rc, ctx, frame = NOFR) {
     kit.icon(ROLE_ICON[cd.role], x + 26, y + 46, 24, col, { lw: 1.7 });
     kit.text(ROLE_NAME[cd.role], x + 46, y + 46.5, 24, col, 'left', 700);
     // line 3
-    kit.text(kit.fit(YOU[cd.role], w - 28, 15, 600), x + 14, y + 74.5, 15, '#ffffff', 'left', 600);
+    kit.text(kit.fit((rc.fp ? YOU3 : YOU)[cd.role], w - 28, 15, 600), x + 14, y + 74.5, 15, '#ffffff', 'left', 600);
     // line 4: the first three verbs, as many as fit
     let vx = x + 14;
     const right = x + w - 12;

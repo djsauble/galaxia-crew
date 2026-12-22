@@ -193,16 +193,23 @@ export function techConfirmNode(w, planet, line) {
   });
 }
 
+// Fits an item at a mark on the ship being flown, full and ready, and tells everyone: a purchase, or a part found on a
+// wild world (wilds.js). paid: what the line has cost so far (a refit pays a share of it back).
+export function grantTech(w, line, id, mk, paid) {
+  const c = w.c, F = TX.MENU.fitted, item = TECH[id].name;
+  recOf(c).tech[line] = { id, mk, paid };
+  if (mk === 1 && TECH[id].usesOrdnance) c.ordnance = Math.max(c.ordnance, ordnanceCap(clsOf(c))); // a free first rack
+  refitPlayerShip(w);
+  emit(w, { type: 'install', line, id, mk });
+  say(w, mk === 1 ? fill(F[line], { item }) : fill(F.up, { item, mk: roman(mk) }), 'good');
+}
+
 function buyTech(w, pl, line) {
   const c = w.c, cell = techCell(c, pl, line, pl.faction);
   if (!buyable(cell)) { deny(w); w.dialog = techNode(w, pl); return; }
   if (!pay(w, cell.price)) { w.dialog = techNode(w, pl); return; }
-  const r = recOf(c), old = r.tech[line], mk = cell.nextMk, F = TX.MENU.fitted;
-  r.tech[line] = { id: cell.id, mk, paid: (old && old.id === cell.id ? old.paid || 0 : 0) + cell.price };
-  if (mk === 1 && TECH[cell.id].usesOrdnance) c.ordnance = Math.max(c.ordnance, ordnanceCap(clsOf(c))); // a free first rack
-  refitPlayerShip(w);
-  emit(w, { type: 'install', line, id: cell.id, mk });
-  say(w, mk === 1 ? fill(F[line], { item: cell.name }) : fill(F.up, { item: cell.name, mk: roman(mk) }), 'good');
+  const old = recOf(c).tech[line];
+  grantTech(w, line, cell.id, cell.nextMk, (old && old.id === cell.id ? old.paid || 0 : 0) + cell.price);
   w.dialog = techNode(w, pl);
 }
 

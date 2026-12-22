@@ -185,16 +185,17 @@ function text(w, m, st, h, x, active) {
   const stopped = st.obj === 'disable' && o.mark && o.mark.disabled;
   const wardName = ward ? ward.name : '';
   const key = x.key;
-  if (!key || key.stage !== m.stage || key.active !== active || key.ward !== wardName || key.part !== h.part || key.stopped !== stopped || key.tpl !== m.tpl || key.uid !== m.uid) {
+  if (!key || key.stage !== m.stage || key.active !== active || key.ward !== wardName || key.part !== h.part || key.stopped !== stopped || key.tpl !== m.tpl || key.uid !== m.uid || key.fp !== !!w.fp) {
     const live = { ward: wardName || 'convoy', PART: partText(h.part), SYS: String(p.sys || 'radar').toUpperCase(), min: p.min ?? 2 };
-    x.text = fillText(w, m, st.hud || '', live);
+    const in3 = w.fp && st.in3 ? st.in3 : EMPTY; // the stage's own words for 3D mode
+    x.text = fillText(w, m, in3.hud || st.hud || '', live);
     const row = active ? ROW[st.obj] || ROW.goto : ROW.pending, adv = (active && st.advice) || EMPTY;
     const def = row.advice;
-    x.adv[0] = adv.helm ?? (touch ? TOUCH_HELM : def[0]);
+    x.adv[0] = (active && in3.advice && in3.advice.helm) || (adv.helm ?? (touch ? TOUCH_HELM : def[0]));
     x.adv[1] = adv.weapons ?? (stopped ? STOPPED_WEAPONS : def[1]);
     x.adv[2] = adv.eng ?? def[2];
     for (let i = 0; i < 3; i++) if (x.adv[i]) x.adv[i] = fillText(w, m, x.adv[i], live);
-    x.key = { stage: m.stage, active, ward: wardName, part: h.part, stopped, tpl: m.tpl, uid: m.uid };
+    x.key = { stage: m.stage, active, ward: wardName, part: h.part, stopped, tpl: m.tpl, uid: m.uid, fp: !!w.fp };
   }
   // missions.js may have filled the sentence already (with a template's war variant): that one stands
   if (!h.text || h.text === x.lastText) h.text = x.text;

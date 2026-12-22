@@ -40,6 +40,11 @@
 // per entity). Measured on a busy fight (120 shots, 30 rockets, 20 bubbles, beams, a well, a flame, 12 kegs and mines):
 // about 0.3 KB a frame here, plus about 0.9 KB that Particles.emit boxes for the spawns (pools.js). Events may
 // allocate (they are per shot or moment).
+// 3D mode (fx.fp, 91): every entry is drawn at its own height. A drawer sets pools.js' FPX[0] so that the classic heights
+// below (3 for a bolt, 5 for a rocket) become the entry's z, and FPX[1] = KEEP, which put(Q) stamps on every quad: shots and
+// beams are never left out around the crew's own ship. Long quads carry a pitch in F[15]. Bolts have their own figure
+// (drawShot3): the crew's run from under the eye to the crosshair, enemy ones grow a red lamp that is never smaller than
+// about two degrees, so what is coming at the glass can be read. Flames are a round cone of puffs along f.pitch.
 // Reads from the sim (never writes): the lists of 90 3.4, w.ships (x, y, a, radius, team, alive, shCap, shFore,
 // shAft, ctl.fire, tech.gun, burnT), w.player, w.t.
 import * as THREE from '../../../vendor/three.module.min.js';
@@ -47,9 +52,9 @@ import { ToonLit, markRange } from '../light.js';
 import { FACTIONS } from '../../sim/data.js';
 import { TECH, techMk } from '../../sim/techdata.js';
 import { shipColors, modelIdFor } from '../shipdata.js';
-import { pstyle, qstyle, fxRand, fxRandN, FXR, fxRange, fxSign, hyp, bakeInked, GLYPH, SHAPE } from './pools.js';
+import { pstyle, qstyle, fxRand, fxRandN, FXR, fxRange, fxSign, hyp, bakeInked, GLYPH, SHAPE, FPX, KEEP } from './pools.js';
 import { DEFAULTS, PE } from './index.js';
-import { explode, RH, ribHead } from './world.js';
+import { explode, RH, ribHead, markH } from './world.js';
 
 const TAU = Math.PI * 2, PI = Math.PI;
 const C = (h) => new THREE.Color(h);
@@ -65,8 +70,8 @@ const BUB_LIFE = TECH.bubble.life, SCRAP_FULL = TECH.scrap.fullR;
 const W = C('#ffffff'), RED = C('#ff3b2e'), PLASMA = C('#59f0ff'), DIS = C('#ff4df0'), DIS_HALO = C('#8a2bff');
 const MOLTEN = C('#ffb46b'), DIS_CORE = C('#ffd6fb');
 const STORM_IN = C('#cfe8ff'), STORM_HALO = C('#8f7bff'), RUNE = C('#7dff8a'), STORM_H_IN = C('#ffc8c0'), STORM_H_HALO = C('#ff3b2e');
-const SCRAP_HOT = C('#ff8a3d'), SCRAP_WHITE = C('#fff3b0'), SCRAP_FLASH = C('#ffb347'), STEEL = C('#c3c9d6'), IRON = C('#5a5f6e');
-const SMOKE_C = C('#3a3c48'), TORP = C('#b56bff'), BLACK = C('#05040a'), PINK = C('#ff9fe0'), PINK_W = C('#ffd6f0');
+const SCRAP_HOT = C('#ff8a3d'), SCRAP_WHITE = C('#fff3b0'), SCRAP_FLASH = C('#ffb347'), STEEL = C('#c3c9d6'), STEEL_D = C('#a9b1c6'), IRON = C('#5a5f6e');
+const SMOKE_C = C('#3a3c48'), TORP = C('#b56bff'), BLACK = C('#05040a'), PINK = C('#ff9fe0'), PINK_W = C('#ffd6f0'), BUB_RIM = C('#9fe8ff');
 const FIRE_GOLD = C('#ffb02e'), FIRE_W = C('#ff8a2a'), FIRE_Y = C('#fff3a0'), EMERALD = C('#5dff7a'), WOOD = C('#8a5a2b'), WOOD_D = C('#6b4226');
 const GOLD = C('#ffd34d'), GOLD_HI = C('#fff0a0').multiplyScalar(1.5), IRON_B = C('#3a3c48'), LAMP_ON = C('#ff6a5a').multiplyScalar(1.6);
 const LAMP_OFF = C('#5a1814'), KEG_FLASH = C('#ff5a2a'), BUB_SOAK_P = C('#ff8a7a');
@@ -111,12 +116,13 @@ const Q_DUST = qstyle({ add: false, shape: 'glyph', param: 'puff', c: '#9a8a76',
 
 // ---------------------------------------------------------------- frame quads through one scratch array
 // F holds one quad in the FxQuads frame-buffer layout (x, height, z, rot, sx, sy, shape, param, r, g, b, a, flat,
-// minPx, seed, 0); put(Q) copies it in. The four setters are tiny so V8 inlines them (doubles stay unboxed).
+// minPx, seed, pitch); put(Q) copies it in (with the entry's height and KEEP in 3D mode: both 0 in the classic view). The four setters are tiny so V8 inlines them (doubles stay unboxed).
 const F = new Float64Array(16);
 function put(Q) {
   if (Q.nf >= Q.frameCap) { Q.skipped++; return; }
   const f = Q.fb, o = Q.nf * 16;
   for (let i = 0; i < 16; i++) f[o + i] = F[i];
+  f[o + 1] = F[1] + FPX[0]; f[o + 15] = F[15] + FPX[1];
   Q.nf++;
 }
 function qa(x, h, y, rot) { F[0] = x; F[1] = h; F[2] = y; F[3] = rot; }
@@ -124,7 +130,7 @@ function qb(sx, sy, shape, prm) { F[4] = sx; F[5] = sy; F[6] = shape; F[7] = prm
 function qc(c, a) { F[8] = c.r; F[9] = c.g; F[10] = c.b; F[11] = a; }
 function qd(flat, minPx, seed) { F[12] = flat; F[13] = minPx; F[14] = seed; F[15] = 0; }
 const S_GLOW = SHAPE.glow, S_RING = SHAPE.ring, S_STREAK = SHAPE.streak, S_BEAM = SHAPE.beam, S_WEDGE = SHAPE.wedge;
-const S_DISC = SHAPE.disc, S_DASH = SHAPE.dash, S_SWIRL = SHAPE.swirl, S_STAR = SHAPE.star4, S_GLYPH = SHAPE.glyph;
+const S_ARC = SHAPE.arc, S_DISC = SHAPE.disc, S_DASH = SHAPE.dash, S_SWIRL = SHAPE.swirl, S_STAR = SHAPE.star4, S_GLYPH = SHAPE.glyph;
 // The per-frame loops do not call the setters at all: once a function outgrows V8's inlining budget, a double handed to
 // a call (or returned from one) is boxed, so they write F[0..7] and F[11..14] themselves and only the colour object
 // crosses a call (fcol). Ribbon heads go through RH the same way (world.js ribHead), instance poses through IP, random
@@ -279,7 +285,7 @@ function bubbleMat(uTime) {
   });
 }
 
-const IP = new Float64Array(7);   // the next instance: x, height, y, heading, pitch, roll, scale (the drawers fill it)
+const IP = new Float64Array(8);   // the next instance: x, height, y, heading, pitch, roll, scale, climb of the nose (3D mode; put zeroes it)
 // An instanced mesh written from scratch every frame: begin(), put(...) per entity, end().
 class Inst {
   constructor(geo, mat, cap, extra = null, order = 0) {
@@ -302,7 +308,16 @@ class Inst {
     M[o] = (ct * cr + st * sp * sr) * s; M[o + 1] = cp * sr * s; M[o + 2] = (-st * cr + ct * sp * sr) * s; M[o + 3] = 0;
     M[o + 4] = (-ct * sr + st * sp * cr) * s; M[o + 5] = cp * cr * s; M[o + 6] = (st * sr + ct * sp * cr) * s; M[o + 7] = 0;
     M[o + 8] = st * cp * s; M[o + 9] = -sp * s; M[o + 10] = ct * cp * s; M[o + 11] = 0;
-    M[o + 12] = IP[0]; M[o + 13] = IP[1]; M[o + 14] = IP[2]; M[o + 15] = 1;
+    if (IP[7] !== 0) {   // Ry(-a) Rz(climb) Rx(pitch) Rz(roll)
+      const cc = Math.cos(IP[7]), sc = Math.sin(IP[7]);
+      for (let k = 0; k < 3; k++) {
+        const c0 = k === 0 ? cr : k === 1 ? -sr : 0, c1 = k === 0 ? cp * sr : k === 1 ? cp * cr : -sp, c2 = k === 0 ? sp * sr : k === 1 ? sp * cr : cp;
+        const x = c0 * cc - c1 * sc, y = c0 * sc + c1 * cc;
+        M[o + k * 4] = (ct * x + st * c2) * s; M[o + k * 4 + 1] = y * s; M[o + k * 4 + 2] = (-st * x + ct * c2) * s;
+      }
+      IP[7] = 0;
+    }
+    M[o + 12] = IP[0]; M[o + 13] = IP[1] + FPX[0]; M[o + 14] = IP[2]; M[o + 15] = 1;
     return i;
   }
   colA(i, c, k = 1) { const A = this.mesh.instanceColor.array; A[i * 3] = c.r * k; A[i * 3 + 1] = c.g * k; A[i * 3 + 2] = c.b * k; }
@@ -355,19 +370,20 @@ class Slots {
 // draw a wide halo streak and an inner streak (white core) per segment (Stormcaller: core 3, inner 7, halo 20 u);
 // plain ones (skitters, crawl arcs) draw one streak. Kept apart from the shared Lightning pool (20 bolts) so a busy
 // storm never starves explosions and reactor sparks.
-const ZF = 16, ZP = 13; // 0 x0 1 y0 2 x1 3 y1 4 h 5 life 6 max 7 width 8 alpha 9 jitter 10 reroll 11 segs 12 layered 13 palette 14 delay 15 -
+const ZF = 16, ZP = 13; // 0 x0 1 y0 2 x1 3 y1 4 h 5 life 6 max 7 width 8 alpha 9 jitter 10 reroll 11 segs 12 layered 13 palette 14 delay 15 h1 - h
 // palettes (the `hostile` argument): 0 the crew's storm, 1 a hostile storm (red rim), 2 fire (Wildfire's flame tongues)
 const Z_IN = [STORM_IN, STORM_H_IN, C('#fff3a0')], Z_HALO = [STORM_HALO, STORM_H_HALO, C('#ff5a1f')];
 class Zaps {
   constructor(cap) { this.cap = cap; this.n = 0; this.skipped = 0; this.d = new Float32Array(cap * ZF); this.off = new Float32Array(cap * ZP); }
-  add(x0, y0, x1, y1, h, life, width, alpha, jitter, segs, layered, hostile, delay = 0) {
+  // h1: the far end's height (3D mode; the same as h in the classic view)
+  add(x0, y0, x1, y1, h, life, width, alpha, jitter, segs, layered, hostile, delay = 0, h1 = h) {
     if (this.n >= this.cap) { this.skipped++; return; }
     const o = this.n++ * ZF, d = this.d;
-    d[o] = x0; d[o + 1] = y0; d[o + 2] = x1; d[o + 3] = y1; d[o + 4] = h; d[o + 5] = life; d[o + 6] = life; d[o + 7] = width;
-    d[o + 8] = alpha; d[o + 9] = jitter; d[o + 10] = 0; d[o + 11] = segs; d[o + 12] = layered; d[o + 13] = hostile; d[o + 14] = delay; d[o + 15] = 0;
+    d[o] = x0; d[o + 1] = y0; d[o + 2] = x1; d[o + 3] = y1; d[o + 4] = h + FPX[0]; d[o + 5] = life; d[o + 6] = life; d[o + 7] = width;
+    d[o + 8] = alpha; d[o + 9] = jitter; d[o + 10] = 0; d[o + 11] = segs; d[o + 12] = layered; d[o + 13] = hostile; d[o + 14] = delay; d[o + 15] = h1 - h;
   }
   update(dt, Q) {
-    const d = this.d, off = this.off;
+    const d = this.d, off = this.off, up = FPX[2] > 0 ? 0.8 : 0;   // up: the zigzag climbs and falls too (3D mode)
     let n = this.n;
     for (let i = 0; i < n; i++) {
       const o = i * ZF;
@@ -388,17 +404,21 @@ class Zaps {
       }
       const k = life / d[o + 6], a = d[o + 8] * Math.min(1, k * 2.5), wd = d[o + 7] * (0.6 + 0.4 * k), h = d[o + 4];
       const pal = d[o + 13] | 0, inC = Z_IN[pal] || STORM_IN, haloC = Z_HALO[pal] || STORM_HALO;
-      let ax = x0 + px * off[b], ay = y0 + py * off[b];
+      let ax = x0 + px * off[b], ay = y0 + py * off[b], ah = h;
       const lay = d[o + 12] > 0, hw = wd * (lay ? 3.2 : 2.4);
       F[6] = S_STREAK; F[12] = 1; F[14] = 0;
       for (let s = 1; s <= segs; s++) {
         const t = s / segs, bx = x0 + dx * t + px * off[b + s], by = y0 + dy * t + py * off[b + s];
-        const sl = hyp(bx - ax, by - ay);
+        const bh = h + d[o + 15] * t + up * off[b + segs - s];
+        let sl = hyp(bx - ax, by - ay);
         F[0] = (ax + bx) * 0.5; F[2] = (ay + by) * 0.5; F[3] = Math.atan2(by - ay, bx - ax);
-        F[1] = h; F[4] = sl + hw; F[5] = hw; F[7] = 0; fcol(haloC); F[11] = a * (lay ? 0.75 : 0.5); F[13] = lay ? 2 : 1.5; put(Q);
-        F[1] = h + 0.1; F[4] = sl + wd; F[5] = wd; F[7] = lay ? 0.42 : 0.45; fcol(inC); F[11] = a; F[13] = lay ? 1.5 : 1.2; put(Q);
-        ax = bx; ay = by;
+        if (up) { F[15] = Math.atan2(bh - ah, sl); sl = hyp(sl, bh - ah); } else F[15] = 0;
+        const mh = (ah + bh) * 0.5;
+        F[1] = mh; F[4] = sl + hw; F[5] = hw; F[7] = 0; fcol(haloC); F[11] = a * (lay ? 0.75 : 0.5); F[13] = lay ? 2 : 1.5; put(Q);
+        F[1] = mh + 0.1; F[4] = sl + wd; F[5] = wd; F[7] = lay ? 0.42 : 0.45; fcol(inC); F[11] = a; F[13] = lay ? 1.5 : 1.2; put(Q);
+        ax = bx; ay = by; ah = bh;
       }
+      F[15] = 0;
     }
     this.n = n;
   }
@@ -406,7 +426,8 @@ class Zaps {
 }
 
 // ---------------------------------------------------------------- spiral motes (the well's in-falling streaks)
-const SF = 8, SP = new Float64Array(3); // 0 cx 1 cy 2 ang 3 rad 4 R 5 life 6 dir 7 hostile; SP: the next add's well
+// In 3D mode they fall in an upright disc that faces the crew, like the swirl they belong to.
+const SF = 9, SP = new Float64Array(3); // 0 cx 1 cy 2 ang 3 rad 4 R 5 life 6 dir 7 hostile 8 height; SP: the next add's well
 class Spirals {
   constructor(cap) { this.cap = cap; this.n = 0; this.d = new Float32Array(cap * SF); }
   // a mote at the rim of the well SP = (cx, cy, R): dir +-1, hostile
@@ -414,9 +435,9 @@ class Spirals {
     if (this.n >= this.cap) return;
     const o = this.n++ * SF, d = this.d, R = SP[2];
     fxRandN(2);
-    d[o] = SP[0]; d[o + 1] = SP[1]; d[o + 2] = FXR[0] * TAU; d[o + 3] = R * (0.85 + 0.15 * FXR[1]); d[o + 4] = R; d[o + 5] = 2.2; d[o + 6] = dir; d[o + 7] = hostile ? 1 : 0;
+    d[o] = SP[0]; d[o + 1] = SP[1]; d[o + 2] = FXR[0] * TAU; d[o + 3] = R * (0.85 + 0.15 * FXR[1]); d[o + 4] = R; d[o + 5] = 2.2; d[o + 6] = dir; d[o + 7] = hostile ? 1 : 0; d[o + 8] = FPX[0];
   }
-  update(dt, Q) {
+  update(dt, Q, eye = null) {
     const d = this.d;
     let n = this.n;
     for (let i = 0; i < n; i++) {
@@ -429,7 +450,12 @@ class Spirals {
       // along the motion: mostly tangential, tipped inward as it falls; longer and whiter near the core
       const tang = a + (d[o + 6] > 0 ? R90 : -R90) + 0.35 * d[o + 6], vt = Math.abs(va) * r;
       F[0] = x; F[1] = 3; F[2] = y; F[3] = tang; F[4] = 6 + Math.min(40, (vt + vr) * 0.05); F[5] = 2.6; F[6] = S_STREAK; F[7] = 0.4;
-      fcol(d[o + 7] > 0 ? RED : f > 0.6 ? W : TORP); F[11] = Math.min(1, f * 3 + 0.15); F[12] = 1; F[13] = 1.2; F[14] = 0; put(Q);
+      if (eye) {
+        const dx = d[o] - eye.x, dy = d[o + 1] - eye.y, l = hyp(dx, dy) || 1, rx = -dy / l, ry = dx / l, ct = Math.cos(a), th = tang, ch = Math.cos(th);
+        F[0] = d[o] + rx * ct * r; F[1] = 3 + d[o + 8] + Math.sin(a) * r; F[2] = d[o + 1] + ry * ct * r;
+        F[3] = ch >= 0 ? Math.atan2(ry, rx) : Math.atan2(-ry, -rx); F[15] = Math.atan2(Math.sin(th), Math.abs(ch));
+      }
+      fcol(d[o + 7] > 0 ? RED : f > 0.6 ? W : TORP); F[11] = Math.min(1, f * 3 + 0.15); F[12] = 1; F[13] = 1.2; F[14] = 0; put(Q); F[15] = 0;
     }
     this.n = n;
   }
@@ -484,7 +510,7 @@ const _p = { x: 0, y: 0, z: 0 };
 // The muzzle of the barrel that fired, in three.js coordinates: the kit's anchor when the ship has a view, else the event.
 function muzzleOf(fx, ev, out) {
   const s = ev.ship, v = s && fx.view(s.id);
-  if (v && v.anchorWorld) { v.anchorWorld('muzzle', ev.barrel | 0, out); if (Number.isFinite(out.x)) return out; }
+  if (v && v.anchorWorld) { v.anchorWorld('muzzle', ev.barrel | 0, out); if (Number.isFinite(out.x)) { out.y -= FPX[0]; return out; } }
   out.x = ev.x; out.y = 4; out.z = ev.y;
   return out;
 }
@@ -532,10 +558,33 @@ function onShot(fx, ev) {
   }
   if (!fx.near(ev.x, ev.y)) return;
   const m = muzzleOf(fx, ev, _p), host = !crew && ev.ship && ev.ship.team !== 'P';
+  if (crew && fx.fp) { ownFlash(fx, m, a, wid, mk); return; }
   if (wid === 'bubble') bubbleMuzzle(fx, m.x, m.y, m.z, a, mk, crew);
   else if (wid === 'storm') stormMuzzle(fx, m.x, m.y, m.z, a, mk, host);
   else if (wid === 'scrap') scrapMuzzle(fx, m.x, m.y, m.z, a, mk, crew, host);
   else plasmaMuzzle(fx, m.x, m.y, m.z, a, mk, ev.ship, crew, host, !!(ev.ship && ev.ship.hull && ev.ship.hull.fanMounts));
+}
+// 3D mode: the crew look over their own barrel, so its clouds are left out and a small flash leaves with the shot, low in
+// the view and off the crosshair
+function ownFlash(fx, m, a, wid, mk) {
+  const s = fx.player, P = fx.w && fx.w.fp ? fx.w.fp.pitch : 0, L = 30, c = Math.cos(a) * Math.cos(P), sn = Math.sin(a) * Math.cos(P), up = Math.sin(P), Q = fx.qOver;
+  const x = m.x + c * L, h = m.y + up * L, y = m.z + sn * L, vx = s ? s.vx || 0 : 0, vy = s ? s.vy || 0 : 0, k = mks(mk), keep = FPX[1];
+  FPX[1] = KEEP;
+  const col = wid === 'disint' ? DIS : wid === 'storm' ? STORM_IN : wid === 'scrap' ? SCRAP_FLASH : wid === 'bubble' ? PINK : PLASMA;
+  if (wid === 'scrap') {
+    Q.setVel(fx.star(x, h, y, 26 * k, SCRAP_WHITE, 0.9, 0.1, 10, fxRand()), vx, 0, vy, 0);
+    for (let i = 0; i < 3; i++) fx.q(Q_SMOKE, m.x + c * (90 + i * 30), m.y + up * 90 - 4 + i * 3, m.z + sn * (90 + i * 30), 0.8, fxRand() * TAU, vx + c * 90 + fxSign() * 25, 12, vy + sn * 90 + fxSign() * 25);
+    for (let i = 0; i < 12; i++) { const t = a + fxSign() * 0.16, e = P + fxSign() * 0.16, sp = fxRange(380, 700); fx.p(P_SCRAP, x + c * 60, h + up * 60, y + sn * 60, vx + Math.cos(t) * sp, Math.sin(e) * sp, vy + Math.sin(t) * sp, 1.2); }
+  } else if (wid === 'storm') {
+    Q.setVel(fx.glyphQ(GLYPH.rune1 + ((fxRand() * 4) | 0), x + c * 30, h + up * 30, y + sn * 30, 4, RUNE, 0.8, 0.2, true, 0, 0, 7, 1), vx, 0, vy, 0);
+    Q.setVel(fx.star(x, h, y, 11 * k, col, 0.9, 0.08, 14, fxRand()), vx, 0, vy, 0);
+  } else if (wid === 'bubble') {
+    for (let i = 0; i < 4; i++) fx.p(P_BUBTRAIL, x + c * 60 + fxSign() * 8, h + up * 60 + fxSign() * 6, y + sn * 60 + fxSign() * 8, vx + c * 120 + fxSign() * 40, fxSign() * 30, vy + sn * 120 + fxSign() * 40, 1);
+  } else {
+    Q.setVel(fx.star(x, h, y, 12 * k, col, 0.9, 0.06, 14, fxRand()), vx, 0, vy, 0);
+    Q.setVel(fx.glow(x, h, y, 9 * k, col, 0.6, 0.07, 1.3), vx, 0, vy, 0);
+  }
+  FPX[1] = keep;
 }
 function boltColour(ship, crew) { return crew || !ship ? PLASMA : FCOL[ship.faction] || PLASMA; }
 function plasmaMuzzle(fx, x, h, y, a, mk, ship, crew, host, fan) {
@@ -568,7 +617,8 @@ function scrapMuzzle(fx, x, h, y, a, mk, crew, host) {
 // ---- bolts and pellets (w.shots)
 function drawShots(fx, w, L) {
   const W2 = wpn(fx), Q = fx.qOver, D = W2.demo.shots;
-  if (L) for (let i = 0; i < L.length; i++) drawShot(fx, Q, L[i]);
+  if (L && fx.fp) { FPX[1] = KEEP; for (let i = 0; i < L.length; i++) drawShot3(fx, Q, L[i]); FPX[0] = FPX[1] = 0; }
+  else if (L) for (let i = 0; i < L.length; i++) drawShot(fx, Q, L[i]);
   for (let i = 0; i < D.length; i++) drawShot(fx, Q, D[i]);
   W2.drawn.shots = fx.frame;
 }
@@ -589,6 +639,32 @@ function drawShot(fx, Q, b) {
     F[1] = 3.1; F[4] = 28 * k; F[5] = 7 * k; F[7] = 0.15; fcol(c); F[13] = 1.5; put(Q);
   } else { F[1] = 3; F[4] = 32 * k; F[5] = 11 * k; F[7] = 0.4; F[11] = 1; F[13] = 1.5; put(Q); }
 }
+// A bolt in 3D mode. Each streak is an axial billboard along the flight; a hostile one also carries a red lamp that keeps a
+// minimum size in the view and swells as it comes, and pulses faster the nearer it is.
+function drawShot3(fx, Q, b) {
+  if (!fx.near(b.x, b.y)) return;
+  const host = hostileOf(b), z = b.z || 0, vz = b.vz || 0, sp = hyp(b.vx, b.vy) || 1, pitch = Math.atan2(vz, sp);
+  FPX[0] = z - 3;
+  if (b.kind === 'pellet') { drawPellet(fx, Q, b, host); return; }
+  const v3 = hyp(sp, vz), ux = b.vx / v3, uy = b.vy / v3, uz = vz / v3, k = mks(b.mk);
+  const c = b.player || !b.faction ? PLASMA : FCOL[b.faction] || PLASMA;
+  F[3] = Math.atan2(b.vy, b.vx); F[6] = S_STREAK; F[12] = 1; F[14] = 0; F[15] = pitch; fcol(host ? RED : c);
+  // the comet tail, the soft envelope, then the capsule
+  F[0] = b.x - ux * 34 * k; F[1] = 3 - uz * 34 * k; F[2] = b.y - uy * 34 * k; F[4] = 84 * k; F[5] = 9 * k; F[7] = 0; F[11] = 0.55; F[13] = 1.2; put(Q);
+  F[0] = b.x - ux * 4 * k; F[1] = 3 - uz * 4 * k; F[2] = b.y - uy * 4 * k; F[4] = 54 * k; F[5] = 24 * k; F[11] = host ? 0.5 : 0.45; F[13] = 0; put(Q);
+  F[0] = b.x; F[1] = 3; F[2] = b.y;
+  if (!host) { F[4] = 34 * k; F[5] = 11 * k; F[7] = 0.4; F[11] = 1; F[13] = 2; put(Q); F[15] = 0; return; }
+  F[4] = 38 * k; F[5] = 14 * k; F[11] = 0.9; F[13] = 2.5; put(Q);
+  F[4] = 30 * k; F[5] = 7 * k; F[7] = 0.15; fcol(c); F[11] = 1; F[13] = 2; put(Q);
+  F[15] = 0;
+  const p = fx.player;
+  if (!p) return;
+  const dx = p.x - b.x, dy = p.y - b.y, d = hyp(dx, dy) || 1, at = (dx * b.vx + dy * b.vy) / (d * sp);   // at: 1 = straight at the crew
+  if (at < 0.5) return;
+  const near = clamp(1 - d / 700, 0, 1), beat = 0.8 + 0.2 * Math.sin(fx.time * (14 + 30 * near) + b.vx);
+  F[3] = 0; F[4] = F[5] = Math.max(20 * k, 0.036 * d) * (1 + 0.5 * near) * beat; F[6] = S_GLOW; F[7] = 0; fcol(RED); F[11] = 0.75 * at; F[12] = 0; F[13] = 0; put(Q);
+  F[4] = F[5] = Math.max(12 * k, 0.03 * d) * (1 + 0.8 * near); F[6] = S_STAR; F[7] = 9; fcol(c); F[11] = 0.8 * at; put(Q);
+}
 // a spinning junk glyph with a hot glow and a tracer that cool with distance flown (the sim's falloff)
 function drawPellet(fx, Q, b, host) {
   const sp = hyp(b.vx, b.vy) || 1, ux = b.vx / sp, uy = b.vy / sp, a = Math.atan2(uy, ux);
@@ -596,17 +672,19 @@ function drawPellet(fx, Q, b, host) {
   const fall = flown <= SCRAP_FULL ? 1 : clamp(1 - (flown - SCRAP_FULL) / Math.max(1, range - SCRAP_FULL), 0, 1);
   const seed = Math.abs(Math.sin(b.mx * 12.9898 + b.my * 78.233 + a * 37.719) * 43758.545) % 1;
   const rot = seed * 6.3 + (flown / 780) * (12 + 8 * seed) * (seed > 0.5 ? 1 : -1);
-  const white = hot && flown < SCRAP_FULL, gc = host ? RED : white ? SCRAP_WHITE : SCRAP_HOT;
+  const white = hot && flown < SCRAP_FULL, gc = host ? RED : white && !fx.fp ? SCRAP_WHITE : SCRAP_HOT;
   // the junk keeps at least 8 px on screen, so the cutlery and the cone still read at the camera's floor (ppu 0.5)
-  const gs = Math.max(1, 8 / (11 * (fx.ppx || 1)));
+  let gs = Math.max(1, 8 / (11 * (fx.ppx || 1)));
+  if (fx.fp && fx.player) { const px = b.x - fx.player.x, py = b.y - fx.player.y; gs = Math.min(1.1, (host ? 0.16 : 0.075) * hyp(px, py) / 11 + 0.1); }   // 3D: never big against the glass
   F[14] = 0;
   if (fall > 0.02) {
-    F[0] = b.x - ux * 12; F[1] = 3; F[2] = b.y - uy * 12; F[3] = a; F[4] = (18 + 6 * fall) * gs; F[5] = 3.4 * gs; F[6] = S_STREAK; F[7] = 0.3;
-    fcol(gc); F[11] = 0.75 * fall; F[12] = 1; F[13] = 1.2; put(Q);
+    F[0] = b.x - ux * 12; F[1] = 3; F[2] = b.y - uy * 12; F[3] = a; F[4] = (18 + 6 * fall) * gs * (fx.fp ? 1.6 : 1); F[5] = 3.4 * gs; F[6] = S_STREAK; F[7] = 0.3;
+    F[15] = b.vz ? Math.atan2(b.vz, sp) : 0;
+    fcol(gc); F[11] = 0.75 * fall; F[12] = 1; F[13] = 1.2; put(Q); F[15] = 0;
     F[0] = b.x - ux * 4; F[2] = b.y - uy * 4; F[3] = 0; F[4] = F[5] = (white ? 16 : 12) * (0.6 + 0.4 * fall) * gs; F[6] = S_GLOW; F[7] = 0;
-    F[11] = 0.85 * fall; F[12] = 0; F[13] = 0; put(Q);
+    F[11] = (fx.fp && !host ? 0.35 : 0.85) * fall; F[12] = 0; F[13] = 0; put(Q);
   }
-  F[0] = b.x; F[1] = 3.5; F[2] = b.y; F[3] = rot; F[4] = F[5] = 11 * gs; F[6] = S_GLYPH; F[7] = JUNK[(seed * 4) | 0]; fcol(STEEL); F[11] = 0.95; F[12] = 0; F[13] = 0; put(Q);
+  F[0] = b.x; F[1] = 3.5; F[2] = b.y; F[3] = rot; F[4] = F[5] = 11 * gs; F[6] = S_GLYPH; F[7] = JUNK[(seed * 4) | 0]; fcol(fx.fp ? STEEL_D : STEEL); F[11] = 0.95; F[12] = 0; F[13] = 0; put(fx.fp ? fx.qAlpha : Q);   // 3D: solid junk, or a cone of it adds up to white
   if (hot && flown < SCRAP_FULL) {
     fxRandN(3);
     if (FXR[0] < fx.dtNow / 0.03) {
@@ -620,6 +698,7 @@ function drawPellet(fx, Q, b, host) {
 function beamToggle(fx, ev) {
   const s = ev.ship, crew = !!ev.player;
   const st = s ? shipState(fx, s) : wpn(fx).demoShip;
+  if (crew && fx.fp) { st.beamStart = ev.on ? fx.time : -1; if (ev.on) ownFlash(fx, muzzleOf(fx, ev, _p), ev.a || 0, 'disint', ev.mk | 0 || 1); return; }
   if (ev.on) {
     st.beamStart = fx.time;
     if (fx.near(ev.x, ev.y)) { const m = muzzleOf(fx, ev, _p); fx.glow(m.x, m.y + 1, m.z, 26 * mks(ev.mk), DIS, 1, 0.12, 1.4); fx.burst(P_MAG, crew ? 6 : 4, m.x, m.y, m.z, 160, 0.3, ev.a || 0, 0.5); }
@@ -634,7 +713,8 @@ function beamOwner(fx, b) {
 }
 function drawBeams(fx, w, L) {
   const W2 = wpn(fx), n = L ? L.n | 0 : 0, D = W2.demo.beams;
-  for (let i = 0; i < n; i++) drawBeam(fx, w, L[i], i, null);
+  if (fx.fp) { FPX[1] = KEEP; for (let i = 0; i < n; i++) drawBeam3(fx, w, L[i], i); FPX[0] = FPX[1] = 0; }
+  else for (let i = 0; i < n; i++) drawBeam(fx, w, L[i], i, null);
   for (let i = 0; i < D.length; i++) drawBeam(fx, w, D[i], i + 7, D[i].st);
   W2.drawn.beams = fx.frame;
 }
@@ -664,6 +744,34 @@ function drawBeam(fx, w, b, i, demoSt) {
   beamImpact(fx, w, b, st, owner, demoSt);
 }
 const _bc = new THREE.Color();
+// The ray in 3D mode: the same layers along the true line from (x1, y1, z1) to (x2, y2, z2). The crew's own starts under the
+// eye, so its lens glow is left out and its layers thin toward the glass (the shader's width cap).
+function drawBeam3(fx, w, b, i) {
+  const dx = b.x2 - b.x1, dy = b.y2 - b.y1, flat = hyp(dx, dy), z1 = b.z1 || 0, z2 = b.z2 || 0, len = hyp(flat, z2 - z1);
+  if (len < 1 || (!fx.near(b.x1, b.y1) && !fx.near(b.x2, b.y2))) return;
+  const owner = beamOwner(fx, b), st = owner ? shipState(fx, owner) : wpn(fx).demoShip, own = !!b.player;
+  const t = fx.time, heat = b.heat || 0, grow = st.beamStart < 0 ? 1 : clamp((t - st.beamStart) / 0.12, 0.05, 1);
+  const seg = b.seg ? 0.6 : 1, k = mks(b.mk) * seg * grow, wob = 1 + 0.15 * Math.sin(t * 188 + i * 1.7), host = hostileOf(b), Q = fx.qOver;
+  const hm = owner && owner.hull ? (owner.hull.fanMounts ? 3 : owner.hull.gunMounts ? owner.hull.gunMounts.length : 1) : 1;
+  const bright = seg * (hm > 1 ? 0.62 : 1), bodyW = 15 * k * (1 + 0.6 * heat) * wob, hk = heat * 0.3;
+  _bc.r = DIS.r + (W.r - DIS.r) * hk; _bc.g = DIS.g + (W.g - DIS.g) * hk; _bc.b = DIS.b + (W.b - DIS.b) * hk;
+  FPX[0] = (z1 + z2) * 0.5;
+  F[0] = (b.x1 + b.x2) * 0.5; F[1] = 0; F[2] = (b.y1 + b.y2) * 0.5; F[3] = Math.atan2(dy, dx); F[12] = 1; F[15] = Math.atan2(z2 - z1, flat);
+  F[4] = len + bodyW; F[5] = bodyW * 1.9; F[6] = S_STREAK; F[7] = 0; fcol(host ? RED : DIS_HALO); F[11] = 0.5 * bright; F[13] = 3; F[14] = 0; put(Q);
+  F[4] = len; F[5] = bodyW; F[6] = S_BEAM; F[7] = 900; fcol(_bc); F[11] = 0.85 * bright; F[13] = 2.5; F[14] = 2.05 + (i % 7) * 0.1; put(Q);
+  F[5] = (2 + 2.5 * heat) * k * wob; F[6] = S_STREAK; F[7] = 0.7; fcol(W); F[11] = 0.6 * bright; F[13] = 1.2; F[14] = 0; put(Q);
+  F[12] = 0; F[13] = 0; F[15] = 0; F[3] = 0; F[6] = S_GLOW; F[7] = 0;
+  if (!own || b.seg) {
+    FPX[0] = z1; F[0] = b.x1; F[2] = b.y1; F[4] = F[5] = 22 * k * (0.8 + 0.25 * Math.sin(t * 75.4)); fcol(DIS); F[11] = 0.9 * seg; put(Q);
+    if (host) { F[4] = F[5] = Math.max(16, 0.03 * hyp(b.x1 - fx.focusX, b.y1 - fx.focusY)); F[6] = S_STAR; F[7] = 9; F[11] = 0.8; put(Q); F[6] = S_GLOW; F[7] = 0; }
+  }
+  FPX[0] = z2;
+  if (b.hit && (b.barrel | 0) === 0) { F[0] = b.x2; F[2] = b.y2; F[4] = F[5] = (24 + 12 * heat) * mks(b.mk) * seg * (0.9 + 0.1 * wob); fcol(DIS); F[11] = 0.7; put(Q); }
+  if (!b.hit || (b.barrel | 0) !== 0 || st.frame === fx.frame * 2 + (b.seg ? 1 : 0)) return;
+  st.frame = fx.frame * 2 + (b.seg ? 1 : 0);
+  FPX[0] = z2 - 5;   // beamImpact's heights are about 5
+  beamImpact(fx, w, b, st, owner, null);
+}
 // per beam per frame: no double crosses a call (the angle and heat are read from the beam), particles go through PE / FXR
 function beamImpact(fx, w, b, st, owner, demo) {
   const dt = fx.dtNow, x = b.x2, y = b.y2, crew = !!b.player, S = fx.screen, heat = b.heat || 0, a = Math.atan2(y - b.y1, x - b.x1);
@@ -696,7 +804,8 @@ function beamImpact(fx, w, b, st, owner, demo) {
   // melting: molten droplets, flecks in the target's own hull colours peeling up, a scar that cools to soot
   targetColours(st, tgt);
   const m = 1 + heat;
-  fx.glow(x, 5, y, 30 * (1 + 0.5 * heat), W, 0.7, 0.05, 1);
+  if (fx.fp) fx.glow(x, 5, y, 18 * (1 + 0.5 * heat), DIS_CORE, 0.35, 0.04, 1);
+  else fx.glow(x, 5, y, 30 * (1 + 0.5 * heat), W, 0.7, 0.05, 1);
   st.accM += 14 * m * dt;
   while (st.accM >= 1) {
     st.accM -= 1; fxRandN(5);
@@ -712,7 +821,7 @@ function beamImpact(fx, w, b, st, owner, demo) {
   if ((st.scar -= dt) <= 0 && tgt.id >= 0) {
     st.scar = 0.45;
     const c = Math.cos(tgt.a || 0), sn = Math.sin(tgt.a || 0), ddx = x - tgt.x, ddy = y - tgt.y;
-    fx.decals.add(tgt.id, c * ddx + sn * ddy, -sn * ddx + c * ddy, (tgt.radius || 20) * 0.45, a - (tgt.a || 0), 14 + 8 * heat, 1, 1.5);
+    fx.decals.add(tgt.id, c * ddx + sn * ddy, -sn * ddx + c * ddy, fx.fp ? markH(tgt) : (tgt.radius || 20) * 0.45, a - (tgt.a || 0), 14 + 8 * heat, 1, 1.5);
   }
 }
 function bubbleNear(fx, x, y) {
@@ -727,11 +836,30 @@ function bubbleNear(fx, x, y) {
 function drawBubbles(fx, w, L) {
   const W2 = wpn(fx), M = W2.bubbles, D = W2.demo.bubbles;
   M.begin();
-  if (L) for (let i = 0; i < L.length; i++) drawBubble(fx, W2, M, L[i]);
+  if (fx.fp) FPX[1] = KEEP;
+  if (L) for (let i = 0; i < L.length; i++) { if (fx.fp) FPX[0] = (L[i].z || 0) - 4; drawBubble(fx, W2, M, L[i]); }
+  FPX[0] = 0;
+  if (fx.fp && fx.player && (fx.player.bubStage | 0) >= 3) trapped(fx, w);
+  FPX[1] = 0;
   for (let i = 0; i < D.length; i++) drawBubble(fx, W2, M, D[i]);
   M.end();
   W2.sB.sweep(fx.frame, null);
   W2.drawn.bubbles = fx.frame;
+}
+// 3D mode, the crew shut in a bubble: its wall stands before each window, along the nose and along the gun
+function trapped(fx, w) {
+  const s = fx.player, G = w && w.fp, t = fx.time, k = 1 + 0.03 * Math.sin(t * 5.3);
+  for (let i = 0; i < 2; i++) {
+    const a = i && G ? G.yaw : s.a || 0, e = i && G ? G.pitch : 0, d = 64, sz = (i ? 46 : 74) * k;
+    if (i && (!G || Math.abs(wrapA(a - (s.a || 0))) < 0.35)) continue;
+    F[0] = s.x + Math.cos(a) * d; F[1] = 12 + Math.sin(e) * d; F[2] = s.y + Math.sin(a) * d; F[3] = 0.12 * Math.sin(t * 2.1 + i); F[12] = 0; F[13] = 0; F[14] = 0; F[15] = 0;
+    const Q = fx.qOver, sy = sz * (2 - k);
+    F[4] = sz; F[5] = sy; F[6] = S_RING; F[7] = 0.013; fcol(W); F[11] = 0.6; put(Q);
+    F[4] = sz * 0.965; F[5] = sy * 0.965; fcol(PINK); F[11] = 0.6; put(Q);
+    F[4] = sz * 1.03; F[5] = sy * 1.03; fcol(BUB_RIM); F[11] = 0.5; put(Q);
+    F[4] = sz * 0.86; F[5] = sy * 0.86; F[6] = S_ARC; F[7] = 0.12; F[3] = 2.35 + 0.1 * Math.sin(t * 1.7); fcol(W); F[11] = 1; put(Q);   // the shine, upper left
+    F[7] = 0.04; F[3] = -0.8; F[11] = 0.8; put(Q);
+  }
 }
 function drawBubble(fx, W2, M, b) {
   if (!fx.near(b.x, b.y)) return;
@@ -787,7 +915,7 @@ function foam(fx, s, x, y) {   // the pop leaves foam sliding over the dome
   const a0 = Math.atan2(y - s.y, x - s.x), R = domeR(s);
   for (let i = 0; i < 10; i++) {
     const a = a0 + fxSign() * 0.7, sp = fxRange(40, 110), side = fxRand() < 0.5 ? R90 : -R90;
-    fx.p(P_FOAM, s.x + Math.cos(a) * R, 6, s.y + Math.sin(a) * R, Math.cos(a + side) * sp, 6, Math.sin(a + side) * sp);
+    fx.p(P_FOAM, s.x + Math.cos(a) * R, fx.fp ? fxSign() * R * 0.4 : 6, s.y + Math.sin(a) * R, Math.cos(a + side) * sp, fx.fp ? fxSign() * sp : 6, Math.sin(a + side) * sp);
   }
 }
 function trouble(fx, x, y, hit) {   // Bubble Trouble: bubbles thrown out to 120 u, mini pops on every neighbour
@@ -798,7 +926,9 @@ function trouble(fx, x, y, hit) {   // Bubble Trouble: bubbles thrown out to 120
   for (let i = 0; i < L.length; i++) {
     const s = L[i];
     if (s === hit || s.alive === false || s.team === 'P' || hyp(s.x - x, s.y - y) - (s.radius || 20) > 120) continue;
+    const h = FPX[0]; if (fx.fp) FPX[0] = s.z || 0;
     fx.after(0.15, FN.miniPop, s.x, s.y, s.radius || 20);
+    FPX[0] = h;
   }
 }
 function bigPop(fx, s, crew) {   // a TRAPPED ship's big bubble finally bursts
@@ -817,6 +947,8 @@ function onChain(fx, ev) {
   const W2 = wpn(fx), Z = W2.zaps;
   if (!fx.near(P[0], P[1]) && !fx.near(P[2], P[3])) return;
   const hostile = crew ? 0 : hostileChain(fx, P) ? 1 : 0;
+  const H = fx.fp && ev.zs && ev.zs.length * 2 >= P.length ? ev.zs : null, H0 = FPX[0];   // 3D mode: a height per point
+  if (H) { chain3(fx, Z, P, H, n, mk, crew, hostile); FPX[0] = H0; return; }
   if (n === 0) {   // no target: the bolt runs along the aim line and splits into three forks
     const x1 = P[2], y1 = P[3], a = Math.atan2(y1 - P[1], x1 - P[0]);
     Z.add(P[0], P[1], x1, y1, 4, 0.18, 7, 1, 0.12, 12, 1, hostile);
@@ -840,6 +972,29 @@ function onChain(fx, ev) {
   Z.add(lx0, ly0, lx1, ly1, 3.5, 0.25, 6, 0.5, 0.12, 10, 0, 1, (links - 1) * 0.05 + 0.15);
   if (crew && n >= 3) callout(fx, 'ZAP!', P[P.length - 2], P[P.length - 1], '#cfe8ff');
 }
+// The same strokes between points with heights. The first link leaves from the emitter under the eye.
+function chain3(fx, Z, P, H, n, mk, crew, hostile) {
+  const links = P.length / 2 - 1;
+  for (let i = 0; i < links; i++) {
+    const x0 = P[i * 2], y0 = P[i * 2 + 1], x1 = P[i * 2 + 2], y1 = P[i * 2 + 3], z0 = H[i], z1 = H[i + 1], delay = i * 0.05, w0 = 7.5 * Math.pow(0.8, i) * mks(mk);
+    FPX[0] = 0;
+    Z.add(x0, y0, x1, y1, z0, 0.18, i ? w0 : w0 * 0.75, 1, i ? 0.1 : 0.05, i ? 12 : 16, 1, hostile, delay, z1);
+    if (n && mk === 3 && i >= 3) Z.add(x0, y0, x1, y1, z0, 0.18, w0 * 0.8, 0.9, 0.2, 12, 1, hostile, delay + 0.01, z1);
+    for (let b = 0, nb = 2 + (fxRand() < 0.5 ? 1 : 0); b < nb; b++) {
+      const t = fxRange(0.35, 0.8), bx = x0 + (x1 - x0) * t, by = y0 + (y1 - y0) * t, bz = z0 + (z1 - z0) * t, ba = Math.atan2(y1 - y0, x1 - x0) + fxSign() * 1.1, bl = fxRange(30, 70);
+      Z.add(bx, by, bx + Math.cos(ba) * bl, by + Math.sin(ba) * bl, bz, 0.1, w0 * 0.5, 0.8, 0.3, 4, 0, hostile, delay, bz + fxSign() * bl);
+    }
+    if (!n) {   // no target: it splits into forks at the end of the reach
+      const a = Math.atan2(y1 - y0, x1 - x0);
+      for (let j = -1; j <= 1; j++) { const fa = a + j * 0.5 + fxSign() * 0.15, fl = fxRange(50, 90); Z.add(x1, y1, x1 + Math.cos(fa) * fl, y1 + Math.sin(fa) * fl, z1, 0.15, 4, 0.8, 0.25, 4, 0, hostile, 0.06, z1 + fxSign() * 50); }
+      FPX[0] = z1 - 4; fx.burst(P_ZAP, 5, x1, 4, y1, 120, 0.4);
+      return;
+    }
+    FPX[0] = z1 - 5;
+    fx.after(delay, FN.node, x1, y1, i, hostile, i === links - 1 && mk === 3 && n >= 2 ? 1 : 0);
+  }
+  if (crew && n >= 3) callout(fx, 'ZAP!', P[P.length - 2], P[P.length - 1], '#cfe8ff');
+}
 // the chain event names no firer: the ship whose hull holds the muzzle point fired it (an AI on the crew's side is friendly)
 function hostileChain(fx, P) { const s = shipAt(fx.w, P[0], P[1], 1.8, -1); return s ? s.team !== 'P' : true; }
 // per victim: a node flash, a ring, 0.35 s of arcs skittering over the hull, sparks; Forked's thunderclap on the last
@@ -850,7 +1005,8 @@ function stormNode(fx, x, y, i, hostile, clap) {
   fx.burst(P_ZAP, 8, x, 5, y, 140, 0.5);
   for (let k = 0; k < 5; k++) {
     const a = fxRand() * TAU, d = r * fxRange(0.2, 0.75), l = fxRange(12, 20), b = a + fxSign() * 1.5, cx = x + Math.cos(a) * d, cy = y + Math.sin(a) * d;
-    W2.zaps.add(cx, cy, cx + Math.cos(b) * l, cy + Math.sin(b) * l, r * 0.5, fxRange(0.12, 0.35), 2.5, 0.9, 0.35, 4, 0, hostile, k * 0.06);
+    if (fx.fp) { const q = r * 0.5 * fxSign(); W2.zaps.add(cx, cy, cx + Math.cos(b) * l, cy + Math.sin(b) * l, 5 + q, fxRange(0.12, 0.35), 3, 0.9, 0.35, 4, 0, hostile, k * 0.06, 5 + q + fxSign() * l); }
+    else W2.zaps.add(cx, cy, cx + Math.cos(b) * l, cy + Math.sin(b) * l, r * 0.5, fxRange(0.12, 0.35), 2.5, 0.9, 0.35, 4, 0, hostile, k * 0.06);
   }
   if (s && arcCharge(s, x, y) > 0) fx.hex(x, 8, y, 44, STORM_IN, 0.9, 0.18);
   if (clap) { fx.ring(x, y, 0, 90, 0.2, hostile ? STORM_H_IN : STORM_IN, 0.9, 5, 0.03); fx.burst(P_ZAP, 12, x, 6, y, 220, 0.5); }
@@ -866,6 +1022,7 @@ function stormCrawl(fx, w, dt) {
     if (!g || g.id !== 'storm' || s.alive === false || !s.ctl || !s.ctl.fire || !fx.near(s.x, s.y)) continue;
     const v = fx.view(s.id), host = s.team !== 'P' ? 1 : 0, nb = Math.min(4, (s.hull && s.hull.gunMounts && s.hull.gunMounts.length) || 1);
     for (let b = 0; b < nb; b++) {
+      if (fx.fp && crewShip(fx, s)) continue;   // the crew's own emitter is under the glass
       const p = v && v.anchorWorld ? v.anchorWorld('muzzle', b, _p) : fx.anchor(s, 'gun', b, _p);
       const a = fxRand() * TAU, a2 = a + fxRange(1.2, 2.2);
       W2.zaps.add(p.x + Math.cos(a) * 9, p.z + Math.sin(a) * 9, p.x + Math.cos(a2) * 9, p.z + Math.sin(a2) * 9, p.y + 3, 0.1, 2.2, 0.9, 0.4, 4, 0, host);
@@ -879,7 +1036,7 @@ function scrapHit(fx, ev) {
   if (!s || s.id == null || !fx.near(ev.x, ev.y)) return;
   if (fxRand() < 0.25) {   // a bit of junk sticks in the hull for 2 s
     const c = Math.cos(s.a || 0), sn = Math.sin(s.a || 0), dx = ev.x - s.x, dy = ev.y - s.y;
-    fx.decals.add(s.id, c * dx + sn * dy, -sn * dx + c * dy, (s.radius || 20) * 0.5, fxRand() * TAU, 11, 2 + JUNK[(fxRand() * 4) | 0], 2, IRON);
+    fx.decals.add(s.id, c * dx + sn * dy, -sn * dx + c * dy, fx.fp ? markH(s) : (s.radius || 20) * 0.5, fxRand() * TAU, 11, 2 + JUNK[(fxRand() * 4) | 0], 2, IRON);
   }
   fx.burst(P_SCRAP, 3, ev.x, 5, ev.y, 120, 0.5);
 }
@@ -907,7 +1064,7 @@ function onHeavy(fx, ev) {
     if (T) for (let i = 0; i < T.length; i++) {
       const s = fx._ship(T[i]);
       if (!s || !fx.near(s.x, s.y)) continue;
-      const q = fx.qOver.add(S_GLYPH, s.x, (s.radius || 20) + 16, s.y, 4, 4, 18, 18, 0, (crew ? PINK : RED).r, (crew ? PINK : RED).g, (crew ? PINK : RED).b, 1, 0, 0.3 + i * 0.06, GLYPH.heart, 0, 0, 2, 1, false);
+      const q = fx.qOver.add(S_GLYPH, s.x, (s.radius || 20) + 16 + (fx.fp ? (s.z || 0) - FPX[0] : 0), s.y, 4, 4, fx.fp ? 34 : 18, fx.fp ? 34 : 18, 0, (crew ? PINK : RED).r, (crew ? PINK : RED).g, (crew ? PINK : RED).b, 1, 0, 0.3 + i * 0.06, GLYPH.heart, 0, 0, 2, 1, false);
       fx.qOver.setVel(q, s.vx || 0, 0, s.vy || 0, 0);
     }
     return;
@@ -920,11 +1077,18 @@ function onHeavy(fx, ev) {
 function drawRockets(fx, w, L) {
   const W2 = wpn(fx), M = W2.rockets, D = W2.demo.rockets;
   M.begin();
-  if (L) for (let i = 0; i < L.length; i++) drawRocket(fx, W2, M, L[i]);
+  if (fx.fp) FPX[1] = KEEP;
+  if (L) for (let i = 0; i < L.length; i++) { if (fx.fp) FPX[0] = (L[i].z || 0) - 5; drawRocket(fx, W2, M, L[i]); }
+  FPX[0] = FPX[1] = 0;
   for (let i = 0; i < D.length; i++) drawRocket(fx, W2, M, D[i]);
   M.end();
   W2.sR.sweep(fx.frame, W2._relR || (W2._relR = (i) => fx.ribbons.release(W2.sR.d[i * RK])));
   W2.drawn.rockets = fx.frame;
+}
+// 3D mode: what the crew fires leaves from under the glass, so a toy is drawn small there and grows as it goes
+function launchK(fx, e, d0, d1, k0) {
+  if (!e.player || !fx.player) return 1;
+  return clamp((hyp(fx.player.x - e.x, fx.player.y - e.y) - d0) / (d1 - d0), k0, 1);
 }
 function drawRocket(fx, W2, M, r) {
   const sl = W2.sR.get(r, fx.frame);
@@ -942,6 +1106,17 @@ function drawRocket(fx, W2, M, r) {
   const wig = (blind ? 6 : 3) * Math.sin(t * TAU * 9 + d[o + 3]);   // render-only wiggle, sideways
   const x = r.x - s * wig, y = r.y + c * wig;
   IP[0] = x; IP[1] = 5; IP[2] = y; IP[3] = a + Math.cos(t * TAU * 9 + d[o + 3]) * 0.25; IP[4] = t * 9 + d[o + 3]; IP[5] = 0; IP[6] = k;   // spins about its long axis
+  if (fx.fp) {   // bigger toys, nose along the climb (from the height it gained, eased)
+    const z = r.z || 0, ds = Math.max(1, (r.speed || 300) * dt);
+    if (W2.sR.fresh) d[o + 4] = z;
+    if (dt > 0) d[o + 5] += (Math.atan2(z - d[o + 4], ds) - d[o + 5]) * Math.min(1, dt * 12);
+    d[o + 4] = z; IP[7] = d[o + 5]; IP[6] = 1.5 * k;
+    IP[6] *= launchK(fx, r, 20, 190, 0.04);
+    if (host && fx.player) {   // a rocket coming for the crew wears a red lamp
+      const dd = hyp(fx.player.x - r.x, fx.player.y - r.y);
+      F[0] = x; F[1] = 5; F[2] = y; F[3] = 0; F[4] = F[5] = Math.max(22, 0.034 * dd) * (0.8 + 0.2 * Math.sin(t * 22 + d[o + 3])); F[6] = S_GLOW; F[7] = 0; fcol(RED); F[11] = 0.7; F[12] = 0; F[13] = 0; F[14] = 0; put(fx.qOver);
+    }
+  }
   const i = M.put();
   if (i >= 0) { M.colA(i, PASTEL[d[o + 1] | 0]); M.colB(i, host ? RED : W); }
   RH[0] = x - c * 6 * k; RH[1] = 4; RH[2] = y - s * 6 * k; ribHead(fx.ribbons, d[o] | 0);
@@ -989,7 +1164,9 @@ function onRocketPop(fx, ev) {
 function drawTorps(fx, w, L) {
   const W2 = wpn(fx), M = W2.torps, D = W2.demo.torps;
   M.begin();
-  if (L) for (let i = 0; i < L.length; i++) drawTorp(fx, W2, M, L[i]);
+  if (fx.fp) FPX[1] = KEEP;
+  if (L) for (let i = 0; i < L.length; i++) { if (fx.fp) FPX[0] = (L[i].z || 0) - 5; drawTorp(fx, W2, M, L[i]); }
+  FPX[0] = FPX[1] = 0;
   for (let i = 0; i < D.length; i++) drawTorp(fx, W2, M, D[i]);
   M.end();
   W2.sT.sweep(fx.frame, W2._relT || (W2._relT = (i) => fx.ribbons.release(W2.sT.d[i * TK])));
@@ -1001,7 +1178,7 @@ function drawTorp(fx, W2, M, e) {
   const d = W2.sT.d, o = sl * TK, host = hostileOf(e), t = fx.time, k = mks(e.mk);
   if (W2.sT.fresh) { d[o] = fx.ribbons.alloc(5, host ? RED : TORP, DIS_HALO, 0.8, 0.4, false); d[o + 1] = fxRand() * TAU; }
   if (!fx.near(e.x, e.y)) return;
-  IP[0] = e.x; IP[1] = 5; IP[2] = e.y; IP[3] = t * 2; IP[4] = 0; IP[5] = 0; IP[6] = k;
+  IP[0] = e.x; IP[1] = 5; IP[2] = e.y; IP[3] = t * 2; IP[4] = 0; IP[5] = 0; IP[6] = fx.fp ? k * launchK(fx, e, 0, 170, 0.15) : k;
   const i = M.put();
   if (i >= 0) M.colA(i, W);
   RH[0] = e.x; RH[1] = 3; RH[2] = e.y; ribHead(fx.ribbons, d[o] | 0);
@@ -1013,7 +1190,9 @@ function drawTorp(fx, W2, M, e) {
 }
 function drawWells(fx, w, L) {
   const W2 = wpn(fx), D = W2.demo.wells;
-  if (L) for (let i = 0; i < L.length; i++) drawWell(fx, W2, w, L[i]);
+  if (fx.fp) FPX[1] = KEEP;
+  if (L) for (let i = 0; i < L.length; i++) { if (fx.fp) FPX[0] = (L[i].z || 0) - 3; drawWell(fx, W2, w, L[i]); }
+  FPX[0] = FPX[1] = 0;
   for (let i = 0; i < D.length; i++) drawWell(fx, W2, w, D[i]);
   W2.sW.sweep(fx.frame, null);
   W2.drawn.wells = fx.frame;
@@ -1035,16 +1214,16 @@ function drawWell(fx, W2, w, e) {
   F[1] = 2; F[3] = d[o]; F[4] = F[5] = 1.8 * R * k; F[6] = S_SWIRL; F[7] = 0.6; fcol(col); F[11] = 0.35; put(Q);
   F[1] = 2.1; F[3] = d[o + 1]; F[4] = F[5] = 1.4 * R * k; F[7] = -0.45; fcol(host ? RED : DIS_HALO); put(Q);
   const ra = 0.14 * R * k * (1 + 0.04 * Math.sin(t * 9.3));
-  F[1] = 3; F[3] = 0; F[4] = F[5] = (2 * ra) / 0.85; F[6] = S_RING; F[7] = 0.12; fcol(col); F[11] = 0.9; F[13] = 2; put(Q);
-  F[1] = 3.1; F[4] = F[5] = (2 * ra * 0.97) / 0.85; F[7] = 0.05; fcol(W); F[13] = 1.5; put(Q);
-  F[1] = -6; F[3] = t * 0.5; F[4] = F[5] = (2 * R * k) / 0.85; F[6] = S_DASH; F[7] = 24; fcol(col); F[11] = 0.5; F[13] = 2.5; put(Qu);
+  F[1] = 3; F[3] = 0; F[4] = F[5] = (2 * ra) / 0.85; F[6] = S_RING; F[7] = fx.fp ? 0.09 : 0.12; fcol(col); F[11] = fx.fp ? 0.75 : 0.9; F[13] = 2; put(Q);
+  F[1] = 3.1; F[4] = F[5] = (2 * ra * 0.97) / 0.85; F[7] = fx.fp ? 0.015 : 0.05; fcol(W); if (fx.fp) F[11] = 0.6; F[13] = 1.5; put(Q);
+  F[1] = fx.fp ? 3 : -6; F[3] = t * 0.5; F[4] = F[5] = (2 * R * k) / 0.85; F[6] = S_DASH; F[7] = 24; fcol(col); F[11] = 0.5; F[13] = 2.5; put(Qu);
   const hz = 1 + 5 * prog;
   d[o + 6] += hz * dt;
-  F[1] = -6.5; F[3] = 0; F[4] = F[5] = (2 * B * k) / 0.85; F[6] = S_RING; F[7] = 0.012; F[11] = 0.15 + 0.35 * (Math.sin(d[o + 6] * TAU) > 0 ? 1 : 0.15); put(Qu);
+  F[1] = fx.fp ? 3 : -6.5; F[3] = 0; F[4] = F[5] = (2 * B * k) / 0.85; F[6] = S_RING; F[7] = 0.012; F[11] = 0.15 + 0.35 * (Math.sin(d[o + 6] * TAU) > 0 ? 1 : 0.15); put(Qu);
   // Event Horizon: a bright bead on the ring for every swallowed thing
   if ((e.mk | 0) === 3) {
     F[1] = 4; F[4] = F[5] = 10; F[6] = S_GLOW; F[7] = 0; fcol(W); F[11] = 1; F[12] = 0; F[13] = 0;
-    for (let j = 0, n = Math.min(10, e.eaten || 0); j < n; j++) { const a = t * 3 + (j * TAU) / 10; F[0] = e.x + Math.cos(a) * ra; F[2] = e.y + Math.sin(a) * ra; put(Q); }
+    for (let j = 0, n = Math.min(10, e.eaten || 0); j < n; j++) { const a = t * 3 + (j * TAU) / 10; F[0] = e.x + Math.cos(a) * ra; F[2] = e.y + Math.sin(a) * ra; if (fx.fp) F[1] = 3 + Math.sin(a * 2) * ra * 0.5; put(Q); }
   }
   // 60 streaks a second spiralling in from the rim
   d[o + 2] += 60 * dt * fx.quality;
@@ -1061,7 +1240,7 @@ function drawWell(fx, W2, w, e) {
     if (s.alive === false) continue;
     const dx = e.x - s.x, dy = e.y - s.y, dd = hyp(dx, dy);
     if (dd >= R || dd < 1) continue;
-    if (shed) { PE[0] = s.x; PE[1] = 5; PE[2] = s.y; PE[3] = (dx / dd) * 160; PE[4] = 4; PE[5] = (dy / dd) * 160; PE[6] = 0.8; fx.pe(P_VIOLET); }
+    if (shed) { const hz3 = fx.fp ? (s.z || 0) - FPX[0] : 5; PE[0] = s.x; PE[1] = hz3; PE[2] = s.y; PE[3] = (dx / dd) * 160; PE[4] = fx.fp ? (-hz3 / dd) * 160 : 4; PE[5] = (dy / dd) * 160; PE[6] = 0.8; fx.pe(P_VIOLET); }
     if (s === fx.player) fx.screen.shake(90 * dt, 2 + 6 * prog);
   }
 }
@@ -1103,7 +1282,11 @@ function onImplode(fx, ev) {
 // ---- Dragonfire (w.flames)
 function drawFlames(fx, w, L) {
   const W2 = wpn(fx), D = W2.demo.flames, n = (L ? L.length : 0) + D.length;
-  if (L) for (let i = 0; i < L.length; i++) drawFlame(fx, W2, w, L[i], n);
+  if (L) for (let i = 0; i < L.length; i++) {
+    if (!fx.fp) { drawFlame(fx, W2, w, L[i], n); continue; }
+    FPX[0] = (L[i].z || 0) - 5; FPX[1] = KEEP; drawFlame3(fx, W2, w, L[i], n);
+  }
+  FPX[0] = FPX[1] = 0;
   for (let i = 0; i < D.length; i++) drawFlame(fx, W2, w, D[i], n);
   W2.sF.sweep(fx.frame, null);
   W2.drawn.flames = fx.frame;
@@ -1150,6 +1333,80 @@ function drawFlame(fx, W2, w, f, nAlive) {
   NUM[0] = a; NUM[1] = half; NUM[2] = Lc;
   flameWash(fx, w, f, d, o);
 }
+// The cone in 3D mode: round, along (f.a, f.pitch). From outside it is a fan with a hot tongue, turned to the eye. The crew
+// look down the middle of their own, so theirs is a stream: puffs born well ahead of the glass, thinner and redder (additive
+// fire piles up to white), and two flickering tongues from the nozzle under the eye. The crosshair stays readable.
+const P_JET = pstyle({ c0: '#ffd27a', cm: '#ff7a1a', c1: '#d9300f', life: 0.62, lifeJ: 0.4, s0: 12, s1: 52, sizeJ: 0.6, drag: 1.4, a0: 0.5, a1: 0.12, low: true });
+const P_JET_G = pstyle({ c0: '#ffe07a', cm: '#ff8a1a', c1: '#3fd35a', life: 0.62, lifeJ: 0.4, s0: 12, s1: 44, sizeJ: 0.6, drag: 1.4, a0: 0.5, a1: 0.2, low: true });
+// The body of the fire: balls of flame running out along the cone, solid enough to have a colour (they are drawn with
+// alpha; light alone piles up to white), each with a brighter heart. A ball's place in the cone is a hash of its number.
+const FBALLS = 26, FC0 = C('#ffe27a'), FC1 = C('#ff8a1f'), FC2 = C('#b3230f'), FCH = C('#ff5a2a');
+function jetBody(fx, f, L, half, own, host, sd) {
+  const a = f.a || 0, P = f.pitch || 0, t = fx.time * 1.7, d0 = own ? 34 : 8, Qa = fx.qAlpha, Q = fx.qOver;
+  F[3] = 0; F[12] = 0; F[13] = 0; F[14] = 0; F[15] = 0;
+  for (let i = 0; i < FBALLS; i++) {
+    const ph = t + i / FBALLS, cy = Math.floor(ph), u = ph - cy, h1 = Math.abs(Math.sin(i * 12.9898 + cy * 7.31 + sd) * 43758.5453) % 1, h2 = Math.abs(Math.sin(i * 78.233 + cy * 3.17 + sd) * 24634.6345) % 1;
+    const r = Math.sqrt(h1) * half * (own ? 0.95 : 0.8), q = h2 * TAU + u * 1.4, ta = a + Math.cos(q) * r, te = P + Math.sin(q) * r, ce = Math.cos(te), dd = d0 + (L - d0) * u;
+    const fade = Math.min(1, u * 7) * (u > 0.65 ? (1 - u) / 0.35 : 1), sz = (own ? 9 : 12) + (0.8 + 0.5 * h2) * L * 0.2 * u;
+    if (u < 0.4) _bc.copy(FC0).lerp(FC1, u / 0.4); else _bc.copy(FC1).lerp(FC2, (u - 0.4) / 0.6);
+    F[0] = f.x + Math.cos(ta) * ce * dd; F[1] = 5 + Math.sin(te) * dd + 14 * u * u; F[2] = f.y + Math.sin(ta) * ce * dd;
+    F[4] = F[5] = sz * 1.35; F[6] = S_DISC; F[7] = 0.9; fcol(_bc); F[11] = (own ? 0.36 : 0.6) * fade; put(Qa);
+    F[4] = F[5] = sz * 1.1; F[6] = S_GLOW; F[7] = 0; fcol(host ? FCH : u < 0.4 ? FC0 : FC1); F[11] = (own ? 0.26 : 0.42) * fade * (1 - 0.7 * u); put(Q);
+  }
+}
+function drawFlame3(fx, W2, w, f, nAlive) {
+  const sl = W2.sF.get(f, fx.frame);
+  if (sl < 0) return;
+  const d = W2.sF.d, o = sl * FK, dt = fx.dtNow, host = hostileOf(f), own = !!f.player;
+  const len = f.len || 380, half = f.half || 0.35, grow = Math.min(1, ((f.t || 0) + 0.02) / 0.15), Lc = len * (0.3 + 0.7 * grow);
+  const a = f.a || 0, P = f.pitch || 0, cp = Math.cos(P), sp = Math.sin(P), c = Math.cos(a) * cp, s = Math.sin(a) * cp;
+  d[o + 6] = f.owner ?? -1; d[o + 7] = f.x; d[o + 8] = f.y; d[o + 9] = a; d[o + 10] = Lc; d[o + 11] = half; d[o + 12] = host ? 1 : 0;
+  if (f.player) { fx.screen.panelGlow('weapons', '#ffb02e', true); if ((d[o + 5] -= dt) <= 0) { d[o + 5] = 0.1; fx.screen.rumble('weapons', 0.35, 120); } }
+  if (!fx.near(f.x, f.y)) return;
+  const fl = 0.75 + 0.25 * Math.sin(fx.time * 47 + sl) * Math.sin(fx.time * 23), Q = fx.qOver;
+  F[12] = 1; F[14] = 0; F[13] = 0; F[15] = P; F[3] = a;
+  if (own) {
+    F[6] = S_STREAK; F[7] = 0.2;
+    for (let j = 0; j < 2; j++) {
+      const w1 = 0.05 * Math.sin(fx.time * (19 + 7 * j) + j * 2), Lj = Lc * (0.5 + 0.16 * Math.sin(fx.time * (31 - 6 * j) + j)), ca = Math.cos(a + w1) * cp, sa = Math.sin(a + w1) * cp;
+      F[3] = a + w1; F[0] = f.x + ca * Lj * 0.5; F[1] = 5 + sp * Lj * 0.5; F[2] = f.y + sa * Lj * 0.5; F[4] = Lj; F[5] = 34 + 14 * j; fcol(j ? FIRE_W : FIRE_GOLD); F[11] = 0.42 * fl; put(Q);
+    }
+  } else {
+    F[6] = S_WEDGE;
+    F[0] = f.x + c * Lc * 0.5; F[1] = 5 + sp * Lc * 0.5; F[2] = f.y + s * Lc * 0.5; F[4] = Lc; F[5] = 2 * Lc * Math.sin(half); F[7] = half; fcol(host ? RED : FIRE_W); F[11] = 0.3 * fl; F[13] = 2.5; put(Q);
+    const Li = Lc * (0.55 + 0.12 * fl);
+    F[0] = f.x + c * Li * 0.5; F[1] = 5 + sp * Li * 0.5; F[2] = f.y + s * Li * 0.5; F[4] = Li; F[5] = 2 * Li * Math.sin(half * 0.55); F[7] = half * 0.55; fcol(FIRE_GOLD); F[11] = 0.32 * fl; F[13] = 0; put(Q);
+    F[0] = f.x; F[1] = 5; F[2] = f.y; F[3] = 0; F[15] = 0; F[4] = F[5] = Math.max((8 + 12 * grow) * 1.6, 0.03 * hyp(f.x - fx.focusX, f.y - fx.focusY)); F[6] = S_GLOW; F[7] = 0; fcol(FIRE_Y); F[11] = 1; F[12] = 0; put(Q);
+  }
+  F[15] = 0;
+  jetBody(fx, f, Lc, half, own, host, sl * 1.7);
+  const owner = f.owner >= 0 && w ? fx._ship(f.owner) : null, ovx = owner ? owner.vx || 0 : 0, ovy = owner ? owner.vy || 0 : 0;
+  const ahead = own ? 46 : 0;   // the crew's puffs start past the near fade
+  FPX[1] = 0;
+  d[o] += (nAlive > 2 ? 40 : 60) * dt * fx.quality;
+  while (d[o] >= 1) {
+    d[o] -= 1;
+    fxRandN(5);
+    const r = Math.sqrt(FXR[4]) * half * 0.9, q = FXR[0] * TAU, t = a + Math.cos(q) * r, e = P + Math.sin(q) * r, v = (Lc * 1.6 / 0.67) * (0.55 + 0.45 * FXR[1]), ce = Math.cos(e);
+    PE[3] = Math.cos(t) * ce * v; PE[4] = Math.sin(e) * v; PE[5] = Math.sin(t) * ce * v;
+    PE[0] = f.x + (PE[3] / v) * ahead; PE[1] = 5 + (PE[4] / v) * ahead; PE[2] = f.y + (PE[5] / v) * ahead; PE[3] += ovx; PE[5] += ovy; PE[6] = 1;
+    fx.pe(FXR[3] < 0.33 ? P_JET_G : P_JET);
+  }
+  d[o + 1] += 18 * dt;   // smoke rolling off the far end
+  while (d[o + 1] >= 1) {
+    d[o + 1] -= 1; fxRandN(3);
+    const t = a + (FXR[0] * 2 - 1) * half, e = P + (FXR[2] * 2 - 1) * half, r = Lc * (0.8 + 0.25 * FXR[1]);
+    PE[0] = f.x + Math.cos(t) * r; PE[1] = 5 + Math.sin(e) * r; PE[2] = f.y + Math.sin(t) * r; PE[3] = c * 60 + ovx; PE[4] = 14; PE[5] = s * 60 + ovy; PE[6] = 1; fx.pe(P_SMOKE);
+  }
+  d[o + 2] += 26 * dt;   // embers
+  while (d[o + 2] >= 1) {
+    d[o + 2] -= 1; fxRandN(5);
+    const t = a + (FXR[0] * 2 - 1) * half, e = P + (FXR[4] * 2 - 1) * half, r = Lc * (0.3 + 0.6 * FXR[1]);
+    PE[0] = f.x + Math.cos(t) * r; PE[1] = 5 + Math.sin(e) * r; PE[2] = f.y + Math.sin(t) * r; PE[3] = c * 90 + ovx + (FXR[2] * 2 - 1) * 40; PE[4] = 20; PE[5] = s * 90 + ovy + (FXR[3] * 2 - 1) * 40; PE[6] = 1; fx.pe(P_EMBER_L);
+  }
+  NUM[0] = a; NUM[1] = half; NUM[2] = Lc;
+  flameWash(fx, w, f, d, o);
+}
 const NUM = new Float64Array(3);   // numbers handed to flameWash (a, half, cone length)
 // fire washing round a shielded dome in the cone: flames born on the dome running along its surface, an orange ripple
 function flameWash(fx, w, f, d, o) {
@@ -1170,7 +1427,7 @@ function flameWash(fx, w, f, d, o) {
     if (emit) {
       fxRandN(3);
       const ta = Math.atan2(iy - s.y, ix - s.x) + (FXR[0] * 2 - 1) * 0.6, side = FXR[1] < 0.5 ? R90 : -R90, R = domeR(s), sp = 80 + 70 * FXR[2];
-      PE[0] = s.x + Math.cos(ta) * R; PE[1] = 6; PE[2] = s.y + Math.sin(ta) * R; PE[3] = Math.cos(ta + side) * sp; PE[4] = 10; PE[5] = Math.sin(ta + side) * sp; PE[6] = 1.2;
+      PE[0] = s.x + Math.cos(ta) * R; PE[1] = fx.fp ? (s.z || 0) - FPX[0] + (FXR[2] - 0.5) * R : 6; PE[2] = s.y + Math.sin(ta) * R; PE[3] = Math.cos(ta + side) * sp; PE[4] = fx.fp ? (FXR[0] - 0.5) * 160 : 10; PE[5] = Math.sin(ta + side) * sp; PE[6] = 1.2;
       fx.pe(P_WASH);
     }
     if (d[o + 4] <= 0 && !f._demo) { const arc = Math.abs(wrapA(Math.atan2(iy - s.y, ix - s.x) - (s.a || 0))) < R90 ? 'fore' : 'aft'; fx.shields.ripple(fx.shieldState(s), s, arc, ix, iy, 5, false); }
@@ -1191,7 +1448,7 @@ function onFlameOff(fx, ev) {   // the wedge fades in 0.2 s; embers hang in the 
     const o = i * FK, x = d[o + 7], y = d[o + 8], a = d[o + 9], L = d[o + 10], half = d[o + 11], c = Math.cos(a), s = Math.sin(a);
     if (!fx.near(x, y)) return;
     const col = d[o + 12] > 0 ? RED : FIRE_W;
-    fx.qUnder.add(S_WEDGE, x + c * L * 0.5, -4, y + s * L * 0.5, L, 2 * L * Math.sin(half), L, 2 * L * Math.sin(half), a, col.r, col.g, col.b, 0.2, 0, 0.2, half, 1, 2.5, 0, 0, false);
+    if (!fx.fp || !crewShip(fx, ev.ship)) fx.qUnder.add(S_WEDGE, x + c * L * 0.5, -4, y + s * L * 0.5, L, 2 * L * Math.sin(half), L, 2 * L * Math.sin(half), a, col.r, col.g, col.b, 0.2, 0, 0.2, half, 1, 2.5, 0, 0, false);
     for (let k = 0; k < 18; k++) { const t = a + fxSign() * half, r = L * fxRange(0.1, 0.95); fx.p(P_EMBER_L, x + Math.cos(t) * r, 8, y + Math.sin(t) * r, fxSign() * 15, 8, fxSign() * 15); }
     return;
   }
@@ -1205,14 +1462,14 @@ function wildfire(fx, ev) {
   for (let i = 0; i < L.length; i++) {
     const o = L[i];
     if (o === s || o.alive === false || o.team === p.team || hyp(o.x - s.x, o.y - s.y) - (o.radius || 20) > 200) continue;
-    leap(fx, ev.x, ev.y, o.x, o.y);
+    leap(fx, ev.x, ev.y, o.x, o.y, fx.fp ? (o.z || 0) - FPX[0] : 6);
   }
 }
-function leap(fx, x0, y0, x1, y1) {
+function leap(fx, x0, y0, x1, y1, h1 = 6) {
   const W2 = wpn(fx), dx = x1 - x0, dy = y1 - y0;
   for (let k = 0; k < 3; k++) {
-    W2.zaps.add(x0, y0, x1 + fxSign() * 10, y1 + fxSign() * 10, 6, 0.25, 8, 0.9, 0.22, 8, 1, 2, k * 0.03);
-    for (let j = 0; j < 6; j++) fx.p(P_FLAME, x0, 6, y0, dx / 0.3 + fxSign() * 30, 10, dy / 0.3 + fxSign() * 30, 0.5);
+    W2.zaps.add(x0, y0, x1 + fxSign() * 10, y1 + fxSign() * 10, 6, 0.25, 8, 0.9, 0.22, 8, 1, 2, k * 0.03, h1);
+    for (let j = 0; j < 6; j++) fx.p(P_FLAME, x0, 6, y0, dx / 0.3 + fxSign() * 30, fx.fp ? (h1 - 6) / 0.3 : 10, dy / 0.3 + fxSign() * 30, 0.5);
   }
 }
 
@@ -1220,7 +1477,9 @@ function leap(fx, x0, y0, x1, y1) {
 function drawKegs(fx, w, L) {
   const W2 = wpn(fx), K = W2.kegs, M = W2.mines, D = W2.demo.kegs, now = w ? w.t || 0 : 0;
   K.begin(); M.begin();
-  if (L) for (let i = 0; i < L.length; i++) drawKeg(fx, W2, w, L[i], now);
+  if (fx.fp) FPX[1] = KEEP;
+  if (L) for (let i = 0; i < L.length; i++) { if (fx.fp) FPX[0] = L[i].z || 0; drawKeg(fx, W2, w, L[i], now); }
+  FPX[0] = FPX[1] = 0;
   for (let i = 0; i < D.length; i++) drawKeg(fx, W2, w, D[i], fx.time);
   drawGhosts(fx, W2, K);
   K.end(); M.end();
@@ -1247,7 +1506,7 @@ function drawKeg(fx, W2, w, e, now) {
   // it rolls out of the stern, one full turn slowing to a stop over 0.6 s (so the fuse ends on top), then bobs
   const k = mks(e.mk), age = now - (e.born || 0), tumble = age < 0.6 ? (TAU / 0.3) * (age - (age * age) / 1.2) : 0;
   const bob = age > 0.6 ? Math.sin(t * 2.2 + d[o + 6]) * 1.5 : 0, creeping = e.sticky && e.armed && !lit && hyp(mvx, mvy) > 6;
-  IP[0] = e.x; IP[1] = 8 + bob; IP[2] = e.y; IP[3] = d[o] + (creeping ? Math.sin(t * 50) * 0.25 : 0); IP[4] = 0; IP[5] = -tumble; IP[6] = k;
+  IP[0] = e.x; IP[1] = 8 + bob; IP[2] = e.y; IP[3] = d[o] + (creeping ? Math.sin(t * 50) * 0.25 : 0); IP[4] = 0; IP[5] = -tumble; IP[6] = fx.fp ? k * launchK(fx, e, 0, 90, 0.2) : k;
   const i = W2.kegs.put();
   if (i >= 0) { W2.kegs.colA(i, e.sticky ? GOLD_HI : host ? RED : GOLD); W2.kegs.colB(i, e.sticky ? GOLD : IRON_B); }
   if (!e.armed) return;
@@ -1266,7 +1525,7 @@ function drawKeg(fx, W2, w, e, now) {
   const p = fx.player;
   if (p && hyp(p.x - e.x, p.y - e.y) < 700) {   // a dashed ring at the trigger distance (alpha 0.25, 60 5.3), near the crew only
     const rr = (e.r || 16) + (e.trig || 60);
-    F[0] = e.x; F[1] = -6; F[2] = e.y; F[3] = fx.time * 0.4; F[4] = F[5] = (2 * rr) / 0.85; F[6] = S_DASH; F[7] = 14; fcol(host ? RED : GOLD); F[11] = 0.25; F[12] = 1; F[13] = 2.5; F[14] = 0; put(fx.qUnder);
+    F[0] = e.x; F[1] = fx.fp ? 8 : -6; F[2] = e.y; F[3] = fx.time * 0.4; F[4] = F[5] = (2 * rr) / 0.85; F[6] = S_DASH; F[7] = 14; fcol(host ? RED : GOLD); F[11] = 0.25; F[12] = 1; F[13] = 2.5; F[14] = 0; put(fx.qUnder);
   }
   if (creeping) {   // Sticky Fuse: two tiny stern sparks push it along
     d[o + 5] += 6 * dt;
@@ -1335,7 +1594,7 @@ function onKegBoom(fx, ev) {
   for (let i = 0; i < 8; i++) {   // black smoke thrown out as a donut
     const a = (i * TAU) / 8 + fxSign() * 0.3, r = B * 0.25, sp = fxRange(50, 90);
     const q = fx.qAlpha.add(S_GLYPH, x + Math.cos(a) * r, 14 + i * 0.3, y + Math.sin(a) * r, 34, 34, 90, 90, fxRand() * TAU, 0.06, 0.06, 0.08, 0.65, 0, fxRange(1.6, 2.2), GLYPH.puff, 0, 0, 2, 1, false);
-    fx.qAlpha.setVel(q, Math.cos(a) * sp, 6, Math.sin(a) * sp, 0.9); fx.qAlpha.setSpin(q, fxSign() * 0.5);
+    fx.qAlpha.setVel(q, Math.cos(a) * sp, fx.fp ? fxSign() * sp : 6, Math.sin(a) * sp, 0.9); fx.qAlpha.setSpin(q, fxSign() * 0.5);
   }
   fx.debrisBurst(6, x, y, 220, 3, 6, 2.5, WOOD, WOOD_D, 1, 0);   // wooden staves
   const hp = fx.qAlpha.add(S_RING, x, 10, y, 4, 4, 140, 140, 0, IRON.r, IRON.g, IRON.b, 1, 0, 0.3, 0.08, 1, 2, 1, 1, false);   // the iron hoop flies off
@@ -1402,8 +1661,10 @@ function tick(fx, w, simDt, dt) {
   fx.dtNow = dt;
   stepDemos(fx, W2, dt);
   stormCrawl(fx, w, dt);
+  if (fx.fp) FPX[1] = KEEP;
   W2.zaps.update(dt, fx.qOver);
-  W2.spirals.update(dt, fx.qOver);
+  W2.spirals.update(dt, fx.qOver, fx.fp ? fx.player : null);
+  FPX[1] = 0;
   // a list drawer that did not run last frame (no world, or a world without that list) still draws the demos
   const f = fx.frame - 1, Dn = W2.drawn;
   if (Dn.shots < f) drawShots(fx, w, null);

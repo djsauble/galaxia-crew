@@ -1,9 +1,11 @@
 # Galaxia Crew
 
 A local co-op space game for 1 to 3 players on one screen. You all fly the **same ship**,
-each from your own station, across a galaxia of fluffy animal planets.
+each from your own station, across a galaxia of fluffy animal planets, and a few wild ones nobody lives on.
 
-There is one big shared view of your ship, the same for 1, 2 or 3 players. Along the bottom of the
+There is one big shared view of your ship, the same for 1, 2 or 3 players. With 2 or 3 players you can also
+climb inside: in [3D mode](#3d-mode) the pilot looks out of the cockpit and the gunner looks through the gun
+sight. Along the bottom of the
 screen sits the **station dock**: a HELM, a WEAPONS and an ENGINEERING panel, each tagged with the
 number and colour of the player who holds it and showing that player's own buttons. Hull, shields,
 the mission objective, gold and the radar are shown once, for everybody.
@@ -52,7 +54,8 @@ keyboard. Up to three players can join.
 
 Everyone picks a station (or keeps the one they were dealt), then ticks READY. Pick **CONTINUE** or a
 **NEW GAME** as Adventurers or Pirates, and when everybody is ready the ship launches. Role cards show
-each player their job for a moment when the game starts and after a swap.
+each player their job for a moment when the game starts and after a swap. With 2 or 3 players the title also
+offers **CLASSIC** or **3D**.
 
 - **Adventurers** start in a nimble Tri-Cannon with 100 gold at Hopperion. Everybody likes you a little.
   Pirates will pester you.
@@ -175,9 +178,44 @@ Menus, the title and the swap screen use the same buttons for everyone:
 | Leave the crew | hold `B` for a second | hold `C` | hold `Backspace` |
 
 Start / Esc pauses. The pause menu has Resume, Swap stations (Add a player when solo), How to play (every
-player's buttons, and what each power pip does right now), Music, Control hints, Swap reminders,
+player's buttons, and what each power pip does right now), View (classic or 3D, with 2 or 3 players), Music, Control hints, Swap reminders,
 Fullscreen, and Save and quit to title. If a controller drops out the game pauses and offers to carry on
 without it.
+
+## 3D mode
+
+Same ship, same campaign, same save, seen from the inside. The screen splits in two: the **cockpit** on the left
+for the pilot and the **gun sight** on the right for the gunner, with the station dock below. It is
+harder than the classic view, because nothing aims for you.
+
+Pick **3D** on the title screen (2 or 3 players), or change the **View** on the pause menu whenever you like,
+even in the middle of a mission. If somebody leaves and one player is left, the game goes back to the view from
+above, and offers 3D again when a second player joins.
+
+| In 3D | Controller | WASD + mouse | Arrow keys |
+| --- | --- | --- | --- |
+| Turn left and right | `L-stick` left, right | `A` `D` | `Left` `Right` |
+| Thrust | `RT` or `L-stick` up (the pilot who also shoots: `L-stick` up) | `W` or `Space` | `Up` |
+| Brake | `LT` or `L-stick` down | `S` or `Shift` | `Down` or `/` |
+| Aim | `R-stick` (a gunner with no other job: either stick) | the mouse; `WASD` also turn the view for a gunner who does not fly | `Arrows` |
+| Fire what you look through | as in the classic view | as in the classic view | as in the classic view |
+| Change sight | `X` | `R` | `.` |
+| Heavy weapon, without changing sight | as in the classic view | as in the classic view | as in the classic view |
+
+Engineering, the menus and everything else keep their buttons. One player on the arrow keys who both flies and
+shoots steers and aims with the same keys: the guns follow the nose and find the height by themselves.
+
+- **No lock, no target part.** A shot goes where the crosshair is, and it hurts what it lands on. Put the
+  crosshair on an engine to knock out the engine, on a gun to silence the gun. The target card names the part
+  you are looking at (or HULL), and parts show their damage. You can only hit what you can see, so the pilot
+  has to fly round to the side with the engines.
+- **The guns help a little.** The sight slows down over a target, and a shot at a moving ship is aimed ahead of
+  it for you. Ships weave up and down as well as left and right, so the gunner follows them both ways.
+- **Two sights.** The heavy weapon has its own sight: change over, and the trigger fires the heavy weapon.
+  Powder Kegs look out of the back.
+- **Ships are bigger** in 3D, so there is something to aim at. Their hits hurt more, and at high levels their
+  gunners aim better too. Parts that were aimed at break faster and take longer to mend.
+- **Jammed** means the sight is scrambled: no target card and no aiming ahead, but the guns still fire straight.
 
 ## Swapping stations
 
@@ -365,6 +403,35 @@ depend on the planet and on how much its faction likes you. Out in open space yo
 travellers: pirate shakedowns, customs checks, hug taxes, a wandering bard, bounty hunters, recruiters,
 care packages and more.
 
+### Exploring wild planets
+
+Five worlds have no shops, no docks and no manners. Each one hides three places to find:
+
+| World | Looks like | Places |
+| --- | --- | --- |
+| Mossball | moss and mushrooms | Snoring Cave, Mushroom Choir, Lost Picnic |
+| Puddle | one big ocean | Bubble Wreck, Bobbing Bottle, Giant Plughole |
+| Crumble | desert | Robot Bakery, Tumbleweed Derby, Echo Crater |
+| Brrr | ice | Penguin Vote, Ship in an Ice Cube, Ice Cream Geyser |
+| Grumble | lava | Hiccup Volcano, Dragon Laundry, Wobbly Tooth |
+
+Warp there or fly there like to any planet. A visit needs everybody:
+
+- **Helm** flies low, into the scan ring just above a place, and slows down. Hovering, a low orbit and sitting on
+  the ground all count.
+- **Engineering** gives **RADAR** power. With 2 pips a scan takes 7 seconds, and more pips are faster. What you
+  have scanned stays scanned if you have to leave.
+- **Weapons** clears whatever guards the place first: old door locks, an old cannon, or somebody who got here
+  before you.
+
+When the scan is done you meet whoever lives there and choose what to do. Some choices always work and some
+are a gamble, and the row says which. Every world has one **upgrade** (a mark for something on your ship), one
+**treasure** (a small bonus that stays with your crew for good) and one place with **supplies**, which grow back after
+a few missions. A bad choice costs a bit of gold or a knock to the hull, or somebody grumpy turns up for a fight.
+
+Landing on an inhabited planet has surprises too. Now and then something is going on when you dock (a
+birthday, a parrot, a very good queue), and some of these visits end with a rumour that marks a wild place on your map.
+
 ### The tow truck
 
 Getting destroyed is not the end. A tow truck brings you back to the last planet you docked at (or, if
@@ -406,17 +473,20 @@ src/bindings.js         every button for every device and station combination: c
 src/input.js            controllers, two keyboards and the mouse, turned into the crew's controls
 src/seats.js            who holds which station: join, leave, take, rotate
 src/loop.js             the fixed-step loop
+src/fpview.js           3D mode: the gunner's sight and the pilot's wheel, from sticks, keys and mouse
 src/storage.js          localStorage: saves, converting first-version saves, trophies
 src/sim/                the simulation: pure and deterministic, no DOM or three.js, runs in Node
   game.js               simStep, the one step the browser, the bots and every test use
   world.js core.js util.js                       the world, gravity and the tick order; shared helpers
   ships.js damage.js crew.js                     ships and power; hull, armor, shields, stations; the crew's controls
   weapons.js heavies.js gadgets.js collide.js    main guns; heavy weapons; defense and drive items; bumps and rams
+  fp.js                                          3D mode: heights, ship parts, what is under the crosshair, and its numbers
   enemies.js ai.js                               enemy ships and how they fly and fight
   missions.js spawns.js objectives.js complications.js hint.js props.js    the mission framework
   campaign.js dialogs.js shopnodes.js encounters.js tips.js save.js        campaign, planet menus, shops, encounters, tips, saves
   bots.js botmission.js autopilot.js scenarios.js                          the bot crew, debug starts and reference fights
   data.js hulldata.js techdata.js fleetdata.js anchors.js                  world, hull, tech and enemy tables
+  wilds.js planetevents.js wilddata.js           wild worlds, what happens on a visit, and every word and number of both
   campdata.js camptext.js                        campaign numbers and every campaign line
   missiondata.js mtemplates.js mstory.js         mission tunables, the 23 missions and the 12 story chapters
 src/render/             three.js and the 2D HUD
@@ -424,6 +494,7 @@ src/render/             three.js and the 2D HUD
   shipkit.js shipdata.js hulls.js npchulls.js modules.js   the ship kit, every hull and every tech part
   shipview.js preview.js                         ships in the world, and the 3D preview window in menus
   fx/ screenfx.js                                effect pools, shield domes, weapon / tech / world effects, screen shake
+  wildview.js fpcams.js fphud.js                 wild worlds; 3D mode's two cameras, and its sights and cockpit
   propviews.js portraits.js                      mission props, and the faces in transmissions
   hud.js dock.js overlays.js hudkit.js           the HUD, the station dock, in-world markers, drawing pieces
   gallery.js                                     the ?gallery= modes
@@ -457,6 +528,10 @@ node tests/missions.mjs c_convoy 4 kid 7           # one verbose mission run: te
 node tests/missions.mjs sweep --tpl men_quiet      # the mission sweep for some templates (--seeds, --skills, --levels)
 node tests/campaign.mjs pirates pirates 5          # one full campaign with a per-mission log: origin, loyal, seed, skill
 node tests/balance.mjs --levels 3 --kits men       # part of the fight sweep (--seeds, --skills, --no-raid, --no-finale)
+node tests/missions.mjs --fp                       # every mission once more, flown in 3D mode (npm test does this too)
+node tests/missions.mjs sweep --fp --hands         # the mission sweep in 3D (--hands: with a family's thumbs, not a bot's aim)
+node tests/balance.mjs --both                      # the fight sweep side by side: classic, 3D with bots, 3D with thumbs
+npm run smoke -- 3d                                # only 3D mode's run in the browser
 node tests/smoke/ui.mjs [filter] [--logic]         # the screen-by-screen UI run (the whole thing takes about 25 minutes)
 node tests/smoke/serve.mjs . 8090                  # a static server on a port of your own
 node dev/kit-check.mjs                             # headless checks of the ship kit
@@ -469,7 +544,8 @@ file). They serve the repo on a free port of their own.
 Balance numbers live in `src/sim/techdata.js` (items and prices), `src/sim/hulldata.js` (hulls),
 `src/sim/fleetdata.js` (enemy ships and how they scale with level), `src/sim/missiondata.js` (mission
 tunables and squads), `src/sim/mtemplates.js` and `src/sim/mstory.js` (per-mission tweaks),
-`src/sim/campdata.js` (reputation, prices, the tow) and the `TUNE` block in `src/sim/data.js`.
+`src/sim/campdata.js` (reputation, prices, the tow), the `TUNE` block in `src/sim/data.js`, the `FP` block in
+`src/sim/fp.js` (everything about 3D mode) and `src/sim/wilddata.js` (exploring).
 
 ## Debug URL parameters
 
@@ -481,9 +557,10 @@ tunables and squads), `src/sim/mtemplates.js` and `src/sim/mstory.js` (per-missi
 | `?skill=kid`, `ok` or `ace` | how well the `?auto` bots play (default `ok`) |
 | `?loyal=men`, `plush`, `fantasy` or `pirates` | who the `?auto` bots swear the oath to |
 | `?speed=<x>` | how fast the `?auto` game runs, 0.25 to 8 |
+| `?view=3d` or `classic` | start in that view. `3d` works for one player and for the bots too |
 | `?stats=1` | frames per second, draw calls, triangles, zoom and effect pools in a corner |
 | `?hudboxes=1` | outline the HUD's reserved boxes, red where two overlap |
-| `?scenario=raid`, `finale`, `range` or `tpl` | start straight in a fight or a mission (below). Never saves |
+| `?scenario=raid`, `finale`, `range`, `tpl` or `wild` | start straight in a fight or a mission (below). Never saves |
 | `?gallery=<mode>` | stage ships, tech and effects for a close look (below) |
 
 **Scenarios.** Without `?auto` you fly it yourself as a keyboard captain (a controller can join from the
@@ -499,6 +576,10 @@ swap screen); add `&auto=1` to let the bot fly.
   `kit=` (whose ship and tech; default the giver's, or the Men's for common jobs), `fleet=` (the target or
   story enemy) and `cls=` (the hull class for a final battle, default 3). Story chapters 1 and 2 start at
   level 4 and 5.
+- `?scenario=wild&tpl=<world or place>` arrives at a wild world: `mossball`, `puddle`, `crumble`, `brrr`, `grumble`, or
+  one of its places: `snore`, `choir`, `picnic`, `wreck`, `bottle`, `plug`, `bakery`, `derby`, `echo`, `penguins`,
+  `icecube`, `geyser`, `volcano`, `laundry`, `tooth`. `level=` and `kit=` work as for a raid.
+- Add `&view=3d` to any of them to fly it from the cockpit.
 - Every scenario also takes `tech=full`, `ref` or `none` (default `full` for fights, `ref` for missions),
   `mk=` and `hull=<hull id>`.
 

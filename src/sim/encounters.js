@@ -5,6 +5,7 @@ import { clamp } from './util.js';
 import { FACTIONS, FACTION_IDS, WAR_FACTIONS } from './data.js';
 import { NPC_NAMES, CARGO, ENC_SQUADS } from './campdata.js';
 import { ENC, WHY, fill } from './camptext.js';
+import { relicNum } from './wilddata.js';
 import { HULLS } from './hulldata.js';
 import { TECH } from './techdata.js';
 import { emit, say } from './core.js';
@@ -87,7 +88,7 @@ export function startEncounter(w) {
     emit(w, { type: 'ui', name: 'alarm' });
   };
   const stun = (ships) => { for (const s of ships) if (s.alive) applyStatus(w, s, 'stun', 7); };
-  const trick = (chance) => rng.chance(Math.min(0.95, chance + (glitter ? 0.2 : 0)));
+  const trick = (chance) => rng.chance(Math.min(0.95, chance + (glitter ? 0.2 : 0) + relicNum(c, 'luck')));
   const gain = (n) => { c.gold += n; c.stats.goldEarned += n; emit(w, { type: 'ui', name: 'coin' }); };
 
   let f, name, mood, text, ships = [], vars;

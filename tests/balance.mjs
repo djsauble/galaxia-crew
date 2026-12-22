@@ -8,21 +8,26 @@
 // calibration, D34) and dangerModel (the reach- and regen-aware model rule 2 is checked on, D42). Fights run in a
 // pool of worker threads.
 // Usage: node tests/balance.mjs [--seeds N] [--skills kid,ok,ace] [--kits men,plush,fantasy,pirates]
-//                               [--levels 1,2,...] [--no-raid] [--no-finale] [--index]
+//                               [--levels 1,2,...] [--no-raid] [--no-finale] [--index] [--fp | --both]
+// --fp flies every fight in 3D mode (sim/fp.js), --both flies each fight in the classic view, in 3D
+// and in 3D with a family's hands on two pads (tests/lib/hands.mjs), and prints them side by side.
 import { isMainThread, parentPort, workerData, Worker } from 'node:worker_threads';
 import { availableParallelism } from 'node:os';
 import { newWorld, simStep, DT } from '../src/sim/game.js';
 import { buildScenario, LOADOUT } from '../src/sim/scenarios.js';
 import { makeBot, botControls } from '../src/sim/bots.js';
+import { setFp } from '../src/sim/fp.js';
 import { buildSquad } from '../src/sim/enemies.js';
 import { ARCH, FLEET, LEVEL, fleetTech } from '../src/sim/fleetdata.js';
 import { HULLS } from '../src/sim/hulldata.js';
 import { TECH, techMk } from '../src/sim/techdata.js';
+import { gunReach } from '../src/sim/weapons.js';
 import { MT } from '../src/sim/missiondata.js';
 import { GUN_ERR } from '../src/sim/ai.js';
 import { TUNE, FACTION_IDS, WAR_FACTIONS } from '../src/sim/data.js';
 import { lvl, clamp } from '../src/sim/util.js';
 import { isMain } from './lib/cli.mjs';
+import { makeHands, handsControls } from './lib/hands.mjs';
 
 export const KITS = ['men', 'plush', 'fantasy', 'pirates'];
 export const SKILL_IDS = ['kid', 'ok', 'ace'];
@@ -33,18 +38,34 @@ export const finaleFleets = (kit) => WAR_FACTIONS.filter((f) => f !== kit);
 
 // ---------------------------------------------------------------- the fight sweep
 
-// One reference fight. → { win, dead, t, minHp (0 when destroyed), uses: { heavy, gadget, maneuver }, tally }
-export function runFight({ kind = 'raid', level = 1, cls = 3, kit = 'men', fleet, skill = 'ok', seed = 1, maxT = 300, tech = 'ref' }) {
+// 3D mode: seconds with the bot's target in reach, and with a hull under the crosshair.
+function aimTime(w, s, bot, aim) {
+  const o = bot.tgtId != null ? w.byId.get(bot.tgtId) : null;
+  if (!o || !o.alive || !s.alive || Math.hypot(o.x - s.x, o.y - s.y) - o.radius > gunReach(s)) return;
+  aim.near += DT;
+  if (w.fp.hit.ship) aim.on += DT;
+}
+// One reference fight. fp: in 3D mode; hands: with a family's hands on two pads (lib/hands.mjs) instead of the bots' perfect ones. → { win, dead, t, minHp (0 when destroyed), took (all the damage that
+// landed on shields and hull, in full ships' worth), onHull (3D: share of the time with a target in reach that the
+// crosshair is on a ship), uses: { heavy, gadget, maneuver }, tally }
+export function runFight({ kind = 'raid', level = 1, cls = 3, kit = 'men', fleet, skill = 'ok', seed = 1, maxT = 300, tech = 'ref', fp = false, hands = false }) {
   const w = newWorld(seed);
+  if (fp) setFp(w, true);
   const info = buildScenario(w, { kind, level, cls, kit, fleet, tech });
-  const bot = makeBot(skill, seed);
+  const H = hands ? makeHands(skill, seed) : null, bot = H ? H.bot : makeBot(skill, seed);
   const s = w.player;
   w.tally = {};
   const uses = { heavy: 0, gadget: 0, maneuver: 0 };
-  let minHp = 1, win = false, dead = false;
+  const aim = { on: 0, near: 0 };
+  let minHp = 1, win = false, dead = false, took = 0;
   while (w.t < maxT) {
-    simStep(w, botControls(w, bot, DT), DT);
-    for (const ev of w.events) if (ev.player && ev.type in uses && ev.ship === s) uses[ev.type]++;
+    simStep(w, H ? handsControls(w, H, DT) : botControls(w, bot, DT), DT);
+    if (!H && w.fp) aimTime(w, s, bot, aim); else if (H) { aim.on = H.on; aim.near = H.near; }
+    for (const ev of w.events) {
+      if (!ev.player || ev.ship !== s) continue;
+      if (ev.type in uses) uses[ev.type]++;
+      else if (ev.type === 'shield') took += ev.amount; else if (ev.type === 'hit') took += ev.dmg;
+    }
     w.events.length = 0;
     w.dialog = null;
     if (!s.alive || w.player !== s) { dead = true; break; }
@@ -53,14 +74,14 @@ export function runFight({ kind = 'raid', level = 1, cls = 3, kit = 'men', fleet
     for (const id of info.foes) { const o = w.byId.get(id); if (o && o.alive) left++; }
     if (!left) { win = true; break; }
   }
-  return { win, dead, t: w.t, minHp: dead ? 0 : minHp, uses, tally: w.tally, info, tech: s.tech };
+  return { win, dead, t: w.t, minHp: dead ? 0 : minHp, took: took / (s.maxHp + s.capFore + s.capAft), onHull: aim.on / Math.max(1, aim.near), uses, tally: w.tally, info, tech: s.tech };
 }
 
 // Every seed of one row (level or finale class × kit × skill), the fleet turning over with the seed.
-export function rowFights({ kind, level, cls, kit, skill, seeds }) {
+export function rowFights({ kind, level, cls, kit, skill, seeds, fp = false, hands = false }) {
   const fleets = kind === 'finale' ? finaleFleets(kit) : raidFleets(kit);
   const out = [];
-  for (let i = 0; i < seeds; i++) out.push({ kind, level, cls, kit, fleet: fleets[i % fleets.length], skill, seed: 1000 + i * 7 + (kind === 'finale' ? 20 + cls : level) });
+  for (let i = 0; i < seeds; i++) out.push({ kind, level, cls, kit, fleet: fleets[i % fleets.length], skill, fp, hands, seed: 1000 + i * 7 + (kind === 'finale' ? 20 + cls : level) });
   return out;
 }
 export const sweepRow = (row) => rowFights(row).map((f) => runFight(f));
@@ -69,7 +90,7 @@ export const sweepRow = (row) => rowFights(row).map((f) => runFight(f));
 async function runPool(tasks) {
   const n = Math.max(1, Math.min(tasks.length, (availableParallelism ? availableParallelism() : 4) - 1, 8));
   const results = new Array(tasks.length);
-  const one = (f) => { const r = runFight(f); return { win: r.win, dead: r.dead, t: r.t, minHp: r.minHp, uses: r.uses, tally: r.tally, tech: r.tech }; };
+  const one = (f) => { const r = runFight(f); return { win: r.win, dead: r.dead, t: r.t, minHp: r.minHp, took: r.took, onHull: r.onHull, uses: r.uses, tally: r.tally, tech: r.tech }; };
   if (n <= 1 || process.env.BALANCE_SERIAL) { tasks.forEach((f, i) => { results[i] = one(f); }); return results; }
   let next = 0;
   await Promise.all(Array.from({ length: n }, () => new Promise((resolve, reject) => {
@@ -83,7 +104,7 @@ async function runPool(tasks) {
   return results;
 }
 if (!isMainThread && workerData && workerData.fightWorker) {
-  parentPort.on('message', (f) => { const r = runFight(f); parentPort.postMessage({ win: r.win, dead: r.dead, t: r.t, minHp: r.minHp, uses: r.uses, tally: r.tally, tech: r.tech }); });
+  parentPort.on('message', (f) => { const r = runFight(f); parentPort.postMessage({ win: r.win, dead: r.dead, t: r.t, minHp: r.minHp, took: r.took, onHull: r.onHull, uses: r.uses, tally: r.tally, tech: r.tech }); });
 }
 
 function summary(rows) {
@@ -101,6 +122,7 @@ function summary(rows) {
     win: rows.filter((r) => r.win).length / n,
     minHp: rows.reduce((a, r) => a + r.minHp, 0) / n,
     t: rows.reduce((a, r) => a + r.t, 0) / n,
+    took: rows.reduce((a, r) => a + r.took, 0) / mins, // full ships' worth of damage a minute
     perMin: { heavy: uses.heavy / mins, gadget: uses.gadget / mins, maneuver: uses.maneuver / mins },
     top: total > 0 ? whys.slice(0, 3).map(([k, v]) => `${k} ${Math.round((100 * v) / total)}%`).join(' ') : '-',
     flags,
@@ -263,21 +285,46 @@ function printIndex() {
   }
 }
 
+// Every fight in the classic view, in 3D with the bots' hands and in 3D with a family's (lib/hands.mjs), one line per
+// fight and skill (mean over the kits). hit: full ships' worth of damage taken a minute; time: the fights won; aim: the
+// share of the time with a target in reach that the crosshair is on a ship.
+async function both({ seeds, skills, kits, levels }, t0) {
+  const rows = [], kinds = [], VIEWS = [{ fp: false }, { fp: true }, { fp: true, hands: true }];
+  if (!process.argv.includes('--no-raid')) for (const level of levels) kinds.push({ kind: 'raid', level, name: `raid L${level}` });
+  if (!process.argv.includes('--no-finale')) for (const cls of [1, 2, 3]) kinds.push({ kind: 'finale', cls, level: FINALE_LEVEL[cls - 1], name: `finale c${cls}` });
+  for (const k of kinds) for (const skill of skills) for (const v of VIEWS) rows.push({ ...k, skill, ...v });
+  const per = kits.length * seeds;
+  const res = await runPool(rows.flatMap((r) => kits.flatMap((kit) => rowFights({ ...r, kit, seeds }))));
+  console.log(`classic | 3D, bots | 3D, hands: ${per} fights a cell (${kits.join(', ')})`);
+  console.log('fight      skill   win                 lowest hull         time won            hit a minute        aim');
+  const pc = (x) => `${Math.round(x * 100)}%`, n = (d) => (x) => x.toFixed(d), cell = (xs, f) => xs.map((x) => f(x).padStart(4)).join(' ').padEnd(20);
+  for (let i = 0; i < rows.length; i += VIEWS.length) {
+    const c = VIEWS.map((_, j) => {
+      const rs = res.slice((i + j) * per, (i + j + 1) * per), won = rs.filter((r) => r.win);
+      return { ...summary(rs), t: won.reduce((q, r) => q + r.t, 0) / Math.max(1, won.length), aim: rs.reduce((q, r) => q + r.onHull, 0) / rs.length };
+    });
+    const g = (k) => c.map((x) => x[k]);
+    console.log(`${rows[i].name.padEnd(10)} ${rows[i].skill.padEnd(5)} ${cell(g('win'), pc)}${cell(g('minHp'), n(2))}${cell(g('t'), (x) => `${n(0)(x)}s`)}${cell(g('took'), n(2))}${g('aim').slice(1).map(pc).join(' ')}`);
+  }
+  console.log(`\nbalance: ${res.length} fights in ${Math.round((Date.now() - t0) / 1000)} s`);
+}
+
 if (isMainThread && isMain(import.meta.url)) {
   const seeds = Number(arg('--seeds', 12));
   const skills = arg('--skills', SKILL_IDS.join(',')).split(',');
   const kits = arg('--kits', KITS.join(',')).split(',');
   const levels = arg('--levels', '1,2,3,4,5,6,7,8').split(',').map(Number);
-  const t0 = Date.now();
-  printIndex();
-  if (!process.argv.includes('--index')) {
+  const t0 = Date.now(), fp = process.argv.includes('--fp');
+  if (process.argv.includes('--both')) await both({ seeds, skills, kits, levels }, t0);
+  else printIndex();
+  if (!process.argv.includes('--index') && !process.argv.includes('--both')) {
     console.log(`\nfight sweep, ${seeds} seed(s) per row (win = first try; hull = average lowest hull, 0 when destroyed)`);
     console.log('fight       kit      skill   win  hull   time  heavy/m gadget/m maneuver/m  hull damage by why          flags');
     const rowsOf = [];
     if (!process.argv.includes('--no-raid')) for (const level of levels) rowsOf.push({ kind: 'raid', level, name: `raid L${level}` });
     if (!process.argv.includes('--no-finale')) for (const cls of [1, 2, 3]) rowsOf.push({ kind: 'finale', cls, level: FINALE_LEVEL[cls - 1], name: `finale c${cls}` });
     const rows = [];
-    for (const row of rowsOf) for (const kit of kits) for (const skill of skills) rows.push({ ...row, kit, skill, seeds });
+    for (const row of rowsOf) for (const kit of kits) for (const skill of skills) rows.push({ ...row, kit, skill, seeds, fp });
     const tasks = rows.flatMap((r) => rowFights(r));
     const res = await runPool(tasks);
     const fights = res.length;

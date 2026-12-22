@@ -12,16 +12,31 @@
 //                       last on the arrow frame (priority, caps, slide 28u, step aside for hud.blocks, else 50%).
 //   board               { prog, left, t } while boardTick events arrive (the Hud prints the prompt lane).
 //   outsideZone         true while a `zone` marker exists and our ship is outside it (the alert lane).
+//   drawPane(ctx, fr, v), paneArrows(ctx, fr, v)   3D mode, instead of draw: once per pane, everything through that pane's own
+//                       camera. v is a viewport of fphud.js (its header lists the fields used here: project, f, yaw, pane.eye,
+//                       cx, cy, X, Y, round, free, arrows, blocks, first). First what lies on the glass (labels, bars, mission
+//                       marks as signs that face the eye), later, over the painted frame, the arrows to what is not on
+//                       screen: they point the way to TURN. The rings, the lead and path lines of the shared view are left
+//                       out: from inside they are flat lines. Planets, pickups and the objective are the pilot's (v.first);
+//                       enemies, escorts, mines and incoming fire show in both.
+//   inside              3D: the words for the prompt lane while our ship is inside a mission ring ("SCANNING 40%"), or null
+//   pathN, pathHit, pathT   the predicted path: points, what it runs into ('sun' | 'impact' | null) and in how many seconds
+//   evZ                 height of the callout being made (the event's z)
+//   wildD               how far away the nearest wild world is (nearestWild)
+// export wildName(w, p), UNKNOWN   what to call a wild world: its name once the crew has been near it or heard of it, else '???'
 // Reads from fr (the Hud's normalised frame): w, dt, time, project(x, y, h, out) -> out { x, y, ok } in CSS px
-//   (scene.project: the one camera, so overlays sit on the picture), hint (missionHint or null; any field may be
-//   missing), view (allegianceView or null), predictPath (optional), and w.player, w.ships, w.planets, w.sun,
-//   w.lock, w.nearPlanet, w.kegs, w.c.
+//   (scene.project: the one camera, so overlays sit on the picture), hint (crewHint or null; any field may be
+//   missing), view (allegianceView or null), predictPath (optional), and w.player, w.ships, w.planets, w.wilds,
+//   w.worlds, w.sun, w.lock, w.nearPlanet, w.kegs, w.c.
 // Per frame: no allocation in the steady state (scratch points, pooled arrows and callouts); the helm
 // path is recomputed every second frame into a Float32Array(2 x 160) owned here.
 import { FACTIONS, SUN, WORLD_R } from '../sim/data.js';
 import { FOCUS_SHARE, TECH } from '../sim/techdata.js';
 import { radarPips, radarRange, isThreat, arcOf } from '../sim/core.js';
+import { hullOf } from '../sim/fp.js';
+import { SITE_WORLD } from '../sim/wilddata.js';
 import { COL, ROLE_COLOR } from './hudkit.js';
+import { broad } from './fphud.js';
 
 let K = null;   // the HudKit of the Hud being drawn (set at the top of draw)
 
@@ -35,12 +50,13 @@ const AIM = { hull: 'AIM: HULL', engine: 'AIM: ENGINE', weapons: 'AIM: WEAPONS',
 const PART_OF = { helm: 'helm', engine: 'engine', reactor: 'reactor', guns: 'weapons', heavy: 'weapons' };
 const RANGE = { plasma: 950, disint: 620, bubble: 700, storm: 520, scrap: 380 };   // fallbacks while TECH is a stub
 // Arrow priorities (3.6.2) and per-kind caps for the whole view.
-const PRI = { obj: 0, inc: 1, prot: 2, tgt: 3, boss: 4, pick: 5, planet: 6, threat: 7 };
-const CAP = { obj: 1, inc: 2, prot: 2, tgt: 3, boss: 2, pick: 3, planet: 3, threat: 5 };
+const PRI = { obj: 0, inc: 1, prot: 2, tgt: 3, boss: 4, pick: 5, planet: 6, wild: 6.5, threat: 7 };
+const CAP = { obj: 1, inc: 2, prot: 2, tgt: 3, boss: 2, pick: 3, planet: 3, wild: 1, threat: 5 };
 const KINDS = Object.keys(PRI);
 const GATE_N = 7, GATE_STEP = 28, NEAR = 26;
 const NODASH = [], DASH26 = [2, 6], DASH77 = [7, 7], DASH39 = [3, 9], DASH45 = [4, 5], DASH108 = [10, 8], DASH68 = [6, 8], DASH1412 = [14, 10], DASH34 = [3, 4], DASH65 = [6, 5], DASH129 = [12, 9], DASH46 = [4, 6];
 
+const angDiff = (a, b) => { let d = (a - b) % TAU; if (d > Math.PI) d -= TAU; if (d < -Math.PI) d += TAU; return d; };
 const dfmt = (d) => (d >= 1000 ? (d / 1000).toFixed(1) + 'k' : String(Math.round(d / 10) * 10));
 const dkey = (d) => (d >= 1000 ? 100000 + Math.round(d / 100) : Math.round(d / 10));
 const clamp = (v, a, b) => (v < a ? a : v > b ? b : v);
@@ -54,12 +70,25 @@ function gunRange(s) {
   return t?.mk?.[g.mk - 1]?.range || t?.range || RANGE[g.id] || 950;
 }
 
+// Wild worlds: a name once the crew has been near (or has heard a rumour of it), and how much of it is explored.
+export const UNKNOWN = '???';
+const EXPLORED = ['3 places to explore', 'Explored 1 of 3', 'Explored 2 of 3', 'All explored!'], UNSEEN = 'New wild world!', RESTOCKED = 'Supplies are back!';
+const WILD_SLOT = 7, WILD_FAR = 4000;   // the first label box of a wild world in 3D; further off than this one is only pointed at between missions
+function metWild(w, p) { const x = w.c && w.c.wild; return !!x && (!!x.seen[p.id] || SITE_WORLD[x.lead] === p.id); }
+export const wildName = (w, p) => (metWild(w, p) ? p.name : UNKNOWN);
+function wildLabel(w, p) {
+  if (!metWild(w, p)) return UNSEEN;
+  let n = 0, again = false;
+  for (const q of p.sites) if (q.done) { n++; if (q.again) again = true; }
+  return again ? RESTOCKED : EXPLORED[n] || EXPLORED[0];
+}
+
 export class Overlays {
   constructor(hud) {
     this.hud = hud;
     this.P = { x: 0, y: 0, ok: false }; this.Q = { x: 0, y: 0, ok: false }; this.S = { x: 0, y: 0, ok: false };
     this.T = { x: 0, y: 0, ok: false };
-    this.path = new Float32Array(2 * 160); this.pathN = 0; this.pathHit = null; this.frame = 0;
+    this.path = new Float32Array(2 * 160); this.pathN = 0; this.pathHit = null; this.pathT = 99; this.frame = 0;
     this.calls = [];                                 // pooled callouts, float texts and shouts
     this.arrows = []; this.nArrows = 0;              // pooled edge arrows
     this.order = [];                                 // arrow draw order (indices), reused
@@ -71,14 +100,22 @@ export class Overlays {
     this.prog = new Float32Array(32); this.rising = new Uint8Array(32);
     this.pickI = new Int16Array(3); this.pickD = new Float64Array(3);
     this.fr = null; this.K = null; this.lbls = new Map();
-    this.pbox = [0, 1, 2].map(() => ({ on: false, x: 0, y: 0, w: 0, h: 0 }));   // planet labels drawn this frame (u)
+    this.pbox = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11].map(() => ({ on: false, x: 0, y: 0, w: 0, h: 0 }));   // planet labels drawn this frame (u)
     this.scene = { project: (x, y, h, out) => this.fr.project(x, y, h, out) };   // for HudKit.groundArc (CSS px)
+    // where this pass draws: the shared view, or one pane (V) with its own glass, arrow frame and blocks
+    this.V = null; this.area = hud.R.free; this.edge = hud.R.arrows; this.bl = hud.blocks;
+    this.hitX = this.hitY = 0;   // where IMPACT was written (classic)
+    this.evZ = 0; this.inside = null; this.H = { a: 1, b: 1, c: 1 };
+    this.words = []; for (let i = 0; i < 28; i++) this.words.push({ x: 0, y: 0, w: 0, h: 0 });   // 3D: where a label already stands in this pane
+    this.nWords = 0; this.hulls = []; for (let i = 0; i < 16; i++) this.hulls.push({ x: 0, y: 0, w: 0, h: 0 }); this.nHulls = 0;   // and where ships are
+    this.ownBox = { x: 0, y: 0, w: 0, h: 0 };   // the callouts over the dashboard: arrows step aside
   }
 
   // ------------------------------------------------------------ events
 
   event(ev) {
     const w = this.hud.w, me = w?.player;
+    this.evZ = Number.isFinite(ev.z) ? ev.z : 0;
     switch (ev.type) {
       case 'collision': {
         if (!ev.player) break;   // only the crew's bumps get callouts (AI-vs-AI bumps happen all over the view)
@@ -150,7 +187,7 @@ export class Overlays {
         for (let i = 1; i < this.calls.length; i++) if (this.calls[i].t > c.t) c = this.calls[i];
       }
     }
-    c.on = true; c.str = str; c.str2 = str2; c.x = x; c.y = y; c.color = color; c.size = size;
+    c.on = true; c.str = str; c.str2 = str2; c.x = x; c.y = y; c.z = this.evZ; c.color = color; c.size = size;
     c.life = life; c.kind = kind; c.t = 0; c.ship = null;
     return c;
   }
@@ -195,21 +232,25 @@ export class Overlays {
   // ------------------------------------------------------------ projection (CSS px -> u)
 
   pr(x, y, h, out) {
-    this.fr.project(x, y, h, out);
+    if (this.V) this.V.project(x, y, h, out); else this.fr.project(x, y, h, out);
     const k = this.K.k;
     out.x /= k; out.y /= k;
     return out;
   }
   inView(p, m = 20) {
-    const R = this.hud.R.free;
+    const R = this.area;
     return p.ok && p.x > R.x - m && p.x < R.x + R.w + m && p.y > R.y - m && p.y < R.y + R.h + m;
   }
   // Screen radius (u) of a world radius r around (x, y).
   rad(x, y, r) {
+    if (this.V) return (r * this.V.f) / Math.max(4, this.deep(x, y, 0));
     this.pr(x, y, 0, this.S); const sx = this.S.x, sy = this.S.y;
     this.pr(x + r, y, 0, this.S);
     return Math.hypot(this.S.x - sx, this.S.y - sy);
   }
+
+  // 3D: how far ahead of the pane's eye a point lies, along its line of sight.
+  deep(x, y, h) { const V = this.V, e = V.pane.eye; return ((x - e.x) * V.cosY + (y - e.y) * V.sinY) * V.cosP + (h - e.z) * V.sinP; }
 
   // A circle or arc on the flight plane (hudkit's groundArc does the projection loop).
   ring(ctx, x, y, r, color, width = 1.5, dash = null, alpha = 1, a0 = 0, a1 = TAU) {
@@ -241,6 +282,320 @@ export class Overlays {
     this.callouts(ctx, fr.time);
     ctx.restore();
     if (s) this.drawArrows(ctx, fr.time);
+  }
+
+  // ------------------------------------------------------------ 3D mode: one pane (91 2)
+
+  drawPane(ctx, fr, v) {
+    this.fr = fr; this.ctx = ctx; K = this.K = this.hud.kit;
+    const w = fr.w, s = w.player;
+    if (v.first) { this.frame++; this.age(fr.dt || 0); this.inside = null; this.outsideZone = false; if (s && s.alive) this.predict(w, s, fr); else this.pathHit = null; }
+    this.enter(v);
+    this.nArrows = 0; for (const k of KINDS) this.count[k] = 0;
+    for (const b of this.pbox) b.on = false;
+    this.nWords = this.nHulls = 0;
+    ctx.save();
+    try {
+      this.hud.fp.clip(ctx, v);
+      if (s && !v.dead) {
+        this.markers3(ctx, w, s, fr.hint, v.first);   // the mission speaks first, then ships, then planets: a later label gives way
+        this.ships3(ctx, w, s, fr);
+        if (v.first) { this.planets3(ctx, w, s, fr.view); this.objectiveArrow(w, s, fr.hint); }
+        this.incomingMarks(ctx, w, s, fr.hint, fr.time);
+        this.boarding3(ctx, w, fr.hint);
+      }
+      this.callouts3(ctx, w, v);
+    } finally { ctx.restore(); this.leave(); }
+  }
+  paneArrows(ctx, fr, v) {
+    if (v.dead || !this.nArrows) return;
+    this.enter(v);
+    try { this.drawArrows(ctx, fr.time); } finally { this.leave(); }
+  }
+  enter(v) { this.V = v; this.area = v.free; this.edge = v.arrows; this.bl = v.blocks; }
+  leave() { const h = this.hud; this.V = null; this.area = h.R.free; this.edge = h.R.arrows; this.bl = h.blocks; }
+
+  // A free place for a label of w x h around (x, y): there, else a step up at a time (dir -1) or down (1). NaN: no room.
+  place(x, y, w, h, dir = -1, tries = 3, hulls = false) {
+    const R = this.area;
+    for (let i = 0; i <= tries; i++, y += dir * h) {
+      if (y - h / 2 < R.y || y + h / 2 > R.y + R.h) return NaN;
+      let ok = true;
+      for (let k = 0; k < this.nWords && ok; k++) { const b = this.words[k]; if (Math.abs(b.x - x) < (b.w + w) / 2 && Math.abs(b.y - y) < (b.h + h) / 2) ok = false; }
+      for (let k = 0; k < this.bl.length && ok; k++) { const b = this.bl[k]; if (x + w / 2 > b.x && x - w / 2 < b.x + b.w && y + h / 2 > b.y && y - h / 2 < b.y + b.h) ok = false; }
+      if (hulls) for (let k = 0; k < this.nHulls && ok; k++) { const b = this.hulls[k]; if (Math.abs(b.x - x) < (b.w + w) / 2 && Math.abs(b.y - y) < (b.h + h) / 2) ok = false; }
+      if (!ok) continue;
+      if (this.nWords < this.words.length) { const b = this.words[this.nWords++]; b.x = x; b.y = y; b.w = w; b.h = h; }
+      return y;
+    }
+    return NaN;
+  }
+  // A ship's name over its bars, stepping up past a neighbour's. must: an order (ESCORT, DISABLE): said even when crowded.
+  word(str, x, y, size, color, must = false) {
+    const R = this.area, w = K.measure(str, size, 700) + 8, X = clamp(x, R.x + w / 2, R.x + R.w - w / 2), Y = this.place(X, y, w, 17);
+    if (Y === Y || must) K.outlined(str, X, Y === Y ? Y : y, size, color);
+  }
+
+  // Is a point hidden from this pane's eye by a planet (other than `self`) or the sun?
+  hidden(w, x, y, self = null) {
+    const e = this.V.pane.eye, dx = x - e.x, dy = y - e.y, l2 = dx * dx + dy * dy || 1;
+    const W = w.worlds || w.planets;
+    for (let i = -1; i < W.length; i++) {
+      const p = i < 0 ? null : W[i];
+      if (p && p === self) continue;
+      const px = p ? p.x : 0, py = p ? p.y : 0, r = (p ? p.radius : SUN.radius) * 0.96;
+      const t = ((px - e.x) * dx + (py - e.y) * dy) / l2;
+      if (t <= 0 || t >= 1) continue;
+      const qx = e.x + dx * t - px, qy = e.y + dy * t - py;
+      if (qx * qx + qy * qy < r * r) return true;
+    }
+    return false;
+  }
+
+  // Ships: what classic tells (bars, names, orders), above the hull as this eye sees it. The ones that matter (orders, the
+  // looked-at ship) come first; in a far-off crowd the others only get what still has room.
+  ships3(ctx, w, s, fr) {
+    const hint = fr.hint, t = fr.time, P = this.P, V = this.V, H = this.H, rr = radarRange(s);
+    const objN = hint ? (Number.isFinite(hint.objN) ? hint.objN : arr(hint.targets)?.length ?? 0) : 0, wing = w.c?.perk?.wingName;
+    for (let pass = 0; pass < 2; pass++) for (let i = 0; i < w.ships.length; i++) {
+      const sh = w.ships[i];
+      if (!sh.alive || sh === s || sh.gone) continue;
+      const d = Math.hypot(sh.x - s.x, sh.y - s.y), ti = inList(hint?.targets, sh.id);
+      const tagged = ti >= 0 && ti < objN, mark = inList(hint?.marks, sh.id) >= 0, prot = inList(hint?.protect, sh.id) >= 0;
+      const order = tagged || mark || prot, look = sh === w.lock;
+      if ((order || look) === (pass === 1)) continue;
+      const threat = isThreat(sh) && d < rr, ram = sh.tele?.kind === 'ram', z = sh.z || 0;
+      this.pr(sh.x, sh.y, z, P);
+      if (!this.inView(P, 10)) {
+        if (prot) this.arrow('prot', sh.x, sh.y, ALLY, 0.9, hint.verb === 'DEFEND' ? 'DEFEND' : 'ESCORT', 'circle', w.t - (sh.lastHitT ?? -9) < 0.6 ? 4 : 0);
+        else if (tagged || mark) this.arrow('tgt', sh.x, sh.y, WARN, 0.9, 'TARGET', null);
+        else if (threat && sh.boss) this.arrow('boss', sh.x, sh.y, ENEMY, ram ? 2.2 : 1.1, 'BOSS', null, ram ? 6 : 0);
+        else if (threat) this.arrow('threat', sh.x, sh.y, ENEMY, ram ? 1.4 : 0.8, null, null, ram ? 6 : 0);
+        continue;
+      }
+      if (!order && !look && (d > rr || this.hidden(w, sh.x, sh.y))) continue;
+      hullOf(sh, H);
+      const u = V.f / Math.max(8, this.deep(sh.x, sh.y, z)), half = broad(sh, V.yaw) * u, up = H.c * u, bw = clamp(half * 1.3, 40, 130), hostile = sh.team === 'E';
+      let y = Math.max(P.y - up - 12, V.free.y + 34);
+      if (this.nHulls < this.hulls.length) { const b = this.hulls[this.nHulls++]; b.x = P.x; b.y = P.y - 8; b.w = 2 * half + 6; b.h = 2 * up + 30; }
+      const bar = this.place(P.x, y - 2, bw + 4, 18, -1, 0);
+      if (bar !== bar && !order && !look) continue;
+      if (tagged || mark || prot || threat || look || sh.team === 'P' || (hostile && (sh.boss || sh.immovable))) {
+        this.miniBar(ctx, P.x - bw / 2, y, bw, 6, clamp(sh.hp / Math.max(1, sh.maxHp), 0, 1), prot || sh.team === 'P' ? ALLY : ENEMY);
+        y -= 7;
+      }
+      if ((sh.shCap || 0) > 0 && !sh.barrier) {   // the arc that faces us: the one that has to go first
+        const fore = sh.oneArc || arcOf(sh, s.x, s.y) === 'fore', cap = (fore ? sh.capFore : sh.capAft) || sh.shCap;
+        this.miniBar(ctx, P.x - bw / 2, y - 3, bw, 5, (fore ? sh.shFore : sh.shAft || 0) / Math.max(1, cap), SHC);
+        y -= 8;
+      }
+      y -= 8;
+      if (order) {
+        const r = Math.max(18, Math.min(Math.max(half, up) * 1.3, 150));
+        this.brackets(ctx, P.x, P.y, r, prot ? ALLY : OBJ);
+        if (mark) {
+          const done = sh.disabled || (typeof hint?.part === 'string' && partDown(sh, hint.part));
+          let tag = 'DISABLE', col = OBJ;
+          if (done) { tag = 'DONE! HOLD FIRE'; col = GOOD; } else if (sh.hp / Math.max(1, sh.maxHp) < 0.4 && Math.sin(t * 8) > -0.3) { tag = 'LIMPING: EASY!'; col = '#ffb347'; }
+          const ty = Math.min(P.y + r + 16, V.free.y + V.free.h - 14);
+          K.outlined(tag, P.x, ty, 15, col);
+          if (!done) K.icon('disable', P.x - K.measure(tag, 15, 700) / 2 - 12, ty, 15, col);
+        }
+      }
+      if (prot) this.word(hint.verb === 'DEFEND' ? 'DEFEND' : 'ESCORT', P.x, y, 15, ALLY, true);
+      else if (sh.team === 'P') {
+        const backup = typeof sh.tag === 'string' && sh.tag.startsWith('patrol:') && !(w.c && w.c.ally === sh.faction), nm = wing && sh.name === wing ? sh.name : backup ? 'BACKUP' : 'ALLY PATROL', nw = K.measure(nm, 14, 700), ny = this.place(P.x, y, nw + 26, 17);
+        if (ny === ny) { K.outlined(nm, P.x + 9, ny, 14, ALLY); if (sh.faction && FACTIONS[sh.faction]) K.emblem(sh.faction, P.x - nw / 2 - 3, ny, 14); }
+      } else if (hostile && sh.name && (order || sh.boss || sh.immovable)) this.word(cut(sh.name, 22), P.x, y, 14, '#ffb3a6', order);
+      else if (sh.team === 'N' && d < 1400) this.word(sh.name && sh.immovable ? cut(sh.name, 22) : FACTIONS[sh.faction]?.short || '', P.x, y, 14, NEUT);
+      else y += 18;
+      if (ram && hostile && Math.sin(t * TAU * 6) > -0.2) this.tag('!! RAMMING', P.x, y - 19, 16, ENEMY);
+    }
+  }
+
+  // Planets: the nearest three get their name, what they think of us and how far it is (or an arrow); others in view a name.
+  planets3(ctx, w, s, view) {
+    const n = Math.min(3, w.planets.length), ids = this.near || (this.near = [-1, -1, -1]);
+    ids[0] = ids[1] = ids[2] = -1;
+    for (let k = 0; k < n; k++) {
+      let best = -1, bd = Infinity;
+      for (let i = 0; i < w.planets.length; i++) { if (i === ids[0] || i === ids[1]) continue; const p = w.planets[i], d = Math.hypot(p.x - s.x, p.y - s.y); if (d < bd) { bd = d; best = i; } }
+      ids[k] = best;
+      if (best >= 0) this.planet3(w, w.planets[best], bd, view, k);
+    }
+    for (let i = 0, k = 3; i < w.planets.length && k < this.pbox.length; i++) if (i !== ids[0] && i !== ids[1] && i !== ids[2]) this.planet3(w, w.planets[i], Math.hypot(w.planets[i].x - s.x, w.planets[i].y - s.y), view, k++);
+    const near = this.nearestWild(w, s);
+    if (near) this.planet3(w, near, this.wildD, view, WILD_SLOT, true);
+    for (let i = 0, k = WILD_SLOT + 1; near && i < w.wilds.length && k < this.pbox.length; i++) if (w.wilds[i] !== near) this.planet3(w, w.wilds[i], Math.hypot(w.wilds[i].x - s.x, w.wilds[i].y - s.y), view, k++);
+  }
+  // The nearest wild world, its distance in this.wildD. It has an arrow of its own, so the three planets keep theirs.
+  nearestWild(w, s) {
+    let best = null, bd = Infinity;
+    if (w.wilds) for (let i = 0; i < w.wilds.length; i++) { const p = w.wilds[i], d = Math.hypot(p.x - s.x, p.y - s.y); if (d < bd) { bd = d; best = p; } }
+    this.wildD = bd;
+    return best;
+  }
+  // Off the view, a wild world is worth an arrow when there is something to do there and nothing more urgent; when the
+  // objective already is a place on it, that arrow is enough.
+  wildArrow(w, p, d) {
+    const h = this.fr.hint, c = w.c;
+    if (h && h.body === p) return;
+    if (d > WILD_FAR) { let open = false; for (const q of p.sites) if (!q.done || q.again) open = true; if (!open || d > 7000 || (c && c.mission) || w.hostilesNear) return; }
+    this.arrow('wild', p.x, p.y, p.color || NEUT, 0.85, this.dlabel(p.id, wildName(w, p), d), null);
+  }
+  planet3(w, p, d, view, slot, close = slot < 3) {
+    const F = FACTIONS[p.faction], P = this.P, R = this.area, rp = this.rad(p.x, p.y, p.radius), wild = p.kind === 'wild', name = wild ? wildName(w, p) : p.name, col = F?.color || p.color || NEUT, sub = F?.color || p.accent || NEUT;
+    this.pr(p.x, p.y, 0, P);
+    if (!this.inView(P, close ? Math.min(rp, 200) : -20)) {
+      if (close && wild) this.wildArrow(w, p, d); else if (close) this.arrow('planet', p.x, p.y, col, 0.85, this.dlabel(p.id, name, d), null);
+      return;
+    }
+    if (wild && rp > this.V.hh * 1.1) return;   // so low over it that it fills the glass: the strip says where we are
+    if (this.hidden(w, p.x, p.y, p)) return;
+    const pv = view?.planets?.[p.id], lbl = close ? this.dlabel(p.id, wild ? wildLabel(w, p) : pv?.label || F?.short || '', d) : '', size = close ? 17 : 14;
+    const icons = close ? (pv?.role === 'ally' ? 18 : 0) + (pv?.home ? 18 : 0) : 0, lw = close ? K.measure(lbl, 14, 700) : 0, half = Math.max(K.measure(name, size, 700), lw + icons) / 2 + 4, h = close ? 38 : 20;
+    const ax = clamp(P.x, R.x + half + 6, R.x + R.w - half - 6);
+    let ay = clamp(P.y - rp - (close ? 34 : 14), R.y + 14, R.y + R.h - h - 6);
+    for (let k = 0; k < this.bl.length; k++) {   // out of the status block and any busy lane
+      const r = this.bl[k];
+      if (ax + half > r.x && ax - half < r.x + r.w && ay + h - 10 > r.y && ay - 10 < r.y + r.h) ay = r.y + r.h + 14;
+    }
+    // two worlds in one line, or a ship in front: the nearer one speaks, a further one steps up or stays quiet
+    ay = this.place(ax, ay + h / 2 - 10, 2 * half, h, -1, close ? 4 : 1, true) - h / 2 + 10;
+    if (ay !== ay) return;
+    const box = this.pbox[slot]; box.on = true; box.x = ax - half; box.y = ay - 10; box.w = 2 * half; box.h = h;
+    if (!close) { K.outlined(name, ax, ay, size, '#c9d6f5'); return; }
+    K.outlined(name, ax, ay, size, '#ffffff');
+    const gx = ax - icons / 2;
+    K.outlined(lbl, gx, ay + 18, 14, sub);
+    let ix = gx + lw / 2 + 11;
+    if (pv?.role === 'ally') { K.icon('star', ix, ay + 18, 14, OBJ); ix += 18; }
+    if (pv?.home) K.icon('house', ix, ay + 18, 14, OBJ);
+  }
+
+  // Mission marks as signs facing the eye: a hoop as big as the place really is (never bigger than the glass), an icon, a
+  // word and the distance. Inside a ring there is no hoop to see, so the prompt lane says how far along it is.
+  markers3(ctx, w, s, hint, pilot) {
+    if (!hint || !Array.isArray(hint.markers)) return;
+    const t = this.fr.time, P = this.P, pi = this.pickI, pd = this.pickD;
+    pi[0] = pi[1] = pi[2] = -1; pd[0] = pd[1] = pd[2] = Infinity;
+    for (let i = 0; i < hint.markers.length; i++) {
+      const m = hint.markers[i];
+      if (!m || !Number.isFinite(m.x) || !Number.isFinite(m.y)) continue;
+      const r = m.r || 120, d = Math.hypot(m.x - s.x, m.y - s.y), k = m.kind;
+      if (pilot && i < 32) { const p = m.prog || 0; this.rising[i] = p > this.prog[i] + 1e-4 ? 1 : p < this.prog[i] ? 0 : this.rising[i]; this.prog[i] = p; }
+      if (pilot && k === 'zone' && d > r) this.outsideZone = true;
+      if (pilot && k === 'ring' && d <= r) { this.inside = i < 32 && this.rising[i] ? this.dlabelPct(i, m.word || m.label || 'SCANNING', clamp(m.prog || 0, 0, 1)) : m.label || 'SCAN'; }
+      if (k === 'incoming' || (!pilot && k !== 'mine' && k !== 'sensor')) continue;
+      this.pr(m.x, m.y, 0, P);
+      const seen = this.inView(P, 0), rs = this.rad(m.x, m.y, r), big = Math.min(this.V.hw, this.V.hh) * 0.86, hoop = clamp(rs, 13, big);
+      if (k === 'pickup' && !seen && d < pd[2]) { let j = 2; while (j > 0 && d < pd[j - 1]) { pd[j] = pd[j - 1]; pi[j] = pi[j - 1]; j--; } pd[j] = d; pi[j] = i; }
+      if (!seen || (k !== 'pickup' && k !== 'mine' && k !== 'gate' && d < r)) continue;
+      switch (k) {
+        case 'site': this.hoop(ctx, P, hoop * (1 + 0.05 * Math.sin(t * 4)), OBJ, 3, null, true); this.sign(P, hoop, 'diamond', this.dlabel(1000 + (i & 63), m.label || 'MISSION', d), OBJ); break;
+        case 'ring': {
+          const pr = clamp(m.prog || 0, 0, 1);
+          this.hoop(ctx, P, hoop, OBJ, 3, null, true);
+          if (pr > 0) { ctx.beginPath(); ctx.arc(P.x, P.y, hoop * 0.86, -Math.PI / 2, -Math.PI / 2 + TAU * pr); ctx.lineWidth = 6; ctx.strokeStyle = OBJ; ctx.stroke(); }
+          this.sign(P, hoop, 'eye', this.dlabel(1000 + (i & 63), m.label || 'SCAN', d), OBJ); break;
+        }
+        case 'gate': {   // a hoop to fly through, standing up in space
+          const st = m.state || 'todo', col = st === 'done' ? GOOD : OBJ, next = st === 'next', a = st === 'todo' ? 0.5 : st === 'done' ? 0.6 : 1;
+          if (rs > big * 2.4) break;
+          ctx.globalAlpha = a; this.hoop(ctx, P, Math.max(13, rs), col, next ? 6 + 1.5 * Math.sin(t * 6) : 3, null, true); ctx.globalAlpha = a;
+          if (rs < big) { K.outlined(String(m.n ?? ''), P.x, P.y - (rs > 40 ? Math.min(rs * 0.5, 60) : 0), next ? 26 : 17, col); if (st === 'done') K.icon('tick', P.x + 15, P.y - 12, 16, GOOD); }
+          if (next) this.sign(P, Math.min(Math.max(13, rs), big), null, this.dlabel(1000 + (i & 63), 'FLY THROUGH', d), OBJ);
+          ctx.globalAlpha = 1; break;
+        }
+        case 'zone': this.hoop(ctx, P, hoop, OBJ, 3, DASH129, rs < big); this.sign(P, hoop, null, this.dlabel(1000 + (i & 63), m.label || 'ZONE', d), OBJ); break;
+        case 'exit': case 'jump': {
+          this.hoop(ctx, P, hoop, OBJ, 3, null, rs < big);
+          for (let j = 0; j < 4; j++) { const a = j * Math.PI / 2 + t; this.chevron(ctx, P.x + Math.cos(a) * hoop * 0.6, P.y + Math.sin(a) * hoop * 0.6, a, Math.min(9, hoop * 0.3), OBJ); }
+          this.sign(P, hoop, null, this.dlabel(1000 + (i & 63), k === 'exit' ? 'EXIT' : 'JUMP', d), OBJ); break;
+        }
+        case 'drop': this.hoop(ctx, P, hoop, OBJ, 3, DASH46, rs < big); K.icon('crate', P.x, P.y, 20, OBJ); this.sign(P, hoop, null, this.dlabel(1000 + (i & 63), 'DROP', d), OBJ); break;
+        case 'pickup': {
+          const q = clamp(this.rad(m.x, m.y, Math.max(30, r)), 15, 90) * (1 + 0.1 * Math.sin(t * 3 + i));
+          this.hoop(ctx, P, q, PICK, 2.4, null, true); if (q < 40) this.plus(ctx, P.x, P.y, 7, PICK);
+          this.sign(P, q, null, this.dlabel(1000 + (i & 63), m.label || 'GRAB IT', d), PICK); break;
+        }
+        case 'sensor': {   // a sentry's hearing: stay out of its bubble
+          const st = m.state || 'calm', col = st === 'calm' ? NEUT : st === 'looking' ? '#ffb02e' : ENEMY;
+          ctx.globalAlpha = st === 'calm' ? 0.5 : 0.7 + 0.3 * Math.sin(t * 14); this.hoop(ctx, P, hoop, col, st === 'calm' ? 2 : 3.4, st === 'calm' ? DASH108 : null, rs < big); ctx.globalAlpha = 1;
+          if (st === 'alarm') K.outlined('!', P.x, P.y - hoop - 12, 24, ENEMY); else if (st === 'looking' || m.marked) K.icon('eye', P.x, P.y - hoop - 12, 20, col);
+          if (m.marked) K.outlined(this.ringLabel(m, r, i), P.x, Math.min(P.y + hoop + 15, this.area.y + this.area.h - 12), 14, NEUT);
+          break;
+        }
+        case 'mine': if (d < 1100) { this.hoop(ctx, P, clamp(rs, 9, 70), '#ffb02e', 2, DASH65, true); K.icon('warn', P.x, P.y, 14, '#ffb02e'); } break;
+      }
+    }
+    if (pilot) for (let j = 0; j < 3; j++) if (pi[j] >= 0) { const m = hint.markers[pi[j]]; this.arrow('pick', m.x, m.y, PICK, 0.8, m.label || null, 'plus'); }
+  }
+  hoop(ctx, P, r, col, lw, dash, shown) {
+    if (!shown) return;
+    ctx.beginPath(); ctx.arc(P.x, P.y, r, 0, TAU);
+    if (dash) ctx.setLineDash(dash);
+    ctx.strokeStyle = 'rgba(5,8,22,0.6)'; ctx.lineWidth = lw + 3; ctx.stroke(); ctx.strokeStyle = col; ctx.lineWidth = lw; ctx.stroke();
+    if (dash) ctx.setLineDash(NODASH);
+  }
+  // The words over a hoop, kept on the glass and off the lanes.
+  sign(P, r, icon, str, col) {
+    const R = this.area, tw = K.measure(str, 15, 700), w = tw + (icon ? 20 : 0), x = clamp(P.x, R.x + w / 2 + 8, R.x + R.w - w / 2 - 8);
+    let y = Math.max(P.y - r - 14, R.y + 14);
+    for (let k = 0; k < this.bl.length; k++) { const b = this.bl[k]; if (x + w / 2 > b.x && x - w / 2 < b.x + b.w && y + 9 > b.y && y - 9 < b.y + b.h) y = b.y + b.h + 14; }
+    let free = this.place(x, y, w + 10, 18, -1, 4);
+    if (free !== free) free = this.place(x, y + 18, w + 10, 18, 1, 5);
+    if (free === free) y = free;
+    if (icon) K.icon(icon, x - w / 2 + 7, y, 15, col);
+    K.outlined(str, x + (icon ? 10 : 0), y, 15, col);
+  }
+
+  boarding3(ctx, w, hint) {
+    const b = this.board;
+    if (!b) return;
+    let mark = null;
+    const ids = arr(hint?.marks)?.length ? hint.marks : arr(hint?.spare);
+    if (ids) for (const id of ids) { const sh = w.byId?.get(id); if (sh?.alive) { mark = sh; break; } }
+    const x = mark ? mark.x : hint?.point?.x, y = mark ? mark.y : hint?.point?.y, P = this.P;
+    if (!Number.isFinite(x) || !Number.isFinite(y)) return;
+    this.pr(x, y, mark ? mark.z || 0 : 0, P);
+    if (!this.inView(P, 0)) return;
+    const r = clamp(this.rad(x, y, mark ? mark.radius * 1.5 : 80), 30, 170);
+    ctx.globalAlpha = 0.45; this.hoop(ctx, P, r, OBJ, 3, null, true); ctx.globalAlpha = 1;
+    ctx.beginPath(); ctx.arc(P.x, P.y, r, -Math.PI / 2, -Math.PI / 2 + TAU * clamp(b.prog, 0, 1)); ctx.lineWidth = 7; ctx.strokeStyle = OBJ; ctx.stroke();
+  }
+
+  // Callouts float up from where they happened. What happens to our own ship has no place on the glass (we are inside it):
+  // those words rise over the pilot's dashboard, one under the other.
+  callouts3(ctx, w, v) {
+    const P = this.P, me = w.player;
+    let own = 0;
+    for (const c of this.calls) {
+      if (!c.on) continue;
+      const sh = c.ship && c.ship.alive !== false ? c.ship : null, x = sh ? sh.x : c.x, y = sh ? sh.y : c.y, z = sh ? sh.z || 0 : c.z || 0;
+      const mine = me && (sh === me || (!sh && Math.hypot(x - me.x, y - me.y) < me.radius * 1.6 + 12)), a = clamp(Math.min(1, (c.life - c.t) * 2.5, c.t * 12 + 0.3), 0, 1);
+      let X, Y;
+      if (mine) { if (!v.first || v.dead) continue; X = v.X; Y = v.Y + 74 - Math.min(16, c.t * 14) + own * 26; own++; if (own > 3) continue; const b = this.ownBox; if (own === 1) v.blocks.push(b); b.x = X - 100; b.y = v.Y + 48; b.w = 200; b.h = 26 + own * 26; } else {
+        this.pr(x, y, z, P);
+        if (!this.inView(P, 0) || this.deep(x, y, z) < 6) continue;
+        X = P.x; Y = P.y - 22 - c.t * 26 - (sh ? Math.min(90, this.rad(x, y, sh.radius * 0.7)) : 0);
+      }
+      ctx.globalAlpha = a;
+      if (c.kind === 'ram') {
+        const sc = c.t < 0.15 ? 1.6 - 0.6 * (c.t / 0.15) : 1;
+        ctx.save(); ctx.translate(X, Y); ctx.scale(sc, sc); this.burst(ctx, 0, 0, 62, 34, OBJ); K.outlined(c.str, 0, 0, 26, '#ffffff', 'center', 700); ctx.restore();
+        if (c.str2) K.outlined(c.str2, X, Y + 44, 15, '#fff27a');
+      } else {
+        const sc = c.kind === 'shout' && c.t < 0.12 ? 1.3 - 2.5 * c.t : 1;
+        if (sc !== 1) { ctx.save(); ctx.translate(X, Y); ctx.scale(sc, sc); K.outlined(c.str, 0, 0, c.size, c.color, 'center', 700); ctx.restore(); } else K.outlined(c.str, X, Y, c.size, c.color, 'center', 700);
+        if (c.kind === 'dent') {
+          const tw = K.measure(c.str, c.size, 700);
+          K.icon('dent', X - tw / 2 - 12, Y, 16, c.color);
+          if (c.str2) K.outlined(c.str2, X + tw / 2 + 22, Y + 2, 14, '#ffd0a0', 'center', 700);
+        }
+      }
+      ctx.globalAlpha = 1;
+    }
   }
 
   age(dt) {
@@ -385,13 +740,13 @@ export class Overlays {
   }
   // An outlined world label kept inside the free view horizontally.
   tag(str, x, y, size, color) {
-    const R = this.hud.R.free, hw = K.measure(str, size, 700) / 2 + 4;
+    const R = this.area, hw = K.measure(str, size, 700) / 2 + 4;
     K.outlined(str, clamp(x, R.x + hw, R.x + R.w - hw), y, size, color);
   }
 
   objectiveArrow(w, s, hint) {
     const p = hint && hint.point;
-    if (!p || !Number.isFinite(p.x) || !Number.isFinite(p.y)) return;
+    if (!p || !Number.isFinite(p.x) || !Number.isFinite(p.y) || (this.V && this.inside)) return;   // 3D: in the ring already
     this.pr(p.x, p.y, 0, this.P);
     if (this.inView(this.P, -10)) return;
     const d = Math.hypot(p.x - s.x, p.y - s.y);
@@ -516,13 +871,7 @@ export class Overlays {
 
   helm(ctx, w, s, fr) {
     const P = this.P, Q = this.Q;
-    const pips = radarPips(s);
-    if (fr.predictPath && (this.frame & 1 || this.pathN === 0)) {
-      const res = fr.predictPath(w, s, 6 + 5 * pips, Math.min(160, 50 + 20 * pips), this.path);
-      this.pathN = res ? Math.min(160, res.n | 0) : 0;
-      const hit = res?.hit;
-      this.pathHit = hit ? (hit === 'sun' || hit.kind === 'sun' || hit.id === 'sun' ? 'sun' : 'impact') : null;
-    }
+    this.predict(w, s, fr);
     if (this.pathN > 1) {
       this.pr(s.x, s.y, 0, P);
       ctx.beginPath(); ctx.moveTo(P.x, P.y);
@@ -534,7 +883,18 @@ export class Overlays {
       ctx.setLineDash(DASH77); ctx.lineDashOffset = -fr.time * 30;
       ctx.strokeStyle = this.pathHit ? WARN : 'rgba(150,225,255,0.85)'; ctx.lineWidth = 2; ctx.stroke();
       ctx.setLineDash(NODASH); ctx.lineDashOffset = 0;
-      if (this.pathHit) K.outlined(this.pathHit === 'sun' ? 'SUN!' : 'IMPACT', lx, ly - 14, 14, WARN);
+      if (this.pathHit) { K.outlined(this.pathHit === 'sun' ? 'SUN!' : 'IMPACT', lx, ly - 14, 14, WARN); this.hitX = lx; this.hitY = ly - 14; }
+    }
+  }
+
+  predict(w, s, fr) {
+    const pips = radarPips(s);
+    if (fr.predictPath && (this.frame & 1 || this.pathN === 0)) {
+      const res = fr.predictPath(w, s, 6 + 5 * pips, Math.min(160, 50 + 20 * pips), this.path);
+      this.pathN = res ? Math.min(160, res.n | 0) : 0;
+      const hit = res?.hit;
+      this.pathHit = hit ? (hit === 'sun' || hit.kind === 'sun' || hit.id === 'sun' ? 'sun' : 'impact') : null;
+      this.pathT = (this.pathN * (6 + 5 * pips)) / Math.min(160, 50 + 20 * pips);
     }
   }
 
@@ -726,6 +1086,7 @@ export class Overlays {
       if (d < da) { c = b; dc = db; b = a; db = da; a = p; da = d; } else if (d < db) { c = b; dc = db; b = p; db = d; } else if (d < dc) { c = p; dc = d; }
     }
     this.planet(ctx, s, a, da, view, 0); this.planet(ctx, s, b, db, view, 1); this.planet(ctx, s, c, dc, view, 2);
+    this.planet(ctx, s, this.nearestWild(w, s), this.wildD, view, 3);   // and the nearest wild one, on top of those
   }
   // A planet in view gets its name and allegiance under the disc; when that spot is off the view (a big planet at the
   // edge), on the rim facing our ship instead. Either way the two lines stay inside the free view, clear of the
@@ -734,7 +1095,7 @@ export class Overlays {
     const box = this.pbox[slot];
     box.on = false;
     if (!p) return;
-    const F = FACTIONS[p.faction], P = this.P;
+    const F = FACTIONS[p.faction], P = this.P, wild = p.kind === 'wild', w = this.fr.w, name = wild ? wildName(w, p) : p.name, col = F?.color || p.color || NEUT, sub = F?.color || p.accent || NEUT;
     this.pr(p.x, p.y, 0, P);
     const pv = view?.planets?.[p.id];
     const rp = this.rad(p.x, p.y, p.radius);
@@ -747,9 +1108,9 @@ export class Overlays {
         const dx = this.Q.x - cx, dy = this.Q.y - cy, l = Math.hypot(dx, dy) || 1, o = Math.min(rp + 26, l * 0.75);
         ax = cx + (dx / l) * o; ay = cy + (dy / l) * o - 9;
       }
-      const lbl = pv?.label || F?.short || '';
+      const lbl = wild ? wildLabel(w, p) : pv?.label || F?.short || '';
       const icons = (pv?.role === 'ally' ? 18 : 0) + (pv?.home ? 18 : 0), lw = K.measure(lbl, 14, 700);
-      const nw = K.measure(p.name, 16, 700), half = Math.max(nw, lw + icons) / 2 + 4;
+      const nw = K.measure(name, 16, 700), half = Math.max(nw, lw + icons) / 2 + 4;
       ax = clamp(ax, R.x + half, R.x + R.w - half); ay = clamp(ay, R.y + 12, R.y + R.h - 32);
       // step out of the status block and radar (and any lane that is busy this frame)
       const bl = this.hud.blocks;
@@ -760,14 +1121,23 @@ export class Overlays {
           ay = below <= R.y + R.h - 32 && (Math.abs(below - ay) <= Math.abs(above - ay) || above < R.y + 12) ? below : above;
         }
       }
+      const m = wild && this.fr.hint?.body === p ? this.fr.hint.markers[0] : null;
+      if (m) {   // its scan ring has a word of its own under it: stand clear of that
+        this.pr(m.x, m.y + m.r, 0, this.Q);
+        const qy = this.Q.y + 14;
+        if (Math.abs(this.Q.x - ax) < half + 60 && ay - 10 < qy + 10 && ay + 28 > qy - 10) ay = qy + 24 < R.y + R.h - 32 ? qy + 24 : qy - 40;
+      }
+      if (wild && this.pathHit && Math.abs(this.hitX - ax) < half + 34 && ay - 12 < this.hitY + 10 && ay + 28 > this.hitY - 10) {   // and IMPACT, where our path meets it
+        ay = this.hitY + 24 < R.y + R.h - 32 ? this.hitY + 24 : this.hitY - 40;
+      }
       box.on = true; box.x = ax - half; box.y = ay - 10; box.w = 2 * half; box.h = 38;
-      K.outlined(p.name, ax, ay, 16, '#ffffff');
+      K.outlined(name, ax, ay, 16, '#ffffff');
       const gx = ax - icons / 2;
-      K.outlined(lbl, gx, ay + 18, 14, F?.color || NEUT);
+      K.outlined(lbl, gx, ay + 18, 14, sub);
       let ix = gx + lw / 2 + 11;
       if (pv?.role === 'ally') { K.icon('star', ix, ay + 18, 14, OBJ); ix += 18; }
       if (pv?.home) K.icon('house', ix, ay + 18, 14, OBJ);
-    } else this.arrow('planet', p.x, p.y, F?.color || NEUT, 0.85, this.dlabel(p.id, p.name, d), null);
+    } else if (wild) this.wildArrow(w, p, d); else this.arrow('planet', p.x, p.y, col, 0.85, this.dlabel(p.id, name, d), null);
   }
 
   // ------------------------------------------------------------ callouts, floats, shouts (3.6.5)
@@ -836,7 +1206,9 @@ export class Overlays {
     let a = this.arrows[this.nArrows];
     if (!a) { a = {}; this.arrows[this.nArrows] = a; }
     this.nArrows++;
-    const s = this.fr.w.player, R = this.hud.R.arrows, P = this.P;
+    const s = this.fr.w.player, R = this.edge, P = this.P;
+    a.kind = kind; a.pri = PRI[kind]; a.color = color; a.size = size; a.label = label; a.tail = tail; a.blink = blink; a.alpha = 1;
+    if (this.V) { this.turnTo(a, x, y); return; }
     // origin: our ship on screen, kept inside the frame
     this.pr(s.x, s.y, 0, P);
     const ox = clamp(P.x, R.x + 1, R.x + R.w - 1), oy = clamp(P.y, R.y + 1, R.y + R.h - 1);
@@ -849,13 +1221,24 @@ export class Overlays {
     const ty = dy > 0 ? (R.y + R.h - oy) / dy : dy < 0 ? (R.y - oy) / dy : 1e9;
     const tt = Math.min(tx, ty);
     a.x = ox + dx * tt; a.y = oy + dy * tt; a.dx = dx; a.dy = dy;
-    a.kind = kind; a.pri = PRI[kind]; a.color = color; a.size = size; a.label = label; a.tail = tail; a.blink = blink; a.alpha = 1;
+  }
+  // 3D: which way to turn. Ahead but off the glass: toward where it would be. Beside us: left or right. Further round the
+  // arrow sinks along the edge, and at the bottom the thing is right behind.
+  turnTo(a, x, y) {
+    const V = this.V, R = this.edge, P = this.P, e = V.pane.eye, rel = angDiff(Math.atan2(y - e.y, x - e.x), V.yaw), far = Math.abs(rel);
+    this.pr(x, y, 0, P);
+    let dx, dy;
+    if (P.ok && far < 1.1) { dx = P.x - V.cx; dy = P.y - V.cy; } else { const q = Math.max(0, far - Math.PI / 2); dx = (rel < 0 ? -1 : 1) * Math.cos(q); dy = Math.sin(q); }
+    const l = Math.hypot(dx, dy) || 1; dx /= l; dy /= l;
+    const ox = R.x + R.w / 2, oy = R.y + R.h / 2;
+    const tt = Math.min(dx ? R.w / 2 / Math.abs(dx) : 1e9, dy ? R.h / 2 / Math.abs(dy) : 1e9);
+    a.x = ox + dx * tt; a.y = oy + dy * tt; a.dx = dx; a.dy = dy;
   }
 
   drawArrows(ctx, time) {
     const n = this.nArrows;
     if (!n) return;
-    const R = this.hud.R.arrows, per = 2 * (R.w + R.h);
+    const R = this.edge, per = 2 * (R.w + R.h);
     const ord = this.order; ord.length = n;
     for (let i = 0; i < n; i++) ord[i] = i;
     // stable insertion sort by priority
@@ -894,12 +1277,17 @@ export class Overlays {
     }
   }
   // Unit step into the frame from a point on its edge.
-  inX(x) { const R = this.hud.R.arrows; return x <= R.x + 0.5 ? 1 : x >= R.x + R.w - 0.5 ? -1 : 0; }
-  inY(y) { const R = this.hud.R.arrows; return y <= R.y + 0.5 ? 1 : y >= R.y + R.h - 0.5 ? -1 : 0; }
+  inX(x) { const R = this.edge; if (this.V && this.V.round) return clamp((R.x + R.w / 2 - x) / (R.w / 2), -1, 1); return x <= R.x + 0.5 ? 1 : x >= R.x + R.w - 0.5 ? -1 : 0; }
+  inY(y) { const R = this.edge; if (this.V && this.V.round) return clamp((R.y + R.h / 2 - y) / (R.h / 2), -1, 1); return y <= R.y + 0.5 ? 1 : y >= R.y + R.h - 0.5 ? -1 : 0; }
   // Where an arrow's label sits for an arrow at (x, y): inward from the edge, kept inside the frame.
   labelAt(a, x, y) {
     if (!a.label) return;
-    const R = this.hud.R.arrows, s = a.size;
+    const R = this.edge, s = a.size;
+    if (this.V) {   // clear of its own arrowhead: a long name beside a left or right arrow starts after it
+      a.lx = clamp(x - a.dx * (18 * s + 8 + a.tw / 2), R.x + a.tw / 2 - 8, R.x + R.w - a.tw / 2 + 8);
+      a.ly = clamp(y - a.dy * (22 * s + 8), R.y - 6, R.y + R.h + 6);
+      return;
+    }
     a.lx = clamp(x - a.dx * (30 * s + 14), R.x + a.tw / 2 + 2, R.x + R.w - a.tw / 2 - 2);
     a.ly = clamp(y - a.dy * (24 * s + 6), R.y + 9, R.y + R.h - 9);
   }
@@ -913,9 +1301,14 @@ export class Overlays {
       if (a.label && Math.abs(a.lx - b.x) < a.tw / 2 + 12 && Math.abs(a.ly - b.y) < 18) return false;
       if (b.label && Math.abs(b.lx - x) < b.tw / 2 + 12 && Math.abs(b.ly - y) < 18) return false;
     }
-    const bl = this.hud.blocks;
+    const bl = this.bl;
     if (bl) for (let k = 0; k < bl.length; k++) if (this.hits(a, x, y, bl[k])) return false;
-    for (let k = 0; k < 3; k++) if (this.pbox[k].on && this.hits(a, x, y, this.pbox[k])) return false;
+    for (let k = 0, n = this.V ? this.pbox.length : 4; k < n; k++) if (this.pbox[k].on && this.hits(a, x, y, this.pbox[k])) return false;
+    // 3D: an arrow to a far world gives way to the names and bars on the glass (danger and mission arrows stay where they point)
+    if (this.V && a.label && (a.kind === 'planet' || a.kind === 'wild')) for (let k = 0; k < this.nWords; k++) {
+      const b = this.words[k];
+      if (Math.abs(b.x - a.lx) < (b.w + a.tw) / 2 + 4 && Math.abs(b.y - a.ly) < (b.h + 16) / 2) return false;
+    }
     return true;
   }
   hits(a, x, y, r) {
@@ -923,7 +1316,7 @@ export class Overlays {
     return !!a.label && a.lx + a.tw / 2 > r.x && a.lx - a.tw / 2 < r.x + r.w && a.ly + 9 > r.y && a.ly - 9 < r.y + r.h;
   }
   perim(x, y) {
-    const R = this.hud.R.arrows;
+    const R = this.edge;
     const dl = Math.abs(x - R.x), dr = Math.abs(x - R.x - R.w), dt = Math.abs(y - R.y), db = Math.abs(y - R.y - R.h);
     const m = Math.min(dl, dr, dt, db);
     if (m === dt) return clamp(x - R.x, 0, R.w);
@@ -932,8 +1325,12 @@ export class Overlays {
     return 2 * R.w + R.h + clamp(R.y + R.h - y, 0, R.h);
   }
   fromPerim(t, out) {
-    const R = this.hud.R.arrows;
+    const R = this.edge;
     if (t < R.w) { out.x = R.x + t; out.y = R.y; } else if (t < R.w + R.h) { out.x = R.x + R.w; out.y = R.y + t - R.w; } else if (t < 2 * R.w + R.h) { out.x = R.x + R.w - (t - R.w - R.h); out.y = R.y + R.h; } else { out.x = R.x; out.y = R.y + R.h - (t - 2 * R.w - R.h); }
+    if (this.V && this.V.round) {   // a round glass: from the corner of its box in to its rim
+      const hx = R.w / 2, hy = R.h / 2, ux = (out.x - R.x - hx) / hx, uy = (out.y - R.y - hy) / hy, l = Math.hypot(ux, uy);
+      if (l > 1) { out.x = R.x + hx + (ux / l) * hx; out.y = R.y + hy + (uy / l) * hy; }
+    }
     return out;
   }
 

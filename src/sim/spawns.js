@@ -87,7 +87,7 @@ const levelOk = (sp, L) => (sp.minL == null || L >= sp.minL) && (sp.maxL == null
 export function clearance(w, x, y, skip = null) {
   const dSun = Math.hypot(x, y);
   let score = Math.min(dSun - 1900, WORLD_R - 900 - dSun);
-  for (const o of w.planets) if (o !== skip) score = Math.min(score, Math.hypot(o.x - x, o.y - y) - o.radius - 900);
+  for (const o of w.worlds) if (o !== skip) score = Math.min(score, Math.hypot(o.x - x, o.y - y) - o.radius - 900);
   return score;
 }
 

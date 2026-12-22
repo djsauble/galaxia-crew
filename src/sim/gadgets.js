@@ -222,7 +222,7 @@ export function blinkDest(w, s, dir, dist, out) {
 function clearAt(w, s, x, y) {
   const r = s.radius, d2 = x * x + y * y, hot = SUN.heatR + r;
   if (d2 >= WORLD_R * WORLD_R || d2 <= hot * hot) return false;
-  if (inAny(x, y, r + 20, w.planets) || inAny(x, y, r + 20, w.asteroids)) return false;
+  if (inAny(x, y, r + 20, w.worlds) || inAny(x, y, r + 20, w.asteroids)) return false;
   for (const p of w.props) {
     if (p.kind === 'rock' && (p.x - x) ** 2 + (p.y - y) ** 2 < (p.r + r + 20) ** 2) return false;
   }

@@ -6,6 +6,9 @@
 //   node tests/missions.mjs sweep [--seeds 12] [--skills kid,ok,ace] [--tpl a,b] [--levels all|spread|low]
 //                                       the balance sweep (30 7.2, D42 bands): prints, never fails
 //   node tests/missions.mjs <tpl> [level] [skill] [seed] [kit]   one verbose run
+//   node tests/missions.mjs --fp            npm test too: --quick once more in 3D mode (sim/fp.js). Every mission has to be
+//                                       won there as well (the boards are left out: they know nothing of the view)
+//   Any of the others takes --fp to fly in 3D; sweep --fp --hands flies with a family's thumbs (lib/hands.mjs)
 // runTemplate({ tpl, level, skill, seed, kit }) flies one mission headless (30 7.1): the crew of that level's
 // reference loadout, the template's offer drawn from a real board, accepted, the crew parked 1900 short of the
 // first stage, then botControls → simStep with the harness doing hail and warp, until missionDone or maxT.
@@ -24,11 +27,13 @@ import { choose } from '../src/sim/dialogs.js';
 import { planetById } from '../src/sim/world.js';
 import { killShip } from '../src/sim/damage.js';
 import { spawnShip } from '../src/sim/enemies.js';
+import { setFp } from '../src/sim/fp.js';
 import { NPC_NAMES, CARGO, REP, rivalsOf } from '../src/sim/campdata.js';
 import { FACTIONS, FACTION_IDS, WAR_FACTIONS, PLANETS } from '../src/sim/data.js';
 import { HULLS } from '../src/sim/hulldata.js';
 import { makeRng } from '../src/sim/util.js';
 import { isMain } from './lib/cli.mjs';
+import { makeHands, handsControls } from './lib/hands.mjs';
 
 const KITS = ['men', 'plush', 'fantasy', 'pirates'];
 const ALL = Object.values(MISSIONS);
@@ -44,17 +49,23 @@ const kitOf = (T) => (T.pool === 'common' || (!T.faction && !T.planet) ? KITS[NO
 
 // ---------------------------------------------------------------- one run
 
-// opts: tpl, level, skill, seed, kit, cls (finale hull class), stock (tricannon, no tech), fleet, legend, revive,
+// opts: tpl, level, skill, seed, kit, cls (finale hull class), stock (tricannon, no tech), fleet, legend, revive, fp (3D mode), hands
+// (3D: a family's hands on two pads, lib/hands.mjs, instead of the bots' own),
 // maxT (sim seconds, 600 by default: 30 7.1), hook(w, m, r, ctl) → 'stop' ends the run early.
 // → { tpl, level, kit, cls, win, firstTry, tries, fails, deaths, time, t, minHp, bonus, stageTimes, partPresses,
 //     uses, tally, err }
 export function runTemplate(opts) {
-  const w = newWorld(opts.seed ?? 1);
+  const w = worldFor(opts);
   const info = setup(w, opts);
   if (!info) return blank(opts, 'no offer: the template never showed up on a board');
   return fly(w, info, opts);
 }
 
+function worldFor(o) {
+  const w = newWorld(o.seed ?? 1);
+  if (o.fp) setFp(w, true);
+  return w;
+}
 function setup(w, o) {
   return buildScenario(w, {
     kind: 'tpl', tpl: o.tpl, level: o.level, kit: o.kit, cls: o.cls, fleet: o.fleet, legend: o.legend, revive: o.revive,
@@ -66,7 +77,7 @@ const blank = (o, err) => ({ tpl: o.tpl, level: o.level ?? null, kit: o.kit ?? n
 
 function fly(w, info, o) {
   const c = w.c, m = info.mission;
-  const bot = makeBot(o.skill || 'ok', o.seed ?? 1);
+  const H = o.hands && w.fp ? makeHands(o.skill || 'ok', o.seed ?? 1) : null, bot = H ? H.bot : makeBot(o.skill || 'ok', o.seed ?? 1);
   const r = { ...blank(o, null), level: info.level, kit: info.kit, cls: info.cls, minHp: 1 };
   const maxT = o.maxT ?? 600, t0 = w.t, deaths0 = c.deaths;
   w.tally = {};
@@ -85,7 +96,7 @@ function fly(w, info, o) {
         }
         if (hint.warpTo && !warpBlocked(w)) { const pl = planetById(w, hint.warpTo); if (pl) warpTo(w, pl); }
       }
-      const ctl = botControls(w, bot, DT);
+      const ctl = H ? handsControls(w, H, DT) : botControls(w, bot, DT);
       if (o.hook && o.hook(w, m, r, ctl) === 'stop') { r.stopped = true; break; }
       if (ctl.weapons.sub) r.partPresses++;
       simStep(w, ctl, DT);
@@ -200,14 +211,14 @@ export const TASKS = {
 
   // 30 7.1 check 4: play to stage i, save (strip, JSON), load into a fresh world, resume at the checkpoint, win.
   saveload(o) {
-    const w = newWorld(o.seed);
+    const w = worldFor(o);
     const info = setup(w, o);
     if (!info) return { ok: false, why: 'no offer' };
     let snap = null;
     const r1 = fly(w, info, { ...o, hook: (w2, m) => (m.stage === o.stage && m.rt && m.rt.state === 'active' && (snap = JSON.parse(JSON.stringify(stripMission(m))), 'stop')) || null });
     if (!snap) return { ok: false, why: `never reached stage ${o.stage}${r1.err ? `: ${r1.err}` : r1.win ? ' (finished first)' : ''}` };
     if (snap.rt !== undefined || snap.stage !== snap.cp || snap.cp > o.stage) return { ok: false, why: `stripMission: stage ${snap.stage} cp ${snap.cp} rt ${snap.rt !== undefined}` };
-    const w2 = newWorld(o.seed);
+    const w2 = worldFor(o);
     const info2 = setup(w2, { ...o, revive: snap });
     if (!info2) return { ok: false, why: 'reviveMission refused the save' };
     const m2 = info2.mission;
@@ -220,7 +231,7 @@ export const TASKS = {
   // checkpoint, or the same stage after the 4 s beat), ease rises, the bonus is lost, nothing that lived before is
   // left, and the mission is still completed.
   retry(o) {
-    const w = newWorld(o.seed);
+    const w = worldFor(o);
     const info = setup(w, o);
     if (!info) return { ok: false, why: 'no offer' };
     const st = MISSIONS[o.tpl].stages[o.stage];
@@ -258,14 +269,14 @@ export const TASKS = {
 
   // 30 7.1 check 7: every stage of a template spawned at level 8 (or its legend variant): finite numbers.
   level8(o) {
-    const w = newWorld(o.seed);
+    const w = worldFor(o);
     const info = setup(w, { ...o, level: 8, cls: 3 });
     if (!info) return { ok: false, why: 'no offer' };
     const base = JSON.parse(JSON.stringify(stripMission(info.mission)));
     const problems = [];
     let ships = 0;
     for (let i = 0; i < MISSIONS[o.tpl].stages.length; i++) {
-      const w2 = newWorld(o.seed);
+      const w2 = worldFor(o);
       let info2 = null, m = null;
       try {
         info2 = setup(w2, { ...o, level: 8, cls: 3, revive: { ...base, stage: i, cp: i } });
@@ -621,8 +632,9 @@ function sceneHint(over) {
     ...over,
   };
 }
+let sceneFp = false;
 function sceneWorld(seed, level = 1, kit = 'men') {
-  const w = newWorld(seed);
+  const w = worldFor({ seed, fp: sceneFp });
   const c = newCampaign('adventurers');
   startCampaign(w, c);
   c.encT = 1e9;
@@ -782,11 +794,12 @@ TASKS.run = function run(o) {
   return { ...r, alarmForced: forced, popped };
 };
 
-async function runTier(full) {
+async function runTier(full, fp) {
   const t0 = Date.now();
   let passed = 0, failed = 0;
   const report = (ok, line) => { if (ok) passed++; else failed++; console.log(`${ok ? 'ok  ' : 'FAIL'} ${line}`); };
   // 0. the behaviours in staged scenes (no worker needed)
+  sceneFp = !!fp;
   for (const [name, fn] of Object.entries(SCENES)) {
     let r;
     try { r = fn(); } catch (e) { r = { ok: false, why: `threw ${String((e && e.stack) || e).split('\n').slice(0, 3).join(' | ')}` }; }
@@ -795,7 +808,11 @@ async function runTier(full) {
   // 6. static checks (no worker needed)
   const sp = staticChecks();
   report(!sp.length, `6 static checks on MISSIONS (${ALL.length} templates)${sp.length ? `\n      ${sp.slice(0, 30).join('\n      ')}${sp.length > 30 ? `\n      … ${sp.length - 30} more` : ''}` : ''}`);
-  const tasks = tierTasks(full);
+  let tasks = tierTasks(full);
+  if (fp) { // the boards and the static checks know nothing of the view
+    tasks = tasks.filter((t) => t.task !== 'boards');
+    for (const t of tasks) t.args.fp = true;
+  }
   const det = {};
   const disablers = new Set(ALL.filter((T) => T.stages.some((st) => st.obj === 'disable')).map((T) => T.id));
   const presses = [];
@@ -823,7 +840,7 @@ async function runTier(full) {
   // 9. the helping hand: every mission with a disable stage needs fewer than 10 target-part presses
   const many = presses.filter((r) => r.partPresses >= 10);
   report(presses.length > 0 && !many.length, `9 target-part presses under 10 in ${presses.length} disable runs${many.length ? `: ${many.map((r) => `${r.tpl} ${r.partPresses}`).join(', ')}` : ` (max ${Math.max(0, ...presses.map((r) => r.partPresses))})`}`);
-  console.log(`\nmissions ${full ? '--full' : '--quick'}: ${passed} passed, ${failed} failed (${Math.round((Date.now() - t0) / 1000)} s)`);
+  console.log(`\nmissions ${full ? '--full' : '--quick'}${fp ? ' --fp' : ''}: ${passed} passed, ${failed} failed (${Math.round((Date.now() - t0) / 1000)} s)`);
   if (failed) process.exitCode = 1;
 }
 
@@ -871,7 +888,8 @@ function sweepLevels(T, mode) {
   return Array.from({ length: hi - lo + 1 }, (_, i) => ({ level: lo + i }));
 }
 
-async function sweep(args) {
+async function sweep(args, fp) {
+  const hands = fp && args.includes('--hands');
   const arg = (k, d) => { const i = args.indexOf(k); return i >= 0 ? args[i + 1] : d; };
   const seeds = Number(arg('--seeds', 12));
   const skills = arg('--skills', 'kid,ok,ace').split(',');
@@ -888,13 +906,13 @@ async function sweep(args) {
           // a story chapter's enemy is whichever rival the crew annoyed most (40 3.2): it turns over with the seed
           const fleet = T.story ? rivalsOf(T.faction)[i % rivalsOf(T.faction).length] : undefined;
           row.idx.push(tasks.length);
-          tasks.push({ task: 'run', args: { tpl: T.id, level: lv.level, cls: lv.cls, kit, fleet, skill, seed: 2000 + i * 13 + (lv.level || 0) * 101 + (lv.cls || 0) * 7, maxT: skill === 'kid' ? 1500 : 900 } });
+          tasks.push({ task: 'run', args: { tpl: T.id, level: lv.level, cls: lv.cls, kit, fleet, skill, fp, hands, seed: 2000 + i * 13 + (lv.level || 0) * 101 + (lv.cls || 0) * 7, maxT: skill === 'kid' ? 1500 : 900 } });
         }
         rows.push(row);
       }
     }
   }
-  console.log(`missions sweep: ${tasks.length} runs (${tpls.length} templates, ${seeds} seeds, ${skills.join('/')})`);
+  console.log(`missions sweep${fp ? ` in 3D${hands ? " with a family's hands" : ''}` : ''}: ${tasks.length} runs (${tpls.length} templates, ${seeds} seeds, ${skills.join('/')})`);
   const res = await runPool(tasks);
   const bandAcc = BANDS.map(() => ({ ok: [], kid: [] }));
   const pct = (x) => `${Math.round(x * 100)}%`;
@@ -965,13 +983,15 @@ async function sweep(args) {
 // ---------------------------------------------------------------- CLI
 
 if (isMainThread && isMain(import.meta.url)) {
-  const args = process.argv.slice(2);
+  const fp = process.argv.includes('--fp');
+  const args = process.argv.slice(2).filter((a, i) => a !== '--fp' || (i === 0 && process.argv.length === 3));
   const cmd = args[0] || '--quick';
-  if (cmd === '--quick' || cmd === '--full') await runTier(cmd === '--full');
-  else if (cmd === 'sweep') await sweep(args.slice(1));
+  if (cmd === '--fp') await runTier(false, true);
+  else if (cmd === '--quick' || cmd === '--full') await runTier(cmd === '--full', fp);
+  else if (cmd === 'sweep') await sweep(args.slice(1), fp);
   else if (MISSIONS[cmd]) {
     const [, level, skill = 'ok', seed = '1', kit] = args;
-    const r = runTemplate({ tpl: cmd, level: level && level !== '-' ? Number(level) : undefined, skill, seed: Number(seed), kit, maxT: 1500, verbose: true });
+    const r = runTemplate({ tpl: cmd, level: level && level !== '-' ? Number(level) : undefined, skill, seed: Number(seed), kit, maxT: 1500, verbose: true, fp });
     console.log(JSON.stringify(r, null, 1));
     console.log(`missions ${cmd}: ${r.win ? 'won' : 'not won'}`);
   } else {

@@ -178,13 +178,13 @@ function makeOffer(w, pl, T, level, legend = false) {
   };
   o.title = fillTokens(textOf(T, 'title', o) || T.id, o);
   if (legend) o.title = `LEGEND: ${o.title}`;
-  o.brief = fillTokens(textOf(T, 'brief', o) || '', o);
+  o.brief = fillTokens((w.fp && T.brief3) || textOf(T, 'brief', o) || '', o); // brief3 and a stage's in3: 3D mode's words
   if (T.bonus) o.bonusText = fillTokens(T.bonus.text || '', o);
   const all = new Set();
   for (const st of T.stages) {
     const pills = stagePills(st, level);
     for (const p of pills) all.add(p);
-    o.plan.push({ obj: st.obj, text: fillTokens(st.hud || '', o), pills });
+    o.plan.push({ obj: st.obj, text: fillTokens((w.fp && st.in3 && st.in3.hud) || st.hud || '', o), pills });
   }
   o.pills = [...all];
   return o;

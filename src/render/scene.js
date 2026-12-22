@@ -24,8 +24,14 @@
 //     sync(w, simDt, fxDt[, cam])  light.tick(fxDt), then every layer's sync. simDt = 0 while the sim is held (pause,
 //                           dialog, swap, hit-stop); fxDt = 0 only in the pause menu. A new world (new game, load, title)
 //                           rebuilds the layers, resets screenfx, snaps the camera and re-reads the allegiance by itself;
-//                           a planet menu closing (launch) snaps the camera too
+//                           a planet menu closing (launch) snaps the camera too. In 3D mode (w.fp) cam is the rig's
+//                           stand-in (fpcams.js cull): the layers cull with it, .cam stays main's. A world whose mode was
+//                           switched (setFp) is rebuilt by itself as well, so a caller that forgets build(w) is safe
 //     render()              draws the world once (full canvas); the auto quality controller samples here
+//     renderViews(views)    3D mode instead of render(): draws the world once per pane (fpcams.js) with that pane's own
+//                           pixel sizes and light. The crew's own ship and whatever hangs on it (fx.setOwnHidden) are
+//                           hidden, since the eye is inside it, unless the pane looks back at the wreck (view.dead).
+//                           Everything is put back afterwards; stats() sums the panes; the quality controller samples once
 //     renderPreview(rect, opts)   the screens' 3D ship window (ShipPreview, preview.js), after the world; rect in CSS px
 //                           of the canvas, opts = the dialog node's preview object (50 §10). nudgePreview(dx) hand-spins it
 //   project(x, y, h, out) -> out { x, y, ok }   sim-plane point at height h -> CSS px of the canvas, through the camera
@@ -48,7 +54,8 @@
 // never makes 10 fps still steps down.
 // Per frame nothing here allocates (scratch vectors; the quality median sorts a preallocated typed array).
 import * as THREE from '../../vendor/three.module.min.js';
-import { CLEAR, SHARED, tick, setView } from './light.js';
+import { CLEAR, SHARED, tick, setView, setPane, keepLight, backLight } from './light.js';
+import { SHARED as KIT } from './shipkit.js';
 import { SkyLayer } from './sky.js';
 import { BodyLayer } from './bodies.js';
 import { ShipLayer } from './shipview.js';
@@ -90,7 +97,7 @@ export class Scene3D {
     this.scene.add(this.fx.root);
     this.layers = [this.sky, this.bodies, this.ships, this.props, this.fx];
     this.preview = null;
-    this.w = null; this.ally = null; this.allegianceDirty = false; this.hadDialog = false; this.docked = false;
+    this.w = null; this.fp = false; this.ally = null; this.allegianceDirty = false; this.hadDialog = false; this.docked = false;
     this.W = 1280; this.H = 720; this.dpr = 1;
     this.errors = []; this.errorN = 0;
     this.last = { drawCalls: 0, tris: 0, quality: 0, ratio: 1, particles: 1, frameMs: 0 };   // stats(), reused
@@ -155,7 +162,7 @@ export class Scene3D {
 
   // ---------------------------------------------------------------- world
   build(w) {
-    this.w = w || null;
+    this.w = w || null; this.fp = !!(w && w.fp);
     if (!w) return;
     for (let i = 0; i < this.layers.length; i++) this._call(i, 'build', w);
     screenfx.reset();
@@ -209,8 +216,9 @@ export class Scene3D {
   }
 
   sync(w, simDt, fxDt, cam) {
-    if (cam) this.cam = cam;
-    if (w !== this.w) this.build(w);
+    const fp = !!(w && w.fp);
+    if (cam && !fp) this.cam = cam;
+    if (w !== this.w || fp !== this.fp) this.build(w);
     if (!(simDt > 0)) simDt = 0;
     if (!(fxDt > 0)) fxDt = 0;
     this.q.stepped = simDt > 0;
@@ -220,7 +228,7 @@ export class Scene3D {
     if (this.docked && this.hadDialog && !d) { this.docked = false; this.cam.snap(); }   // launch: the planet menu closed
     this.hadDialog = d;
     if (this.allegianceDirty) this.refreshAllegiance(w);
-    for (let i = 0; i < this.layers.length; i++) this._sync(i, w, simDt, fxDt);
+    for (let i = 0; i < this.layers.length; i++) this._sync(i, w, simDt, fxDt, cam || this.cam);
   }
 
   render() {
@@ -230,6 +238,38 @@ export class Scene3D {
     r.render(this.scene, this.camera);
     const info = r.info.render;
     this.last.drawCalls = info.calls; this.last.tris = info.triangles;
+    this._qualitySample();
+  }
+
+  renderViews(views) {
+    const r = this.renderer, info = r.info, sc = this.scene, rim = KIT.uRimDir.value;
+    if (!this.w) { this.render(); return; }
+    r.setScissorTest(false); r.setViewport(0, 0, this.W, this.H); r.clear();
+    const own = this.w.player ? this.ships.view(this.w.player.id) : null, seen = !!own && own.root.visible;
+    const hook = typeof this.fx.setOwnHidden === 'function';
+    sc.updateMatrixWorld();
+    const auto = sc.matrixWorldAutoUpdate;
+    sc.matrixWorldAutoUpdate = false; info.autoReset = false; info.reset();
+    keepLight(rim);
+    r.setScissorTest(true);
+    try {
+      for (let i = 0; i < views.length; i++) {
+        const v = views[i], b = v.rect, y = this.H - b.y - b.h, hide = !v.dead;
+        if (own) own.root.visible = seen && !hide;
+        if (hook) this.fx.setOwnHidden(hide);
+        r.setViewport(b.x, y, b.w, b.h); r.setScissor(b.x, y, b.w, b.h);
+        setPane(v.camera, r, b.h, v.inkPx, rim);
+        r.render(sc, v.camera);
+      }
+    } finally {
+      this.last.drawCalls = info.render.calls; this.last.tris = info.render.triangles;
+      info.autoReset = true; sc.matrixWorldAutoUpdate = auto;
+      if (own) own.root.visible = seen;
+      if (hook) this.fx.setOwnHidden(false);
+      backLight(rim);
+      setView(this.camera, r, this.cam.pxPerUnit || 1);   // the preview window and the dev pages read the one camera's numbers
+      r.setScissorTest(false); r.setViewport(0, 0, this.W, this.H);
+    }
     this._qualitySample();
   }
 
@@ -278,8 +318,8 @@ export class Scene3D {
   _call(i, fn, a) {
     try { this.layers[i][fn](a); } catch (e) { this._fail(`${this.layers[i].constructor.name}.${fn}`, e); }
   }
-  _sync(i, w, simDt, fxDt) {
-    try { this.layers[i].sync(w, simDt, fxDt, this.cam); } catch (e) { this._fail(`${this.layers[i].constructor.name}.sync`, e); }
+  _sync(i, w, simDt, fxDt, cam) {
+    try { this.layers[i].sync(w, simDt, fxDt, cam); } catch (e) { this._fail(`${this.layers[i].constructor.name}.sync`, e); }
   }
   _fail(where, e) {
     const msg = `${where}: ${String((e && e.message) || e)}`;

@@ -17,17 +17,18 @@
 //   say(text, tone, role, verb)   a crew message (3.11), as the sim's msg event
 //   floatText(x, y, str, color)   a float text at a world point (FxLayer's onCallout)
 //   hit(px, py)          'swap' | 'pause' | null: the rail item under a CSS-px point (mouse clicks on the dock rail)
+//   three                true while the last frame was drawn in 3D mode (fr.views); fp: its layer (fphud.js FpHud)
 //   overlaps(out = [])   the reserved rectangles of 70 3.3 that intersect ('a/b' names; empty = 11.4 passes)
 //   errors               the last few draw errors ('block: message'), for smoke checks
 //   v1 facade (kept until every screen draws with the kit; CSS px positions, sizes in u): ctx, k, W, H, begin(), text,
 //                        outlined, panel, bar, wrap, fit, msgs, update(dt) (a no-op: draw ages everything).
 //
 // fr (built by main.js each frame; read-only; every field is optional and the HUD fills the gaps itself):
-//   w            the world: w.player, w.ships, w.planets, w.sun, w.asteroids, w.lock, w.c, w.nearPlanet,
+//   w            the world: w.player, w.ships, w.planets, w.worlds, w.sun, w.asteroids, w.lock, w.c, w.nearPlanet,
 //                w.hostilesNear, w.kegs, w.rockets, w.byId, w.t
 //   dt, time     render seconds (dt 0 freezes every HUD timer)
 //   project      (x, y, h, out) => out { x, y, ok }, CSS px (scene.project); or scene (its project is used)
-//   hint         missionHint(w) or null (missing: the HUD asks missionHint itself)
+//   hint         crewHint(w) or null: the mission's, or how to explore a wild world (missing: the HUD asks crewHint itself)
 //   view         allegianceView(w.c) or null (missing: the HUD keeps its own copy, refreshed on rep / pledge events)
 //   predictPath  (w, s, secs, steps, out) => { n, hit } (world.js); canHail (bool); warpBlocked (fn or string)
 //   caps         { rations, cells, ordnance } for the hull being flown (default: rationCap, cellCap, ordnanceCap)
@@ -36,6 +37,9 @@
 //                [{ device, seat, roles }]) from which both are derived. Default: one pad captain.
 //   chips(token) -> [chip labels] for the device of the seat holding that verb's station, or null (bindings.js
 //                chipLookup). Missing: built here from crew + devs and rebuilt when either changes; null: no chips.
+//   views        null (classic: nothing below changes), or 3D mode's two panes (fpcams.js FpRig.views). Then the world overlays
+//                are drawn once per pane through pane.project, each under its painted frame (fphud.js), and the shared
+//                lanes move off the two crosshairs (FpHud.layout). panes: who sits at them and with which buttons (main.js)
 //   players      seated players: G.players or a count 1 to 3 (message routing, the nudge, ADD A PLAYER)
 //   opts         { hints, reminders } (pause menu)      screenfx   { draw(ctx, dock, view) } (screenfx.js)
 //   hold         crewControls().hold { cell, safeFire, safeHeavy }      toast   null | { text, chip } (rail)
@@ -44,6 +48,7 @@
 // No allocation in the steady state: message layouts are built once per message, strings for numbers are cached.
 import { HudKit, FONT, COL, ROLE_COLOR, ROLE_NAME, ROLE_ICON, TONE_COLOR, TIER_COLOR, TIMER_COLOR, STATUS_COLOR, FACTION_COLOR, hullColor } from './hudkit.js';
 import { Overlays } from './overlays.js';
+import { FpHud } from './fphud.js';
 import { Dock } from './dock.js';
 import { FACTIONS, FACTION_IDS } from '../sim/data.js';
 import { FOCUS_SHARE, TECH, ordnanceCap } from '../sim/techdata.js';
@@ -52,7 +57,7 @@ import { radarPips, radarRange, isThreat, topSpeed, maneuverRate, gadgetRate } f
 import { predictPath } from '../sim/world.js';
 import { powerDonor } from '../sim/crew.js';
 import { allegianceView, canHail, warpBlocked, rationCap, cellCap } from '../sim/campaign.js';
-import { missionHint } from '../sim/missions.js';
+import { crewHint } from '../sim/wilds.js';
 import { chipLookup, devType } from '../bindings.js';
 
 export { FONT, ROLE_COLOR, ROLE_NAME };
@@ -109,12 +114,13 @@ export class Hud {
     this.errors = []; this._errN = 0;
     this.showBoxes = typeof location !== 'undefined' && /[?&]hudboxes=1\b/.test(location.search || '');   // 90 8.9 (STRETCH)
     this.overlays = new Overlays(this);
+    this.three = false; this.fp = new FpHud(this); this.pane = 0;   // 3D mode: on while fr.views is set; the pane being drawn
     this.dockView = new Dock(this.kit);
     // the normalised frame every block, the overlays and the dock read (one object, refilled each frame)
     this.F = {
       w: null, dt: 0, time: 0, t: 0, project: null, hint: null, view: null, predictPath: null, canHail: false, warpBlocked: null,
       caps: null, chips: null, players: 1, n: 1, opts: DEF_OPTS, screenfx: null, crew: null, owner: null, devs: null,
-      hold: null, toast: null, radarPips, powerDonor: donorOf, topSpeed, maneuverRate, gadgetRate,
+      hold: null, toast: null, views: null, panes: null, radarPips, powerDonor: donorOf, topSpeed, maneuverRate, gadgetRate,
     };
     this._owner = { helm: 0, weapons: 0, eng: 0 }; this._devs = [null, null, null];
     this._crew = { on: [false, false, false], owner: this._owner };   // the seats as this frame sees them
@@ -149,6 +155,7 @@ export class Hud {
     set('eng', x0 + 760, D + 2, 500, 122);
     set('rail', 0, Hu - 24, Wu, 24);
     set('laneHelm', x0, D - 122, 300, 96); set('laneWeapons', x0 + 310, D - 122, 440, 96); set('laneEng', x0 + 760, D - 122, 500, 96);
+    if (this.three) this.fp.layout(set, Wu, Hu);
     set('tabHelm', x0 + 8, D - 22, 284, 24); set('tabWeapons', x0 + 318, D - 22, 424, 24); set('tabEng', x0 + 768, D - 22, 484, 24);
     this.syncRects();
     this.viewPx.w = W; this.viewPx.h = H;
@@ -196,7 +203,7 @@ export class Hud {
   wrap(str, x, y, maxW, size, color, align = 'left', lh = 1.3) { return this.kit.wrap(str, x, y, maxW, size * this.k, color, align, lh); }
   fit(str, maxW, size, weight = 700) { return this.kit.fit(str, maxW, size * this.k, weight); }
   say(text, tone = 'info', role = 'all', verb = null) { this.addMsg(text, tone, role, verb, null); }
-  floatText(x, y, str, color) { if (str) this.overlays.call(String(str), null, x, y, color || '#ffffff', 16, 1.6, 'float'); }
+  floatText(x, y, str, color) { this.overlays.evZ = 0; if (str) this.overlays.call(String(str), null, x, y, color || '#ffffff', 16, 1.6, 'float'); }
   update() {}
 
   reset() {
@@ -204,7 +211,7 @@ export class Hud {
     this.arcDownT.fore = this.arcDownT.aft = 0; this.flare = 0; this.spotted = 0; this.pillowPop = 0;
     this.nudge = null; this.dead = false; this._viewDirty = true;
     for (const f of FACTION_IDS) this.chipFlash[f] = 0;
-    this.overlays.event(RESET_EV);
+    this.overlays.event(RESET_EV); this.fp.reset();
   }
   // A different world is being drawn (new game, load, quit and start again): drop the old world's state, but keep the
   // lines said since the last frame (main says "Welcome aboard!" before the first frame of the new world).
@@ -245,6 +252,7 @@ export class Hud {
     if (VIEW_EVENTS[ev.type]) this._viewDirty = true;
     this.overlays.event(ev);
     this.dockView?.event(ev);
+    if (this.three) this.fp.event(ev, this.w);
   }
 
   banner(b) {
@@ -305,22 +313,45 @@ export class Hud {
     if (w && this._drawnW && w !== this._drawnW) this.newWorld();
     if (w) this._drawnW = w;
     this.fr = F; this.w = w;
+    if (!!F.views !== this.three) { this.three = !!F.views; this.resize(this.W, this.H, this.dpr); }   // the mode changed: other lanes
     if (F.chips !== this._chips) { this._chips = F.chips; for (const m of this.msgs) m.lay = null; }
     kit.begin();
     if (!w) { c.setTransform(this.dpr, 0, 0, this.dpr, 0, 0); return; }
     this.age(F.dt, F);
     this.computeBlocks(F);
     const s = w.player;
-    this.run(0, s, F);                                                   // world overlays (clipped to the free view)
-    if (F.screenfx && F.screenfx.draw) this.run(1, s, F);                // screenfx.draw(ctx, dock) in CSS px
+    if (F.views) this.panes(s, F);                                       // 3D mode: both panes, each with all of its layers
+    else {
+      this.run(0, s, F);                                                 // world overlays (clipped to the free view)
+      if (F.screenfx && F.screenfx.draw) this.run(1, s, F);              // screenfx.draw(ctx, dock) in CSS px
+    }
     if (s && (!s.alive || this.dead)) this.run(2, s, F);                 // ship destroyed: red wash on the free view
     if (s) { this.run(3, s, F); this.run(4, s, F); }                     // status block, radar
+    if (s && F.views && this.aimAtRadar()) { this.pane = 1; this.run(20, s, F); }
     this.run(5, s, F); this.run(6, s, F); this.run(7, s, F); this.run(8, s, F);   // under-bar slot, stack, alert, prompt lanes
     this.run(9, s, F);                                                   // the dock: panels, tabs, rail
     this.run(10, s, F);                                                  // role lanes and coach cards
     this.run(11, s, F);                                                  // top bar and objective strip
     if (this.showBoxes) this.run(12, s, F);
     c.setTransform(this.dpr, 0, 0, this.dpr, 0, 0); c.globalAlpha = 1;
+  }
+
+  // 3D mode. Per pane, from the world outward: labels, part brackets and static (clipped to the glass), the view effects,
+  // the painted frame, then what must stay readable on top of it: the reticle and the edge arrows.
+  panes(s, F) {
+    this.run(13, s, F);
+    const fx = F.screenfx && F.screenfx.draw;
+    for (let i = 0; i < 2; i++) {
+      this.pane = i;
+      this.run(14, s, F); if (fx) this.run(15, s, F); this.run(16, s, F); this.run(17, s, F); this.run(18, s, F);
+    }
+    if (fx) this.run(19, s, F);
+  }
+
+  // 3D: is the gun pane's crosshair under the radar? The stern window has none.
+  aimAtRadar() {
+    const v = this.fp.vps[1], R = this.R.radar;
+    return !v.stern && !v.dead && v.X > R.x - 24 && v.X < R.x + R.w + 24 && v.Y > R.y - 24 && v.Y < R.y + R.h + 24;
   }
 
   // One block, guarded: its own save/restore (no transform, clip or alpha leaks), and a throw costs only that block.
@@ -342,6 +373,18 @@ export class Hud {
         case 10: this.roleLanes(F); break;
         case 11: this.topBar(F); break;
         case 12: this.boxes(); break;
+        case 13: this.fp.begin(F, s); break;
+        case 14: { const v = this.fp.vps[this.pane]; this.overlays.drawPane(c, F, v); this.fp.clip(c, v); this.fp.parts(c, v, F, s); break; }
+        case 15: {   // CSS px, kept inside the pane; the dock's glows come once, after both (19)
+          const r = this.fp.vps[this.pane].pane.rect;
+          c.setTransform(this.dpr, 0, 0, this.dpr, 0, 0); c.beginPath(); c.rect(r.x, r.y, r.w, r.h); c.clip();
+          F.screenfx.draw(c, null, r); break;
+        }
+        case 16: this.fp.frame(c, this.fp.vps[this.pane], F, s); if (this.pane) this.fp.seam(c); break;
+        case 17: this.fp.sight(c, this.fp.vps[this.pane], F, s); break;
+        case 18: this.overlays.paneArrows(c, F, this.fp.vps[this.pane]); break;
+        case 20: if (!this.fp.vps[1].dead) this.fp.reticle(c, this.fp.vps[1], F, s); break;
+        case 19: AWAY.h = this.H; c.setTransform(this.dpr, 0, 0, this.dpr, 0, 0); F.screenfx.draw(c, this.dock, AWAY); break;
       }
     } catch (e) {
       this._errN++;
@@ -368,6 +411,7 @@ export class Hud {
     F.warpBlocked = o.warpBlocked !== undefined ? o.warpBlocked : warpBlocked;
     F.caps = o.caps || this.capsOf(w);
     F.opts = o.opts || DEF_OPTS; F.screenfx = o.screenfx || null; F.hold = o.hold || null; F.toast = o.toast || null;
+    F.views = Array.isArray(o.views) && o.views.length > 1 && w ? o.views : null; F.panes = F.views ? o.panes || null : null;
     F.radarPips = typeof o.radarPips === 'function' ? o.radarPips : radarPips;
     F.powerDonor = typeof o.powerDonor === 'function' ? o.powerDonor : donorOf;
     F.topSpeed = typeof o.topSpeed === 'function' ? o.topSpeed : topSpeed;
@@ -419,7 +463,7 @@ export class Hud {
   }
 
   hintOf(w) {
-    try { return asObj(missionHint(w)); } catch (e) { this.note('hint', e); return null; }
+    try { return asObj(crewHint(w)); } catch (e) { this.note('hint', e); return null; }
   }
   // allegianceView allocates: keep one, refreshed on the events that change it, when the campaign changes, and once a second.
   viewOf(w, time) {
@@ -463,8 +507,11 @@ export class Hud {
     // lanes: the first two messages of a lane are visible (one coach card at most); the stack lane waits while a banner shows
     for (const lane in this.lanes) {
       let slots = lane === 'stack' && this.banners.length ? 0 : 2, coach = false;
+      const flat = this.three && lane !== 'stack';   // 3D: a station's lane is lower, a second pill waits until both fit
+      let room = flat ? this.lanes[lane].h : 0;
       for (const m of this.msgs) {
         if (m.lane !== lane) continue;
+        if (flat && slots > 0) { const h = this.layout(m, this.lanes[lane].w, F).h; if (h > room) slots = 0; room -= h + 6; }
         if (slots > 0 && !(m.coach && coach)) { m.vis = true; slots--; if (m.coach) coach = true; } else if (!m.done) m.vis = false;
       }
     }
@@ -636,20 +683,32 @@ export class Hud {
     const pips = fin(F.radarPips(s)), jam = s.jamT > 0;
     const range = fin(radarRange(s), 1300 + 600 * pips), sc = r / range;   // a mission cloud halves it (30 2.5)
     c.save();
-    c.beginPath(); c.arc(cx, cy, r, 0, TAU); c.fillStyle = 'rgba(8,14,34,0.86)'; c.fill();
+    // 3D: when the gunner looks up here the glass goes thin, and his crosshair is drawn once more on top (draw)
+    c.beginPath(); c.arc(cx, cy, r, 0, TAU); c.fillStyle = F.views && this.aimAtRadar() ? 'rgba(8,14,34,0.42)' : 'rgba(8,14,34,0.86)'; c.fill();
     c.clip();
     c.strokeStyle = 'rgba(120,200,255,0.16)'; c.lineWidth = 1;
     c.beginPath(); c.arc(cx, cy, r * 0.5, 0, TAU); c.moveTo(cx - r, cy); c.lineTo(cx + r, cy); c.moveTo(cx, cy - r); c.lineTo(cx, cy + r); c.stroke();
     // sweep: a pre-rendered wedge, rotated
     const sw = this.sweepSprite();
+    if (F.views) for (let i = 0; i < 2; i++) {   // what each pane sees, in its station's colour
+      const g = this.fp.wedge(i);
+      c.beginPath(); c.moveTo(cx, cy); c.arc(cx, cy, r, g.a - g.half, g.a + g.half); c.closePath();
+      c.globalAlpha = 0.17; c.fillStyle = g.color; c.fill(); c.globalAlpha = 0.85; c.lineWidth = 1.4; c.strokeStyle = g.color; c.stroke(); c.globalAlpha = 1;
+    }
     if (sw) { c.save(); c.translate(cx, cy); c.rotate(t * 2.2); c.drawImage(sw, -r, -r, r * 2, r * 2); c.restore(); }
     // sun, planets (clamped to the rim), asteroids
     const sun = clampR(-s.x * sc, -s.y * sc, r - 5);
     this.blipDot(cx + sun.x, cy + sun.y, 3.5, '#ffd84a');
-    for (const p of w.planets || NOLIST) {
+    for (const p of w.worlds || w.planets || NOLIST) {
       const v = clampR((p.x - s.x) * sc, (p.y - s.y) * sc, r - 6);
-      const col = FACTIONS[p.faction]?.color || COL.neutral;
+      const col = FACTIONS[p.faction]?.color || p.color || COL.neutral;
       const near = v.in ? 4.5 : 3.2;
+      if (p.kind === 'wild') {   // nobody lives there: a plain open ring, filled in once every place on it is explored
+        let left = 0;
+        for (const q of p.sites) if (!q.done) left++;
+        c.beginPath(); c.arc(cx + v.x, cy + v.y, v.in ? 4.2 : 3, 0, TAU); c.fillStyle = left ? 'rgba(8,14,34,0.9)' : col; c.fill(); c.strokeStyle = col; c.lineWidth = 1.8; c.stroke();
+        continue;
+      }
       c.fillStyle = col;
       c.beginPath(); c.arc(cx + v.x, cy + v.y, near, 0, TAU);
       c.arc(cx + v.x - near * 0.75, cy + v.y - near * 0.85, near * 0.42, 0, TAU);
@@ -664,6 +723,13 @@ export class Hud {
     }
     // mission pickups, mines, hostile rockets
     const mk = hint && Array.isArray(hint.markers) ? hint.markers : NOLIST;
+    if (F.views) for (const m of mk) if (m && RINGS[m.kind] && Number.isFinite(m.x)) {   // 3D: the rings of the shared view live here
+      const dx = (m.x - s.x) * sc, dy = (m.y - s.y) * sc, rr = Math.max(2.5, fin(m.r, 120) * sc), sen = m.kind === 'sensor';
+      if (Math.hypot(dx, dy) - rr > r) continue;
+      c.beginPath(); c.arc(cx + dx, cy + dy, rr, 0, TAU);
+      c.globalAlpha = sen && (m.state || 'calm') === 'calm' ? 0.7 : 1; c.lineWidth = 1.4;
+      c.strokeStyle = !sen ? COL.objective : m.state === 'looking' ? COL.ordnance : m.state === 'alarm' ? COL.enemy : COL.neutral; c.stroke(); c.globalAlpha = 1;
+    }
     for (const m of mk) if (m && m.kind === 'pickup') {
       const dx = (m.x - s.x) * sc, dy = (m.y - s.y) * sc;
       if (dx * dx + dy * dy < (r - 3) * (r - 3)) this.plusBlip(cx + dx, cy + dy, 3.5, COL.pickup);
@@ -719,7 +785,8 @@ export class Hud {
     c.beginPath(); c.arc(cx, cy, r + 3, 0, TAU); c.strokeStyle = 'rgba(90,209,255,0.18)'; c.lineWidth = 1; c.stroke();
     if (this._radarR !== range) { this._radarR = range; this._radarS = `RADAR ${(range / 1000).toFixed(1)}k`; }
     const cap = jam ? 'RADAR JAMMED' : pips === 0 ? 'RADAR LOW' : this._radarS;
-    kit.text(cap, cx, 216, 14, jam ? STATUS_COLOR.jammed : pips === 0 ? COL.warn : COL.dim, 'center', 700);
+    if (F.views) { const tw = kit.measure(cap, 14, 700) + 18; c.beginPath(); c.roundRect(cx - tw / 2, 206, tw, 20, 10); c.fillStyle = 'rgba(8,12,30,0.85)'; c.fill(); }   // it stands on a painted frame
+    kit.text(cap, cx, 216, 14, F.views && !jam && pips > 0 ? COL.label : jam ? STATUS_COLOR.jammed : pips === 0 ? COL.warn : COL.dim, 'center', 700);
   }
   blipDot(x, y, r, col) { const c = this.ctx; c.beginPath(); c.arc(x, y, r, 0, TAU); c.fillStyle = col; c.fill(); }
   plusBlip(x, y, s, col) { const c = this.ctx; c.beginPath(); c.moveTo(x - s, y); c.lineTo(x + s, y); c.moveTo(x, y - s); c.lineTo(x, y + s); c.strokeStyle = col; c.lineWidth = 1.6; c.stroke(); }
@@ -782,17 +849,21 @@ export class Hud {
     const pop = b.t < 0.15 ? 1.12 - 0.8 * b.t : 1;
     const a = b.t > b.life - 0.3 ? Math.max(0, (b.life - b.t) / 0.3) : Math.min(1, b.t / 0.08 + 0.2);
     c.globalAlpha = a;
-    c.beginPath(); c.roundRect(R.x + 40, R.y + 4, R.w - 80, R.h - 8, 16); c.fillStyle = 'rgba(5,8,22,0.5)'; c.fill();
+    const in_ = F.views ? 2 : 40;   // 3D: the lane is narrower and lies over two frames, so its plate is wider and darker
+    c.beginPath(); c.roundRect(R.x + in_, R.y + 4, R.w - 2 * in_, R.h - 8, 16); c.fillStyle = F.views ? 'rgba(5,8,22,0.72)' : 'rgba(5,8,22,0.5)'; c.fill();
     c.save(); c.translate(cx, R.y + R.h / 2); c.scale(pop, pop); c.translate(-cx, -(R.y + R.h / 2));
     const y0 = R.y;
     if (b.kind === 'stage') {
       if (b.l1 == null) {
         const n = fin(hint && hint.stage, fin(b.idx) + 1) || 1;
         b.l1 = `STAGE ${n} OF ${fin(hint && hint.stages, n) || n}`;
-        b.l2 = kit.fit(hint && typeof hint.text === 'string' && hint.text ? hint.text : b.verb ? `${b.verb}!` : '', R.w - 40, 24, 700);
+        const say = hint && typeof hint.text === 'string' && hint.text ? hint.text : b.verb ? `${b.verb}!` : '';
+        b.sz = 24;
+        if (F.views) while (b.sz > 17 && kit.measure(say, b.sz, 700) > R.w - 40) b.sz--;
+        b.l2 = kit.fit(say, R.w - 40, b.sz, 700);
       }
       kit.outlined(b.l1, cx, y0 + 30, 14, COL.label);
-      kit.outlined(b.l2, cx, y0 + 60, 24, COL.objective);
+      kit.outlined(b.l2, cx, y0 + 60, b.sz || 24, COL.objective);
     } else if (b.kind === 'bonus') {
       if (b.won) kit.outlined(b.l1 || (b.l1 = kit.fit(`BONUS! +${b.gold} gold: ${b.text}`, R.w - 40, 18, 700)), cx, y0 + 49, 18, COL.good);
       else kit.outlined('Bonus missed.', cx, y0 + 49, 16, COL.dim);
@@ -985,6 +1056,9 @@ export class Hud {
     if (!s || !s.alive) return;
     const b = this.overlays.board;
     if (b) { this.promptOn = true; kit.outlined(this.num('board', Math.ceil(fin(b.left)), 'BOARDING ', 's'), cx, cy, 18, COL.objective); return; }
+    if (this.wildPrompt(s, F, cx, cy, R)) { this.promptOn = true; return; }
+    const scan = F.views ? this.overlays.inside : null;   // 3D: from inside a mission ring its circle is not on screen
+    if (scan) { this.promptOn = true; kit.outlined(kit.fit(scan, R.w, 18, 700), cx, cy, 18, COL.objective); return; }
     const p = w.nearPlanet;
     if (p && F.canHail) {
       this.promptOn = true;
@@ -1009,6 +1083,42 @@ export class Hud {
       this.promptOn = true;
       kit.outlined("Can't dock: enemies near", cx, cy, 16, COL.warn);
     }
+  }
+
+  // A place on a wild world, step by step: come down, slow down, hold still. The strip above says which place it is; this
+  // says what the hands do next. The world moves too, so speeds are measured against it (hint.point carries its velocity).
+  wildPrompt(s, F, cx, cy, R) {
+    const h = F.hint, b = h && h.body, m = h && h.markers && h.markers[0], kit = this.kit;
+    if (!b || !m || m.kind !== 'ring' || !(h.speedMax > 0) || !h.point) return false;
+    const dx = m.x - s.x, dy = m.y - s.y, d = Math.hypot(dx, dy), rx = s.vx - fin(h.point.vx), ry = s.vy - fin(h.point.vy), v = Math.hypot(rx, ry), inside = d < m.r;
+    const soon = d > 1 && (rx * dx + ry * dy) / d * 1.6 > d - m.r;   // closing, and in the ring within a second and a half
+    if (v > h.speedMax * (inside ? 1 : 1.35) && (inside || soon)) {
+      const ch = F.opts.hints === false || !F.chips ? null : F.chips('brake')?.[0], a = ch ? 'Too fast! Hold' : 'Too fast! Slow down!', aw = kit.measure(a, 18, 700), cw = ch ? kit.chipWidth(ch) + 7 : 0;
+      this.promptPlate(F, cx, cy, aw + cw, 30);
+      kit.outlined(a, cx - (aw + cw) / 2, cy, 18, Math.sin(F.time * 10) > -0.5 ? COL.warn : '#ffffff', 'left');
+      if (ch) kit.chip(ch, cx - (aw + cw) / 2 + aw + 7, cy, DARK_CHIP);
+      return true;
+    }
+    if (!inside) {
+      if (Math.hypot(b.x - s.x, b.y - s.y) - b.radius > 1000) return false;
+      this.promptPlate(F, cx, cy, kit.measure(FLY_LOW, 18, 700), 30);
+      kit.outlined(FLY_LOW, cx, cy, 18, COL.objective);
+      return true;
+    }
+    if (F.radarPips(s) <= 0) { this.promptPlate(F, cx, cy, kit.measure(WAKE_RADAR, 18, 700), 30); kit.outlined(WAKE_RADAR, cx, cy, 18, ROLE_COLOR.eng); return true; }
+    const f = clamp(fin(m.prog), 0, 1);
+    this.promptPlate(F, cx, cy + 1, 226, 40);
+    kit.outlined(this.num('wildScan', Math.round(f * 100), 'Hold still! ', '%'), cx, cy - 6, 18, COL.objective);
+    this.ctx.beginPath(); this.ctx.roundRect(cx - 112, cy + 6, 224, 11, 5.5); this.ctx.fillStyle = 'rgba(5,8,22,0.85)'; this.ctx.fill();
+    kit.bar(cx - 110, cy + 8, 220, 7, f, COL.objective);
+    return true;
+  }
+
+  // 3D: a world fills the window behind these words, and some worlds are as yellow as they are.
+  promptPlate(F, cx, cy, w, h) {
+    if (!F.views) return;
+    const c = this.ctx;
+    c.beginPath(); c.roundRect(cx - w / 2 - 12, cy - h / 2, w + 24, h, 10); c.fillStyle = 'rgba(8,12,30,0.66)'; c.fill();
   }
 
   // ------------------------------------------------------------ ship destroyed (3.10)
@@ -1213,10 +1323,14 @@ export class Hud {
 
 // ------------------------------------------------------------ helpers
 
-const BLOCK = ['overlays', 'screenfx', 'destroyed', 'status', 'radar', 'underBar', 'stack', 'alert', 'prompt', 'dock', 'roleLanes', 'topBar', 'boxes'];
+const BLOCK = ['overlays', 'screenfx', 'destroyed', 'status', 'radar', 'underBar', 'stack', 'alert', 'prompt', 'dock', 'roleLanes', 'topBar', 'boxes',
+  'fpBegin', 'pane', 'paneFx', 'frame', 'sight', 'paneArrows', 'dockGlow', 'sightAgain'];
+const RINGS = { sensor: 1, ring: 1, zone: 1, site: 1, exit: 1, jump: 1 };
+const AWAY = { x: -99999, y: 0, w: 10, h: 720 };   // 3D: a view nobody sees, so screenfx draws only the dock's glows
 const ROLE_KEYS = ['helm', 'weapons', 'eng'];
 const GLYPH = { glyph: true };
 const NOLIST = [];
+const FLY_LOW = 'Fly low, into the yellow ring!', WAKE_RADAR = 'RADAR is asleep: give it power!';
 const NOFR = {};
 const RESET_EV = { type: 'respawn' };
 const NOPROJ = (x, y, h, out) => { out.x = 0; out.y = 0; out.ok = false; return out; };

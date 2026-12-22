@@ -72,7 +72,7 @@ function place(w, p) {
 }
 
 function planetOf(w, id) {
-  for (const pl of w.planets) if (pl.id === id) return pl;
+  for (const pl of w.worlds) if (pl.id === id) return pl;
   return null;
 }
 

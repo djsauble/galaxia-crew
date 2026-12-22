@@ -1,4 +1,5 @@
-// npm test: every tests/*.test.mjs in name order, then missions.mjs and campaign.mjs (--quick, or --full).
+// npm test: every tests/*.test.mjs in name order, then missions.mjs and campaign.mjs (--quick, or --full), then
+// missions.mjs --fp (every mission again, in 3D mode).
 // Usage: node tests/run.mjs [--full] [name-filter]
 // Fails closed: a job passes only if it exits 0 AND prints its summary line with at least one check counted, so a
 // harness whose CLI branch silently did nothing (or a test file that registered no tests) is a failure.
@@ -15,11 +16,12 @@ const tier = full ? '--full' : '--quick';
 
 const jobs = readdirSync(dir).filter((f) => f.endsWith('.test.mjs')).sort().map((f) => [f, full ? ['--full'] : []]);
 for (const f of ['missions.mjs', 'campaign.mjs']) if (existsSync(join(dir, f))) jobs.push([f, [tier]]);
+if (existsSync(join(dir, 'missions.mjs'))) jobs.push(['missions.mjs', ['--fp']]); // every mission once more, flown in 3D mode
 
 // The line each job must print, with at least one check counted. *.test.mjs: the harness summary
 // (tests/lib/harness.mjs); the two campaign-scale harnesses print their own tier line.
 const SUMMARY = {
-  'missions.mjs': /^missions --(?:quick|full): (\d+) passed, (\d+) failed/m,
+  'missions.mjs': /^missions --(?:quick|full)(?: --fp)?: (\d+) passed, (\d+) failed/m,
   'campaign.mjs': /^campaign: (\d+) won, (\d+) failed/m,
 };
 const summaryOf = (f) => SUMMARY[f] || new RegExp(`^${f.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}: (\\d+) passed, (\\d+) failed`, 'm');

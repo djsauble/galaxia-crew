@@ -4,6 +4,7 @@ import { FACTIONS, PLANETS, LINES } from './data.js';
 import { ORIGINS, LIVERIES, NPC_NAMES, blankCampaign, rivalsOf, storyEnemyOf } from './campdata.js';
 import { HULLS, CLASS } from './hulldata.js';
 import { TECH } from './techdata.js';
+import { WILD_BY_ID, SITE_BY_ID, RELICS, EVENT_BY_ID } from './wilddata.js';
 import { stripMission } from './missions.js';
 
 // ---------------------------------------------------------------- field helpers (40 10.4); none can throw
@@ -23,7 +24,8 @@ const strOr = (x, max, dflt) => (typeof x === 'string' && x.length <= max ? x : 
 export function serialize(c) {
   let mission = null;
   try { mission = c.mission ? stripMission(c.mission) : null; } catch { mission = null; }
-  return JSON.stringify({ ...c, offers: {}, mission });
+  const x = c.wild || {}; // the version before the wild worlds drops c.wild but keeps flags: a copy there survives a visit to it
+  return JSON.stringify({ ...c, offers: {}, mission, flags: { ...c.flags, wildDone: x.done || {}, wildRelics: x.relics || {} } });
 }
 
 export function deserialize(str) {
@@ -148,6 +150,20 @@ export function sanitize(o) {
   c.encCount = counts(o.encCount, (k) => k.length <= 20);
   c.tips = flat(o.tips);
   c.flags = flat(o.flags);
+
+  // 10b exploring (91 §5): only sites, worlds, relics and events that exist; a rumour about an explored site is old news
+  const wo = isObj(o.wild) ? o.wild : { done: c.flags.wildDone, relics: c.flags.wildRelics }, own = (table) => (k) => Object.hasOwn(table, k), marks = (x, table) => Object.fromEntries(Object.keys(counts(x, own(table))).filter((k) => x[k] >= 1).map((k) => [k, 1]));
+  for (const [k, v] of Object.entries(counts(wo.done, own(SITE_BY_ID)))) if (v >= 1) c.wild.done[k] = Math.min(v, c.missionsDone + 1);
+  c.wild.known = marks(wo.known, SITE_BY_ID);
+  c.wild.seen = marks(wo.seen, WILD_BY_ID);
+  c.wild.relics = marks(wo.relics, RELICS);
+  c.wild.lead = typeof wo.lead === 'string' && own(SITE_BY_ID)(wo.lead) && !c.wild.done[wo.lead] ? wo.lead : null;
+  c.wild.evAt = int(wo.evAt, 0, 0, c.visitsTotal);
+  c.wild.evSeen = counts(wo.evSeen, own(EVENT_BY_ID));
+  const deal = obj(wo.deal);
+  if (planet(deal.planet, null) && int(deal.pct, 0, 0, 25) > 0) c.wild.deal = { planet: deal.planet, pct: int(deal.pct, 0, 0, 25) };
+
+  delete c.flags.wildDone; delete c.flags.wildRelics;
 
   // 11-12 the mission (revived or dropped by startCampaign), the framework's bag, the uid counter
   c.mission = isObj(o.mission) ? o.mission : null;

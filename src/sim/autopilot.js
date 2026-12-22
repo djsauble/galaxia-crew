@@ -1,11 +1,13 @@
 // Headless crew (90 4.12, D27): the bot's controls, a dialog driver that presses option keys (90 7.3), the
 // shopping policy of 20 9.3 through the 40 5.13 key sequences, travel between planets, and the harness hail and
-// warp that the crew's act flags do in the browser. Used by tests/campaign.mjs, the dev pages and ?auto=.
+// warp that the crew's act flags do in the browser. Now and then, between two jobs, the crew makes a trip to a wild world
+// (91 §5) and scans a place or two. Used by tests/campaign.mjs, the dev pages and ?auto=.
 import { makeRng } from './util.js';
 import { FACTIONS, LINES } from './data.js';
 import { HULLS } from './hulldata.js';
 import { TECH_GRID, techPrice } from './techdata.js';
 import { planetById } from './world.js';
+import { wildHint } from './wilds.js';
 import { hail, canHail, warpTo, warpBlocked, tierOf, priceAt } from './campaign.js';
 import { missionHint } from './missions.js';
 import { choose, walk } from './dialogs.js';
@@ -20,6 +22,9 @@ const HAIL_SPEED = 260; // the harness hails only below this speed (30 §6 `hail
 // chapter the crew flies SIDE_JOBS side missions (gold, upgrades) before it takes the chapter again.
 const GIVE_UP = { fails: 4, secs: 1500, stall: 600, storyFails: 8, storySecs: 3600, storyStall: 900 };
 const SIDE_JOBS = 2;
+// Trips to the wild worlds: the first after `first` missions, then every `gap`; at most `sites` places or `secs` seconds a
+// trip; only with a cell to spare and a hull above `fit`, and home again below `weak` or after `idle` seconds with nothing to do.
+const TRIP = { first: 2, gap: 2, sites: 2, secs: 180, fit: 0.6, weak: 0.3, idle: 9 };
 
 const optOf = (w, key) => (w.dialog ? w.dialog.options.find((o) => o.key === key) : null);
 const has = (w, key) => { const o = optOf(w, key); return !!o && !o.disabled; };
@@ -37,6 +42,7 @@ export function makeAutopilot({ skill = 'ok', seed = 1, loyal = null, shop = tru
     stallKey: '', stallT: 0, sideFirst: 0, seenDone: 0, // stage-and-attempt timer; side jobs owed before a story retry
     lastDock: null, restT: 0, // the planet docked at last; a pause before docking there again with no job
     deaths: 0, towT: 0, // after a tow, a short window to dock and shop before trying again
+    trip: null, tripAt: TRIP.first, finds: 0, events: 0, // the trip under way ({ world, t, idle, finds, deaths }), missions done before the next; counters
   };
 }
 
@@ -234,13 +240,14 @@ export function shopAt(w, ap, planet) {
 
 // ---------------------------------------------------------------- every other node, by key
 
-function encounter(w, ap) {
-  const en = w.dialog.options.filter((o) => !o.disabled);
+function encounter(w, ap, no = null) { // no: the key of the option that does nothing (a wild place, a planet event)
+  const en = w.dialog.options.filter((o) => !o.disabled && o.key !== no);
   let o = null;
   if (ap.encounter === 'pay') o = en.find((x) => x.kind === 'pay') || en.find((x) => x.kind === 'gift') || en.find((x) => x.kind === 'talk') || en[0];
   else if (en.length) o = en[Math.floor(ap.rng() * en.length)];
-  ap.enc++;
+  if (!no) ap.enc++;
   if (!o || !choose(w, o.key)) w.dialog = null;
+  return o ? o.key : null;
 }
 
 function driveDialog(w, ap) {
@@ -248,6 +255,18 @@ function driveDialog(w, ap) {
   switch (d.id) {
     case 'hub': shopAt(w, ap, planetById(w, d.planet)); break;
     case 'enc': encounter(w, ap); break;
+    case 'site': {
+      const key = encounter(w, ap, 'leave');
+      ap.finds++;
+      ap.log.push(`  t=${Math.round(w.c.time)}s  explored ${d.data.wild}: ${d.data.site} ${key} gold=${w.c.gold}`);
+      break;
+    }
+    case 'event': {
+      const key = encounter(w, ap, 'skip');
+      ap.events++;
+      ap.log.push(`  t=${Math.round(w.c.time)}s  event at ${d.planet}: ${d.data.event} ${key} gold=${w.c.gold}`);
+      break;
+    }
     case 'fine': if (!choose(w, 'pay')) choose(w, 'leave'); break;
     case 'victory': ap.done = true; choose(w, 'keep'); break;
     case 'pledge1': if (!(ap.loyal === null || ap.loyal === d.data?.faction) || !choose(w, 'swear')) choose(w, 'later'); break;
@@ -291,6 +310,33 @@ function dockGoal(w, ap) {
   return mine.find((pl) => pl.id !== ap.lastDock) || mine[0];
 }
 
+// The trip under way (started here when it is time for one), or null. In a reference scenario (c.encT out of reach) only the
+// world the crew stands at counts, so a staged fight is never left for a walk. The world of the last rumour first, then the nearest
+// with a place left to see.
+function tripOf(w, ap, dt) {
+  const c = w.c, p = w.player;
+  const t = ap.trip;
+  if (t) {
+    t.t += dt;
+    t.hint = wildHint(w, t.world);
+    t.idle = t.hint ? 0 : t.idle + dt;
+    const fight = !!t.hint && t.hint.targets.length > 0;
+    if (c.deaths !== t.deaths || c.mission || t.idle > TRIP.idle || (!fight && (ap.finds - t.finds >= TRIP.sites || t.t > TRIP.secs || p.hp < TRIP.weak * p.maxHp)) || t.t > 2 * TRIP.secs) ap.trip = null;
+    return ap.trip;
+  }
+  if (c.mission || c.missionsDone < ap.tripAt || c.cells < 1 || (c.encT > 1e6 && !w.nearWild) || !p.alive || p.hp < TRIP.fit * p.maxHp || w.hostilesNear) return null;
+  let best = null, bd = Infinity;
+  for (const b of w.wilds) {
+    if (!b.sites.some((s) => !s.done || s.again)) continue;
+    const d = b.sites.some((s) => s.id === c.wild.lead) ? 0 : far(p, b);
+    if (d < bd) { bd = d; best = b; }
+  }
+  if (!best) return null;
+  ap.tripAt = c.missionsDone + TRIP.gap;
+  ap.trip = { world: best, t: 0, idle: 0, finds: ap.finds, deaths: c.deaths, hint: wildHint(w, best) };
+  return ap.trip;
+}
+
 const speed = (p) => Math.hypot(p.vx, p.vy);
 const far = (p, q) => Math.hypot(q.x - p.x, q.y - p.y);
 
@@ -313,6 +359,12 @@ export function autopilotStep(w, ap, dt) {
   }
   if (c.deaths !== ap.deaths) { ap.deaths = c.deaths; ap.towT = 6; }
   ap.restT -= dt;
+  const trip = p ? tripOf(w, ap, dt) : null;
+  if (trip) {
+    bot.hint = trip.hint; bot.goal = null; bot.goalR = 0;
+    if (far(p, trip.world) > 3500 && !warpBlocked(w)) warpTo(w, trip.world);
+    return botControls(w, bot, dt);
+  }
   const follow = !!m && ap.quit !== m.uid; // fly the mission from its hint (30 §6), else ignore it
   const goal = follow ? null : dockGoal(w, ap);
   bot.hint = follow ? undefined : null;

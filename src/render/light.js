@@ -9,6 +9,11 @@
 //                     devicePixelRatio). Call once per frame after the camera pose is set and before the world is drawn.
 //   pushView(over) / popView()   save the light and view values, apply `over` (any of keyDir [x,y,z], sunPos, sunCol
 //                     scale, pxWorld, inkPx, bufH), and restore them after. The preview pass uses this (50 §10).
+//   setPane(camera, renderer, cssH, inkPx, rim)   the same for one pane of 3D mode (scene.renderViews), cssH CSS px tall. It
+//                     also hangs the key light over the viewer's left shoulder and the rim light (rim: the ship kit's
+//                     uRimDir value) on the far side: the world's fixed light comes from above and one side, which leaves
+//                     everything seen from the other side in the dark. keepLight(rim) / backLight(rim): save and restore
+//                     both around the panes
 //   ToonLit           ShaderMaterial for faces, moons, rocks, debris, props and stations. Reads the kit's baked vertex
 //                     format (position, normal, aColor sRGB bytes + emissive, aData node/ch/gloss/sway, aInk) and
 //                     supports InstancedMesh (instanceMatrix, instanceColor as a tint). Options: { flat, inkMax, sway,
@@ -99,6 +104,21 @@ export function popView() {
   if (!_saved.on) return;
   SHARED.uKeyDir.value.copy(_saved.key); SHARED.uSunPos.value.copy(_saved.sun); SHARED.uSunCol.value.copy(_saved.col);
   SHARED.uPxWorld.value = _saved.px; SHARED.uInkPx.value = _saved.ink; SHARED.uBufH.value = _saved.buf; _saved.on = false;
+}
+
+// One pane of 3D mode (scene.renderViews): the same three uniforms for a view cssH px tall, and the light of that view.
+const _key0 = new THREE.Vector3(), _rim0 = new THREE.Vector3();
+export function keepLight(rim) { _key0.copy(SHARED.uKeyDir.value); _rim0.copy(rim); }
+export function backLight(rim) { SHARED.uKeyDir.value.copy(_key0); rim.copy(_rim0); }
+export function setPane(camera, renderer, cssH, inkPx, rim) {
+  SHARED.uPxWorld.value = (2 * Math.tan((camera.fov * Math.PI) / 360)) / Math.max(1, cssH);
+  SHARED.uBufH.value = cssH * renderer.getPixelRatio();
+  SHARED.uInkPx.value = inkPx;
+  // e: the camera's axes as columns: right (0..2), up (4..6), back toward the viewer (8..10). Level parts only, so a look
+  // up or down or a rolling ship does not swing the light
+  const e = camera.matrixWorld.elements, l = Math.sqrt(e[8] * e[8] + e[10] * e[10]) || 1, bx = e[8] / l, bz = e[10] / l;
+  SHARED.uKeyDir.value.set(0.55 * bx - 0.45 * bz, 0.78, 0.55 * bz + 0.45 * bx).normalize(); // right = (bz, -bx): left is minus that
+  if (rim) rim.set(-0.75 * bx + 0.6 * bz, 0.3, -0.75 * bz - 0.6 * bx).normalize();
 }
 
 // ---------------------------------------------------------------- shader chunks

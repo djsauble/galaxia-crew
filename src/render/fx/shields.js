@@ -8,24 +8,30 @@
 //                                  keeps it on its ship record). Ships with shCap 0 and no barrier add nothing.
 //                                  gens = live generators feeding an outpost's barrier (charge 0.4 + 0.6 x gens / gens0)
 //     .end()                       upload the live range (hidden when empty)
-//     .ripple(st, s, arc, x, y, amount, barrier)   a `shield` event: travelling ripple, cell flash, 0.1 s brighten
+//     .ripple(st, s, arc, x, y, amount, barrier)   a `shield` event: travelling ripple, cell flash, 0.1 s brighten (in 3D
+//                                  mode at the height in FPX[0], where FxLayer.event puts ev.z)
 //     .arcDown(st, arc) / .arcUp(st, arc)          collapse (0.06 s white, cells dissolve 0.35 s) / boot sweep (0.4 s)
 //     .focus(st, toFore)           the 0.35 s energy band sloshing from the losing dome to the gaining one
 //     .clear(), .dispose()
 //   newShieldState()               per-ship state (hit slots, timers); allocate once per ship, not per frame
 //   domeAxes(s, out)               dome semi-axes in world units: ANCHORS[model].dome x radius / R0, else (1.32, 0.9, 1.32) r
 //
+// 3D mode (91): domes sit at the ship's height, a blow lands at its own, and the bright equator band fades away side on (it is
+// there because a dome seen from above shows its equator as its edge; from inside the plane it would be a bar across the
+// ship). The crew's own dome is seen from inside: nothing while it is quiet, and a curved film of cells round the place a
+// blow landed. That film is the shield feedback of 3D mode, so the HUD draws none (FxLayer.setOwnHidden).
+//
 // Reads from the ship (10 0.4): x, y, a, radius, model, type, shCap, shFore, shAft, capFore, capAft, foreShare,
 // oneArc, overT, burnT, barrier, stations (reactor offline -> flicker), tech.defense (Aegis lattice), gadget.activeMax,
 // ai.staggerT (a reeling flagship's domes sit even and still). Writes nothing to the sim.
 // Per instance: instanceMatrix + aS0 (span, charge, fill, flash), aS1 (focusK, collapse, boot, overcharge),
-// aS2 (lattice, burnTint, barrier, alphaMul), aS3 (sweep, gleam, sputter, -), aH0..aH2 (hit dir * strength, age).
+// aS2 (lattice, burnTint, barrier, alphaMul), aS3 (sweep, gleam, sputter, the crew's own ship 0/1), aH0..aH2 (hit dir * strength, age).
 // aS3 is one slot more than 60 4.1 lists (12 of 16 attribute slots used): the focus sweep, the full-arc gleam and the
 // down-arc sputter need their own channels.
 import * as THREE from '../../../vendor/three.module.min.js';
 import { SHARED, markRange } from '../light.js';
 import { ANCHORS } from '../../sim/anchors.js';
-import { fxRange } from './pools.js';
+import { fxRange, FP3, FPX } from './pools.js';
 
 const VS = `
 uniform float uPxWorld;
@@ -46,7 +52,7 @@ void main() {
 }`;
 
 const FS = `
-uniform float uTime;
+uniform float uTime, uFp; uniform vec4 uOwn;
 uniform vec3 uCol, uOver, uBurn, uBar, uDown, uGold;
 varying vec4 vS0, vS1, vS2, vS3, vH0, vH1, vH2, vP;
 varying vec3 vN, vW;
@@ -68,8 +74,16 @@ void hit(vec4 H, vec3 p, inout float rip, inout float cf) {
   if (k < 1.0) rip += exp(-sq((d - 0.9 * k) / 0.05)) * (1.0 - k) * str;
   if (H.w < 0.12 && d < 0.35) cf = max(cf, (1.0 - H.w / 0.12) * str * (1.0 - d / 0.35));
 }
+// for the film: how near this point is to a blow (1 at it), and how fresh the blow is
+float own(vec4 H, vec3 p) { float s = length(H.xyz); return H.w < 0.0 || s < 0.01 ? -1.0 : dot(p, H.xyz / s); }
+float age(vec4 H) { return H.w < 0.0 ? 0.0 : length(H.xyz) * (1.0 - smoothstep(0.05, 0.45, H.w)); }
 void main() {
   vec3 p = normalize(vP.xyz);
+  float inside = 0.0;                              // 1: the crew's own dome, looked at from its middle
+  if (uFp > 0.5) {
+    inside = vS3.w * step(0.001, uOwn.w);
+    if (gl_FrontFacing == (inside > 0.5)) discard;
+  }
   float az = atan(p.z, p.x);
   if (abs(az) > vS0.x) discard;
   float charge = vS0.y, fill = vS0.z, flash = vS0.w;
@@ -98,7 +112,9 @@ void main() {
   vec3 N = normalize(vN), V = normalize(cameraPosition - vW);
   float nv = abs(dot(N, V));
   // outline: the fresnel rim plus the dome's equator band (a flattened dome seen from above shows its equator as the edge)
-  float rim = max(pow(max(1.0 - nv, 0.0), vP.w), (1.0 - smoothstep(0.0, 0.42, abs(p.y))) * 0.75);
+  float band = (1.0 - smoothstep(0.0, 0.42, abs(p.y))) * 0.75;
+  if (uFp > 0.5) band *= smoothstep(0.3, 0.8, abs(V.y));
+  float rim = max(pow(max(1.0 - nv, 0.0), vP.w), band);
   vec3 col = mix(uCol, uOver, over);
   col = mix(col, uBurn, burn * 0.3);
   col = mix(col, uBar, bar);
@@ -133,6 +149,16 @@ void main() {
   float gl = gleam > 0.0 ? exp(-sq((th - (1.0 - gleam) * 1.5708) / 0.16)) * 0.35 : 0.0;
   float sw = 0.0;
   if (sweep != 0.0) { float ts = sweep > 0.0 ? (1.0 - sweep) * 1.5708 : -sweep * 1.5708; sw = exp(-sq((th - ts) / 0.14)) * 0.6; }
+  if (inside > 0.5) {                              // the film: rings and lit cells round the blow, over a faint honeycomb
+    float near = exp(-3.0 * sq(1.0 - max(max(own(vH0, p), own(vH1, p)), own(vH2, p))));
+    float w = max(max(age(vH0), age(vH1)), age(vH2));
+    a = w * near * (0.10 + 0.34 * edge + 0.12 * glowE) + rip * 0.34 + cf * (0.12 + 0.22 * edge) + (bootLine * 0.3 + sw * 0.35) + collapse * (1.0 - collapse) * edge * 0.8;
+    a = min(a, 0.55);
+    gl_FragColor = vec4(mix(col, vec3(1.0), clamp(rip * 0.25 + cf * 0.2, 0.0, 0.6)), a * amul);
+    if (a < 0.003) discard;
+    #include <colorspace_fragment>
+    return;
+  }
   a += rip * 0.9 + cf * (0.25 + 0.45 * alive) * (0.4 + edge) + bootLine * 0.8 + gl + sw;
   a *= 1.0 + flash;
   float white = clamp(cf * 0.35 + rip * 0.3 + bootLine + max(flash - 0.3, 0.0) * 1.4 + sw + gl + rim * charge * 0.05, 0.0, 1.0);
@@ -194,7 +220,7 @@ export class ShieldBatch {
     }
     this.mat = new THREE.ShaderMaterial({
       uniforms: {
-        uPxWorld: SHARED.uPxWorld, uTime: SHARED.uTime,
+        uPxWorld: SHARED.uPxWorld, uTime: SHARED.uTime, uFp: FP3.uFp, uOwn: FP3.uOwn,
         uCol: { value: C('#6fd3ff') }, uOver: { value: C('#fff1b8') }, uBurn: { value: C('#ff8a3d') },
         uBar: { value: C('#ffe9a8') }, uDown: { value: C('#ff9a7a') }, uGold: { value: C('#ffe9a8') },
       },
@@ -204,7 +230,12 @@ export class ShieldBatch {
     m.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
     m.count = 0; m.frustumCulled = false; m.renderOrder = 30; m.visible = false;
   }
-  begin() { this.n = 0; }
+  begin() {
+    this.n = 0;
+    // 3D mode draws both faces (the shader keeps the outer one, or the inner one of the crew's own dome), in one pass
+    const side = FPX[2] > 0 ? THREE.DoubleSide : THREE.FrontSide;
+    if (this.mat.side !== side) { this.mat.side = side; this.mat.forceSinglePass = true; this.mat.needsUpdate = true; }
+  }
   // One instance from the numbers in SI (see SI): th = facing angle (sim radians), push = offset along it, axes scaled by k.
   _inst(s, hits) {
     if (this.n >= this.cap) { this.skipped++; return; }
@@ -213,12 +244,12 @@ export class ShieldBatch {
     M[o] = c * ax; M[o + 1] = 0; M[o + 2] = sn * ax; M[o + 3] = 0;
     M[o + 4] = 0; M[o + 5] = SI[AY]; M[o + 6] = 0; M[o + 7] = 0;
     M[o + 8] = -sn * az; M[o + 9] = 0; M[o + 10] = c * az; M[o + 11] = 0;
-    M[o + 12] = s.x + c * push; M[o + 13] = 0; M[o + 14] = s.y + sn * push; M[o + 15] = 1;
+    M[o + 12] = s.x + c * push; M[o + 13] = FPX[2] > 0 ? s.z || 0 : 0; M[o + 14] = s.y + sn * push; M[o + 15] = 1;
     const A = this.attrs, j = i * 4;
     let a = A.aS0.array; a[j] = SI[SPAN]; a[j + 1] = SI[CHARGE]; a[j + 2] = SI[FILL]; a[j + 3] = SI[FLASH];
     a = A.aS1.array; a[j] = SI[FOCUS]; a[j + 1] = SI[COLLAPSE]; a[j + 2] = SI[BOOT]; a[j + 3] = SI[OVER];
     a = A.aS2.array; a[j] = SI[LATT]; a[j + 1] = SI[BURN]; a[j + 2] = SI[BAR]; a[j + 3] = SI[AMUL];
-    a = A.aS3.array; a[j] = SI[SWEEP]; a[j + 1] = SI[GLEAM]; a[j + 2] = SI[SPUT]; a[j + 3] = 0;
+    a = A.aS3.array; a[j] = SI[SWEEP]; a[j + 1] = SI[GLEAM]; a[j + 2] = SI[SPUT]; a[j + 3] = s.isPlayer ? 1 : 0;
     const H0 = A.aH0.array, H1 = A.aH1.array, H2 = A.aH2.array;
     for (let k = 0; k < 4; k++) { H0[j + k] = hits ? hits[k] : (k === 3 ? -1 : 0); H1[j + k] = hits ? hits[4 + k] : (k === 3 ? -1 : 0); H2[j + k] = hits ? hits[8 + k] : (k === 3 ? -1 : 0); }
   }
@@ -268,7 +299,7 @@ export class ShieldBatch {
       let k = fk > 0 ? 1 + 0.12 * fk : 1 + 0.06 * fk;
       if (bulwark && fore) k *= 1.25;
       k += (1.06 - k) * ov;
-      const push = one ? 0 : 0.04 * r * (1 - ov);
+      const push = one || FPX[2] > 0 ? 0 : 0.04 * r * (1 - ov);   // from the side (3D mode) the parted halves show as a black slit
       const th = (s.a || 0) + (fore ? 0 : Math.PI);
       const span = one ? Math.PI : HALF;
       const sweep = sweepK < 0 ? 0 : (fore === st.sweepFore ? Math.max(0.001, sweepK) : -Math.max(0.001, sweepK));
@@ -306,7 +337,7 @@ export class ShieldBatch {
     const dx = x - s.x, dy = y - s.y;
     let ux = (c * dx + sn * dy) / ax[0], uz = (-sn * dx + c * dy) / ax[2];
     if (ux < 0.08) ux = 0.08;
-    const uy = 0.45, l = Math.hypot(ux, uy, uz) || 1, str = Math.max(0.45, Math.min(1, 0.45 + amount / 40));
+    const uy = FPX[2] > 0 ? Math.max(-0.7, Math.min(0.9, (FPX[0] - (s.z || 0)) / ax[1] + (s.isPlayer ? 0.3 : 0))) : 0.45, l = Math.hypot(ux, uy, uz) || 1, str = Math.max(0.45, Math.min(1, 0.45 + amount / 40));
     const h = as.hitN % HIT_N; as.hitN++;
     as.hits[h * 4] = (ux / l) * str; as.hits[h * 4 + 1] = (uy / l) * str; as.hits[h * 4 + 2] = (uz / l) * str; as.hits[h * 4 + 3] = 0;
     as.flashT = 0.1;

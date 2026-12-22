@@ -131,7 +131,8 @@ export const CHAT = {
     'Your old ships wait in the hangar with all their tech. Swap back at any shipyard. We even dust them.',
     'Changed your mind about a tech line? A shipyard can strip it and refund half. The Great Forge on Grizzelda refunds more, but do not tell them I said so.',
     'The Lancer has never been late. It has been early twice. We do not talk about that.',
-    'Navigation tip: the dashed line shows where gravity will take you. Give RADAR more power to see further ahead.',
+    { text: 'Navigation tip: the dashed line shows where gravity will take you. Give RADAR more power to see further ahead.',
+      text3: 'Navigation tip: gravity pulls you toward every planet. Point the nose well clear of it and keep some speed.' },
     'Bumping into another ship is a COLLISION and it hurts both of you. The smaller ship gets the worst of it. We have a form for that.',
   ],
   hopperion: [
@@ -160,11 +161,14 @@ export const CHAT = {
   ],
   quillhaven: [
     'The song about you has a new verse. It rhymes "engineer" with "pioneer". The orcs wept.',
-    'Hit an engine and a ship cannot fly. Hit the helm and it cannot turn. Gunners can pick a part to target!',
+    { text: 'Hit an engine and a ship cannot fly. Hit the helm and it cannot turn. Gunners can pick a part to target!',
+      text3: 'Hit an engine and a ship cannot fly. Hit the helm and it cannot turn. Gunners, shoot at the part you want to break!' },
     'Stormcaller lightning leaps from ship to ship. Lovely against a crowd. Remember that when YOU fly in a crowd.',
-    'Lock a target and look at its two shield bars, FORE and AFT. Shoot the side that is empty. The owls call this "being clever".',
+    { text: 'Lock a target and look at its two shield bars, FORE and AFT. Shoot the side that is empty. The owls call this "being clever".',
+      text3: 'Look at a ship, then at its two shield bars, FORE and AFT. Shoot the side that is empty. The owls call this "being clever".' },
     'Pirates fight up close with scrap and leave powder kegs behind them. Keep your distance, and never chase a pirate in a straight line.',
-    'More RADAR power shows more: a longer lock range, a longer path line, and the weak points of your target. Knowledge is power. Power is also power.',
+    { text: 'More RADAR power shows more: a longer lock range, a longer path line, and the weak points of your target. Knowledge is power. Power is also power.',
+      text3: 'More RADAR power shows more: the scope sees further, and so do your gun sights. Knowledge is power. Power is also power.' },
   ],
   scallywag: [
     'Gimme gold. ...What? That IS my advice.',
@@ -673,14 +677,15 @@ export const ENC = {
 // start with the station and fit in 64 characters, lines for all in 120, names at their longest (40 7.1).
 // {planet} = a planet name; {STATION} = HELM, ENGINE, REACTOR, MAIN GUN or HEAVY; {heavy name} = the fitted
 // heavy's name; {F} = FACTIONS[f].name; {planetA} / {planetB} = that faction's two planets.
+// text3: what a tip says in 3D mode instead, where the classic words would name a control that works differently there.
 export const TIPS = {
   // flight tips (40 7.2), in table order
   welcome: { role: 'all', text: 'Welcome aboard! HELM: press {hail} to hail {planet} and find a mission.' },
-  fly: { role: 'helm', text: 'HELM: follow the yellow arrow! {thrust} makes us go faster.' },
-  practice: { role: 'weapons', text: 'WEAPONS: try the guns on that space junk! Hold {fire}.' },
+  fly: { role: 'helm', text: 'HELM: follow the yellow arrow! {thrust} makes us go faster.', text3: 'HELM: turn to the yellow arrow, then {thrust} to go!' },
+  practice: { role: 'weapons', text: 'WEAPONS: try the guns on that space junk! Hold {fire}.', text3: 'WEAPONS: put the cross on that space junk and hold {fire}!' },
   cruise: { role: 'eng', text: 'ENGINEER: we are cruising. Use {power} to boost ENGINES.' },
   brake: { role: 'helm', text: 'HELM: whoa! Hold {brake} to slow down.' },
-  lock: { role: 'weapons', text: 'WEAPONS: point at an enemy to lock on, then hold {fire}!' },
+  lock: { role: 'weapons', text: 'WEAPONS: point at an enemy to lock on, then hold {fire}!', text3: 'WEAPONS: put the cross on an enemy, then hold {fire}!' },
   battle: { role: 'eng', text: 'ENGINEER: it\'s a fight! Power to GUNS and SHIELDS.' },
   // by the weak arc
   focus: { role: 'eng', text: { aft: 'ENGINEER: back shield is low! Press {focusAft} for AFT.', fore: 'ENGINEER: front shield is low! Press {focusFore} for FORE.' } },
@@ -689,7 +694,10 @@ export const TIPS = {
   // by the target's empty arc
   arcs: { role: 'weapons', text: { fore: 'WEAPONS: their front shield is down. Hit that side!', aft: 'WEAPONS: their back shield is down. Hit that side!' } },
   flank: { role: 'helm', text: 'HELM: its front shield is thick. Swing round behind it!' },
-  part: { role: 'weapons', text: 'WEAPONS: press {sub} to aim at a part. No engine, no escape!' },
+  part: { role: 'weapons', text: 'WEAPONS: press {sub} to aim at a part. No engine, no escape!', text3: 'WEAPONS: shoot the part you want to break. Try the ENGINES!' },
+  // 3D mode's own two: looking through a sight, and changing it (once a heavy weapon is fitted)
+  look: { role: 'weapons', text: 'WEAPONS: the right window is your gun sight. Look around!' },
+  sight: { role: 'weapons', text: 'WEAPONS: press {sub} to look through the {heavy name}!' },
   heavy: { role: 'weapons', text: 'WEAPONS: the {heavy name} is ready. Press {heavy}!' },
   // by gadget id
   gadget: {
@@ -722,6 +730,7 @@ export const TIPS = {
   cell: { role: 'eng', text: 'ENGINEER: emergency! Press {cell} to refill shields and guns.' },
   donor: { role: 'eng', text: 'ENGINEER: power is shared. The arrow row gives the next pip.' },
   warp: { role: 'helm', text: 'HELM: warp drive is charged. Press {warp} for a shortcut.' },
+  wild: { role: 'all', text: 'Little wild planets hide treasure! HELM: fly low and slow over one to see what is there.' },
   tech: { role: 'all', text: 'You can afford new tech here! Hail the planet and open the TECH BAY. One item per line, so choose together.' },
   // the hull-perk rows (D4, 20 1.3)
   'perk:computer': { role: 'eng', text: 'ENGINEER: Clever Computer! RADAR works one pip stronger.' },

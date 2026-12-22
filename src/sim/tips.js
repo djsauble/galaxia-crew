@@ -5,10 +5,11 @@
 import { TIP } from './campdata.js';
 import { TIPS, fill } from './camptext.js';
 import { TECH } from './techdata.js';
+import { angDiff } from './util.js';
 import { LINES, PLANETS, FACTIONS, WAR_FACTIONS } from './data.js';
 import { emit, arcOf, hostile, isThreat, stationOff, shipById } from './core.js';
 import { gunReach } from './weapons.js';
-import { missionHint } from './missions.js';
+import { missionHint, missionBusy } from './missions.js';
 import { tierOf, techOffer, warpBlocked } from './campaign.js';
 
 // ---------------------------------------------------------------- the registry (40 7.2, 7.3, D4)
@@ -17,12 +18,23 @@ import { tierOf, techOffer, warpBlocked } from './campaign.js';
 // one key. Verb tokens ({hail}, {fire}, ...) stay for the UI to swap for key chips; content tokens ({planet},
 // {heavy name}, {STATION}, {F}, {planetA}, {planetB}) are filled here when the tip fires. Role lines are at most 64
 // characters and `all` lines at most 120, with every content token at its longest (TIP_LONGEST).
+//
+// 3D mode (w.fp): a tip that teaches steering or aiming has a second wording, text3, and is remembered apart from the
+// classic one (`${key}:3d` in c.tips), so a crew that knows the classic controls still gets a lesson in its first 3D
+// flight. `look` and `sight` belong to 3D mode alone. The three ideas of the mode come in this order: look through the
+// sight (look, lock), shoot the part you want to break (part), change sight (sight).
 export { TIPS };
 export const fillTip = fill;
 
 // The menu and progress keys (7.3); every other key is a flight tip that tipsTick fires, in table order.
 export const MENU_TIPS = Object.freeze(['pledge', 'mk2', 'newhull', 'bigger1', 'bigger2', 'rival']);
 export const FLIGHT_TIPS = Object.freeze(Object.keys(TIPS).filter((k) => !MENU_TIPS.includes(k)));
+
+// The key a tip is remembered by in this view (built once: the flight pass runs every tick).
+const KEY3 = Object.freeze(Object.fromEntries(Object.keys(TIPS).filter((k) => TIPS[k].text3).map((k) => [k, `${k}:3d`])));
+export const tipKey = (w, key) => (w.fp && KEY3[key]) || key;
+// Lines the missions send through tip() that name a classic control, and what they say in 3D mode.
+export const OBJ_TIPS_3D = Object.freeze({ 'obj:stealth:w': 'WEAPONS: hold fire! Look at a guard to mark it for Helm.' });
 
 const STATION = { helm: 'HELM', engine: 'ENGINE', reactor: 'REACTOR', guns: 'MAIN GUN', heavy: 'HEAVY' };
 const longest = (xs) => xs.reduce((a, b) => (b.length > a.length ? b : a), '');
@@ -56,6 +68,7 @@ export function tip(w, key, role, text) {
   const c = w.c;
   if (!c || c.tips[key]) return false;
   c.tips[key] = Math.max(1, Math.floor(c.time));
+  if (w.fp && OBJ_TIPS_3D[key]) text = OBJ_TIPS_3D[key];
   emit(w, { type: 'tip', key, role, text });
   const L = { key, t: TIP.live, n: 0, m: 0, id: null };
   w.tipLive = L;
@@ -99,7 +112,9 @@ const WATCH = {
     start: (w, L) => { L.id = w.lock ? w.lock.id : null; },
     done: (w, L) => { const t = L.id != null ? shipById(w, L.id) : null; return !!t && t.alive && arcOf(t, w.player.x, w.player.y) === 'aft'; },
   },
-  part: counted('subChanges'),
+  part: counted('subChanges'), // in 3D: a shot that landed on a part
+  look: { start: (w, L) => { L.n = w.fp ? w.fp.yaw : 0; }, done: (w, L) => !!w.fp && Math.abs(angDiff(L.n, w.fp.yaw)) > 0.4 },
+  sight: { start: (w, L) => { L.id = w.fp ? w.fp.sight : null; }, done: (w, L) => !!w.fp && w.fp.sight !== L.id },
   heavy: counted('heavyUses'),
   gadget: counted('gadgetUses'),
   maneuver: counted('maneuverUses'),
@@ -115,6 +130,8 @@ const WATCH = {
     done: (w, L) => !!w.notes.warpMap || w.counters.warps > L.n,
   },
 };
+
+for (const k in KEY3) WATCH[KEY3[k]] = WATCH[k]; // both wordings are done the same way
 
 function done(w, L) {
   emit(w, { type: 'tipDone', key: L.key });
@@ -252,7 +269,7 @@ function techBuyable(w, c, pl) {
 
 // ---------------------------------------------------------------- the flight-tip pass (40 7.2)
 
-const go = (w, key, text = TIPS[key].text) => tipPaced(w, key, TIPS[key].role, text);
+const go = (w, key, text = (w.fp && TIPS[key].text3) || TIPS[key].text) => tipPaced(w, tipKey(w, key), TIPS[key].role, text);
 
 // One tick: done-watching, the trackers, then the table in order; at most one tip per TIP.gap.
 export function tipsTick(w, dt) {
@@ -267,15 +284,19 @@ export function tipsTick(w, dt) {
 }
 
 function flightTips(w, c, p, st) {
-  const T = c.tips, near = w.nearPlanet, hn = w.hostilesNear;
+  const T = c.tips, near = w.nearPlanet, hn = w.hostilesNear, fp = w.fp;
   if (!T.welcome && !c.mission && c.missionsDone === 0 && c.time >= 2 && near && tierOf(c, near.faction) !== 'HOSTILE'
     && go(w, 'welcome', fillTip(TIPS.welcome.text, { planet: near.name }))) return;
-  if (!T.fly && c.mission && !near && go(w, 'fly')) return;
-  if (!T.practice && c.missionsDone === 0 && junkNear(w, p) && go(w, 'practice')) return; // junk: the first mission only (30 1.13)
-  if (!T.cruise && since(c, 'fly', 15) && !hn && p.power.engines < 3 && go(w, 'cruise')) return;
+  if (!T[tipKey(w, 'fly')] && c.mission && !near && go(w, 'fly')) return;
+  if (fp && !T.look && !hn && (T.welcome || !near) && go(w, 'look')) return;
+  if (!T[tipKey(w, 'practice')] && c.missionsDone === 0 && junkNear(w, p) && go(w, 'practice')) return; // junk: the first mission only (30 1.13)
+  if (!T.cruise && since(c, tipKey(w, 'fly'), 15) && !hn && p.power.engines < 3 && go(w, 'cruise')) return;
   if (!T.brake && brakeNeeded(w, p) && go(w, 'brake')) return;
-  if (!T.lock && hn && go(w, 'lock')) return;
-  if (!T.battle && since(c, 'lock', 5) && hn && go(w, 'battle')) return;
+  if (!T[tipKey(w, 'lock')] && hn && go(w, 'lock')) return;
+  if (fp && !T['part:3d'] && hn && since(c, 'lock:3d', 4) && go(w, 'part')) return;
+  if (fp && !T.sight && p.tech && p.tech.heavy && !stationOff(p, 'heavy') && (T.look || T['lock:3d'])
+    && go(w, 'sight', fillTip(TIPS.sight.text, { 'heavy name': TECH[p.tech.heavy.id].name }))) return;
+  if (!T.battle && since(c, tipKey(w, 'lock'), 5) && hn && go(w, 'battle')) return;
   if (!T.focus) {
     const a = weakArc(p);
     if (a && p.focus !== a && Math.max(st.hitF, st.hitA, p.lastHitT ?? -99) >= w.t - 3 && go(w, 'focus', TIPS.focus.text[a])) return;
@@ -285,14 +306,14 @@ function flightTips(w, c, p, st) {
   if (t) {
     if (!T.arcs) { const a = emptyArc(t); if (a && go(w, 'arcs', TIPS.arcs.text[a])) return; }
     if (!T.flank && (t.foreShare ?? 0.5) >= 0.7 && arcOf(t, p.x, p.y) === 'fore' && go(w, 'flank')) return;
-    if (!T.part && c.kills >= 4 && p.ctl && p.ctl.sub == null && go(w, 'part')) return;
+    if (!fp && !T.part && c.kills >= 4 && p.ctl && p.ctl.sub == null && go(w, 'part')) return;
     if (!T.heavy && heavyReady(c, p) && go(w, 'heavy', fillTip(TIPS.heavy.text, { 'heavy name': TECH[p.tech.heavy.id].name }))) return;
   }
   if (!T.gadget && hn && ready(p.gadget)) {
     const d = p.tech.defense && TECH[p.tech.defense.id], id = d && d.gadget && d.gadget.id;
     if (id && TIPS.gadget.text[id] && go(w, 'gadget', TIPS.gadget.text[id])) return;
   }
-  if (!T.maneuver && ready(p.maneuver) && (hn || since(c, 'fly', 30))) {
+  if (!T.maneuver && ready(p.maneuver) && (hn || since(c, tipKey(w, 'fly'), 30))) {
     const d = p.tech.drive && TECH[p.tech.drive.id], id = d && d.maneuver && d.maneuver.id;
     if (id && TIPS.maneuver.text[id] && go(w, 'maneuver', TIPS.maneuver.text[id])) return;
   }
@@ -310,6 +331,7 @@ function flightTips(w, c, p, st) {
   if (!T.cell && p.hp < p.maxHp * 0.35 && c.cells > 0 && p.shFore <= 0 && p.shAft <= 0 && go(w, 'cell')) return;
   if (!T.donor && st.donor && go(w, 'donor')) return;
   if (!T.warp && c.mission && warpWorthIt(w, c, p) && go(w, 'warp')) return;
+  if (!T.wild && (T.tech || c.missionsDone >= 4) && c.missionsDone >= 2 && !missionBusy(w) && !near && !hn && c.wild && !Object.keys(c.wild.seen).length && go(w, 'wild')) return;
   if (!T.tech && c.missionsDone >= 1 && near && techBuyable(w, c, near) && go(w, 'tech')) return;
   // the hull-perk rows (D4): first launch in a computer hull, the first squishy bump, the first feast repair
   if (!T['perk:computer'] && p.perk === 'computer' && go(w, 'perk:computer')) return;

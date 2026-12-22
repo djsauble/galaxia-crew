@@ -4,7 +4,8 @@ import { angDiff, localToWorld } from './util.js';
 import { POWER, STATION_IDS, SUB_CYCLE, TUNE } from './data.js';
 import { emit, say, stationOf, stationOff, lockRange } from './core.js';
 import { fillShields, endStatus } from './damage.js';
-import { gunLeadSpeed } from './weapons.js';
+import { gunLeadSpeed, gunReach } from './weapons.js';
+import { aimFp, turnFp, triggerFp } from './fp.js';
 import { hiddenInSmoke } from './gadgets.js';
 import { COMBAT_LINES } from './techdata.js';
 
@@ -221,6 +222,8 @@ function updateLock(w, s, ctl, prev) {
 
 // ---------------------------------------------------------------- applyCrew
 
+const GUN3 = { reach: 0, dt: 0 };
+
 export function applyCrew(w, c, dt) {
   const s = w.player;
   if (!s || !s.alive) { w.lock = null; w.lockPoint = null; return; }
@@ -232,6 +235,7 @@ export function applyCrew(w, c, dt) {
   ctl.heading = mag > 0.25 ? Math.atan2(h.sy, h.sx) : null;
   ctl.thrust = Math.max(h.boost || 0, mag > 0.5 ? Math.min(1, (mag - 0.5) / 0.4) : 0);
   ctl.brake = h.brake || 0;
+  if (w.fp && c.fp && c.fp.turn != null) turnFp(w, s, ctl, c.fp, dt); // the cockpit steers left and right, not north and south
   if (h.brake > 0) w.counters.brakeHeldT += dt;
   if (h.maneuver) ctl.maneuver = true;
 
@@ -240,7 +244,10 @@ export function applyCrew(w, c, dt) {
   if (Math.hypot(g.ax || 0, g.ay || 0) > 0.3) s.rawAim = Math.atan2(g.ay, g.ax);
   if (s.rawAim == null) s.rawAim = s.a;
   const prev = w.lock;
-  if (s.jamT > 0) { // jammed: no lock, no assist, target part back to HULL
+  if (w.fp) { // 3D mode: no lock and no target part, only what is under the crosshair (fp.js)
+    GUN3.reach = gunReach(s); GUN3.dt = dt;
+    aimFp(w, s, ctl, c.fp || null, GUN3, lockable);
+  } else if (s.jamT > 0) { // jammed: no lock, no assist, target part back to HULL
     w.lock = null; w.lockPoint = null; ctl.targetId = null; ctl.sub = null;
     ctl.aim = s.rawAim;
   } else {
@@ -252,6 +259,7 @@ export function applyCrew(w, c, dt) {
     ctl.aim = updateLock(w, s, ctl, prev);
   }
   ctl.fire = !!g.fire;
+  if (w.fp) triggerFp(w, s, ctl, g);
   if (g.heavy) ctl.heavy = true;
 
   // engineering

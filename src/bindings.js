@@ -15,6 +15,12 @@
 //   Verbs: fly thrust brake maneuver warp hail | aim fire heavy sub | power (row cursor) push (direct +1 keys)
 //     pick (repair target on the cursor) repair focusAft focusFore focusCycle gadget cell | pause crew (swap stations).
 //
+// TWO VIEWS. The classic tables are what they always were. 3D mode has its own set, made from the same rows: the helm
+//   turns left and right and pushes up to go ('lstick.x', 'lstick.up', 'lstick.down' name the two axes of one stick), the
+//   gunner turns the sight, and `sub` means "change sight" (its chip shows once a heavy weapon is fitted). One switch,
+//   setControlView, moves every lookup below to the other set, so controls, chips, hints and cards change together.
+//   Whoever keeps a lookup (chipLookup) builds a new one after the switch.
+//
 // EXPORTS
 //   DEVICES, COMBOS, COMBO_ROLES, COMBO_NAME, ROLES, SYSTEMS, VERBS (verb -> { role, out, how, tech }), TOKENS, HOLD
 //   comboOf(roles) -> combo | 'none';  devType(dev) -> 'pad' | 'kb1' | 'kb2'
@@ -30,7 +36,10 @@
 //       list / dock   shown in the hint list / on the dock panel; share: the verb whose input it rides
 //       global owned by no device (Esc, P, Tab); push: SYSTEMS in the order of `in` (direct power keys)
 //       tech   'drive' | 'heavy' | 'defense': reserved, but its chip shows only when that line is fitted (1.1 rule 4)
-//   bindingsFor(dev, roles) -> the BINDINGS entry or null;  bindingOf(dev, roles, verb) -> binding or null
+//     view 'classic' | '3d'; free: 3D only, the seat steers and aims with the same keys, so the sim finds the target
+//   BINDINGS_3D                the same shape for 3D mode
+//   setControlView(view), controlView()   which set the lookups read: 'classic' (at load) or '3d'
+//   bindingsFor(dev, roles, view = controlView()) -> the table or null;  bindingOf(dev, roles, verb) -> binding or null
 //   inputsFor(dev, roles, verb) -> [input] (empty when unbound): what input.js reads for that verb
 //   hintList(dev, roles, { tech, solo, names }) -> [{ key, verbs, role, chips, word, ring }] (70 1.6, in order). Items in
 //     the spec's [ ] need that tech line fitted (tech = ship.tech; true shows every one); {maneuver} {heavy} {gadget}
@@ -133,7 +142,9 @@ const PAD_LABEL = { a: 'A', b: 'B', x: 'X', y: 'Y', lb: 'LB', rb: 'RB', lt: 'LT'
 const KEY_LABEL = { Space: 'Space', ShiftLeft: 'Shift', ShiftRight: 'R-Shift', Enter: 'Enter', Backspace: 'Bksp', Escape: 'Esc', Tab: 'Tab',
   Backslash: '\\', Slash: '/', Comma: ',', Period: '.', Semicolon: ';', Quote: "'", BracketLeft: '[', BracketRight: ']',
   Mouse0: 'Click', Mouse2: 'R-click', MouseMove: 'Mouse', ArrowUp: 'Up', ArrowDown: 'Down', ArrowLeft: 'Left', ArrowRight: 'Right' };
-const GROUPS = { pad: { 'D-pad': DPAD, Stick: ['lstick', 'rstick'] }, kb1: { WASD, '1-4': K1234 }, kb2: { Arrows: ARROWS, '7-0': K7890 } };
+const GROUPS = { pad: { 'D-pad': DPAD, Stick: ['lstick', 'rstick'] }, kb1: { WASD, '1-4': K1234, 'A D': ['KeyA', 'KeyD'] },
+  kb2: { Arrows: ARROWS, '7-0': K7890, '\u2190 \u2192': ['ArrowLeft', 'ArrowRight'], '\u2191': ['ArrowUp'], '\u2193': ['ArrowDown'] } };
+const baseOf = (i) => { const k = i.indexOf('.'); return k < 0 ? i : i.slice(0, k); }; // 'lstick.up' is the L-stick
 
 export function chipLabel(dev, input) {
   const t = devType(dev), s = String(input).split('.')[0];
@@ -161,7 +172,7 @@ function B(verb, inp, chips, word, o = {}) {
     in: fz(inp.slice()), chips: fz(chips.slice()), word,
     ring: !!o.ring, hold: o.hold || 0, list: o.list !== false, dock: o.dock !== false,
     share: o.share || null, global: !!o.global, push: o.push ? fz(o.push.slice()) : null,
-    listChips: o.listChips ? fz(o.listChips.slice()) : null, tech: v.tech,
+    listChips: o.listChips ? fz(o.listChips.slice()) : null, tech: o.tech || v.tech,
   });
 }
 const CELL = { ring: true, hold: HOLD.cell };
@@ -271,13 +282,43 @@ function kb2Table(H, W, E) {
   return L;
 }
 
-// Hint-list order (70 1.6); 'focus' is the aft/fore pair or the cycle button.
+// 3D mode. Engineering and the screens keep their rows; the cockpit and the gun sight get new ones. The stick or the
+// keys turn the ship left and right (never "fly toward the top of the screen"), up is go and down is slow; the thrust and
+// brake buttons still work. What the gunner's input means as an angle is fpview.js's business.
+const LOOK = { out: 'weapons.look' }, TURN = { out: 'helm.turn' }, SIGHT = { tech: 'heavy' };
+const ROWS_3D = {
+  pad: (H, W) => ({
+    fly: B('fly', ['lstick.x'], ['L-stick'], 'turn', TURN),
+    thrust: W ? B('thrust', ['lstick.up'], ['L-stick'], 'up: thrust') : B('thrust', ['rt', 'lstick.up'], ['RT'], 'thrust'),
+    brake: B('brake', ['lt', 'lstick.down'], ['LT'], 'brake'),
+    aim: H ? B('aim', ['rstick'], ['R-stick'], 'aim', LOOK) : B('aim', ['lstick', 'rstick'], ['Stick'], 'aim', LOOK),
+    sub: B('sub', ['x'], ['X'], 'change sight', SIGHT),
+  }),
+  kb1: (H) => ({
+    fly: B('fly', ['KeyA', 'KeyD'], ['A D'], 'turn', TURN),
+    thrust: B('thrust', ['KeyW', 'Space'], ['W'], 'thrust'),
+    brake: B('brake', ['KeyS', 'ShiftLeft'], ['S'], 'brake'),
+    aim: B('aim', H ? ['MouseMove'] : ['MouseMove', ...WASD], ['Mouse'], 'aim', LOOK), // the pointer is the crosshair; W A S D turn the view
+    sub: B('sub', ['KeyR'], ['R'], 'change sight', SIGHT),
+  }),
+  kb2: (H, W) => ({
+    fly: B('fly', ['ArrowLeft', 'ArrowRight'], ['\u2190 \u2192'], W ? 'turn + aim' : 'turn', TURN),
+    thrust: B('thrust', W ? ['ArrowUp'] : ['ArrowUp', 'Enter'], ['\u2191'], 'thrust'),
+    brake: B('brake', ['ArrowDown', 'Slash'], ['\u2193'], 'brake'),
+    aim: H ? B('aim', ['ArrowLeft', 'ArrowRight'], ['\u2190 \u2192'], 'aim', { ...LOOK, share: 'fly', list: false, dock: false }) // the guns follow the nose
+      : B('aim', ARROWS, ['Arrows'], 'aim', LOOK),
+    sub: B('sub', ['Period'], ['.'], 'change sight', SIGHT),
+  }),
+};
+
+// Hint-list order (70 1.6); 'focus' is the aft/fore pair or the cycle button. In 3D "change sight" comes before the heavy.
 const LIST_ORDER = ['fly', 'aim', 'thrust', 'fire', 'brake', 'maneuver', 'heavy', 'sub', 'warp', 'hail', 'power', 'push', 'repair',
   'focus', 'gadget', 'cell', 'crew'];
+const LIST_ORDER_3D = ['fly', 'thrust', 'aim', 'fire', 'brake', 'maneuver', 'sub', 'heavy', ...LIST_ORDER.slice(8)];
 
-function listOf(verbs) {
+function listOf(verbs, order) {
   const out = [];
-  for (const k of LIST_ORDER) {
+  for (const k of order) {
     if (k === 'focus') {
       const a = verbs.focusAft, f = verbs.focusFore, c = verbs.focusCycle;
       if (a && f) out.push(fz({ key: 'focus', verbs: fz(['focusAft', 'focusFore']), role: 'eng', chips: fz([a.chips[0], f.chips[0]]), word: 'shields aft/fore', ring: false, tech: null }));
@@ -293,26 +334,35 @@ function listOf(verbs) {
 const FLAGS = { captain: [1, 1, 1], pilotGunner: [1, 1, 0], helm: [1, 0, 0], weapons: [0, 1, 0], eng: [0, 0, 1], helmEng: [1, 0, 1], weaponsEng: [0, 1, 1] };
 const MAKE = { pad: padTable, kb1: kb1Table, kb2: kb2Table };
 
-function table(dev, combo) {
-  const [H, W, E] = FLAGS[combo].map(Boolean);
-  const all = fz(MAKE[dev](H, W, E)), verbs = {};
+function table(dev, combo, view = 'classic') {
+  const [H, W, E] = FLAGS[combo].map(Boolean), fp = view === '3d', rows = MAKE[dev](H, W, E), R = fp ? ROWS_3D[dev](H, W) : null;
+  const all = fz(fp ? rows.map((b) => R[b.verb] || b) : rows), verbs = {};
   for (const b of all) verbs[b.verb] = b;
   const used = new Set();
-  for (const b of all) for (const i of b.in) used.add(i);
+  for (const b of all) for (const i of b.in) used.add(baseOf(i));
   const unused = dev === 'pad' ? fz(KEYSETS.pad.filter((i) => !used.has(i))) : fz([]);
   const dedicated = E && !H && !W;
-  return fz({ dev, combo, name: COMBO_NAME[combo], roles: COMBO_ROLES[combo], smart: !dedicated, dedicated, all, verbs: fz(verbs), list: listOf(verbs), unused });
+  return fz({ dev, combo, name: COMBO_NAME[combo], roles: COMBO_ROLES[combo], smart: !dedicated, dedicated, all, verbs: fz(verbs),
+    list: listOf(verbs, fp ? LIST_ORDER_3D : LIST_ORDER), unused, view, free: fp && dev === 'kb2' && H && W });
 }
 
-export const BINDINGS = (() => {
+const allTables = (view) => {
   const o = {};
-  for (const d of DEVICES) { o[d] = {}; for (const c of COMBOS) o[d][c] = table(d, c); fz(o[d]); }
+  for (const d of DEVICES) { o[d] = {}; for (const c of COMBOS) o[d][c] = table(d, c, view); fz(o[d]); }
   return fz(o);
-})();
+};
+export const BINDINGS = allTables('classic');
+export const BINDINGS_3D = allTables('3d');
+const TABLES = fz({ classic: BINDINGS, '3d': BINDINGS_3D });
 
-export function bindingsFor(dev, roles) {
+// Which set the crew is playing with. main.js moves it when the view changes, before anything is drawn or read.
+let VIEW = 'classic';
+export function setControlView(view) { VIEW = view === '3d' ? '3d' : 'classic'; return VIEW; }
+export const controlView = () => VIEW;
+
+export function bindingsFor(dev, roles, view = VIEW) {
   const c = comboOf(roles);
-  return c === 'none' ? null : BINDINGS[devType(dev)][c];
+  return c === 'none' ? null : TABLES[view][devType(dev)][c];
 }
 export function bindingOf(dev, roles, verb) {
   const t = bindingsFor(dev, roles);
@@ -334,7 +384,7 @@ export function hintList(dev, roles, opts = {}) {
   const t = bindingsFor(dev, roles);
   if (!t) return NONE;
   const tech = opts.tech || null, solo = !!opts.solo, names = opts.names || null;
-  const key = `${t.dev}|${t.combo}|${solo ? 1 : 0}|${tech === true ? '*' : tech ? ['heavy', 'defense', 'drive'].map((l) => (tech[l] ? tech[l].id : '')).join(',') : ''}`;
+  const key = `${t.view}|${t.dev}|${t.combo}|${solo ? 1 : 0}|${tech === true ? '*' : tech ? ['heavy', 'defense', 'drive'].map((l) => (tech[l] ? tech[l].id : '')).join(',') : ''}`;
   if (!names && HCACHE.has(key)) return HCACHE.get(key);
   const out = [];
   for (const it of t.list) {
@@ -392,13 +442,13 @@ function panels(t) {
 }
 const PANELS = (() => {
   const o = {};
-  for (const d of DEVICES) { o[d] = {}; for (const c of COMBOS) o[d][c] = panels(BINDINGS[d][c]); }
+  for (const v of ['classic', '3d']) { o[v] = {}; for (const d of DEVICES) { o[v][d] = {}; for (const c of COMBOS) o[v][d][c] = panels(TABLES[v][d][c]); } }
   return o;
 })();
 const NOPANEL = fz({ helm: null, weapons: null, eng: null });
 export function panelChips(dev, roles) {
   const c = comboOf(roles);
-  return c === 'none' ? NOPANEL : PANELS[devType(dev)][c];
+  return c === 'none' ? NOPANEL : PANELS[VIEW][devType(dev)][c];
 }
 
 // ------------------------------------------------------------------ verb-token chips (70 3.11)
@@ -420,9 +470,12 @@ function tokenOf(t, tok) {
 }
 const TOKEN_CHIPS = (() => {
   const o = {};
-  for (const d of DEVICES) {
-    o[d] = {};
-    for (const c of COMBOS) { const m = {}; for (const tok of TOKENS) m[tok] = tokenOf(BINDINGS[d][c], tok); o[d][c] = fz(m); }
+  for (const v of ['classic', '3d']) {
+    o[v] = {};
+    for (const d of DEVICES) {
+      o[v][d] = {};
+      for (const c of COMBOS) { const m = {}; for (const tok of TOKENS) m[tok] = tokenOf(TABLES[v][d][c], tok); o[v][d][c] = fz(m); }
+    }
   }
   return o;
 })();
@@ -430,7 +483,7 @@ const TOKEN_CHIPS = (() => {
 export function tokenChips(dev, roles, token) {
   const c = comboOf(roles);
   if (c === 'none') return null;
-  return TOKEN_CHIPS[devType(dev)][c][token] || null;
+  return TOKEN_CHIPS[VIEW][devType(dev)][c][token] || null;
 }
 
 // The crew-wide lookup the HUD calls with a token (hud.js fr.chips). crew: { on, owner } (seats.js); devs[i]:
@@ -499,7 +552,7 @@ export function deviceLabel(dev) {
 const REQUIRED = { helm: ['fly', 'thrust', 'brake', 'maneuver', 'warp', 'hail'], weapons: ['aim', 'fire', 'heavy', 'sub'], eng: ['repair', 'gadget', 'cell'] };
 
 export function tableProblems(t) {
-  const P = [], v = t.verbs, at = `${t.dev}/${t.combo}`;
+  const P = [], v = t.verbs, at = `${t.view === '3d' ? '3D ' : ''}${t.dev}/${t.combo}`;
   // every verb the combination needs, nothing for a station it does not hold
   for (const r of ROLES) {
     const has = t.roles.includes(r);
@@ -527,11 +580,11 @@ export function tableProblems(t) {
     // global keys belong to no device; a global binding uses only them
     for (const i of b.in) {
       if (b.global !== GLOBAL.has(i)) P.push(`${at}: ${b.verb} ${b.global ? 'is global but uses' : 'uses the global key'} ${i}`);
-      else if (!b.global && !KEYSETS[t.dev].includes(i)) P.push(`${at}: ${b.verb} uses ${i}, not a ${t.dev} input`);
+      else if (!b.global && !KEYSETS[t.dev].includes(t.view === '3d' ? baseOf(i) : i)) P.push(`${at}: ${b.verb} uses ${i}, not a ${t.dev} input`);
     }
     // every chip printed for a verb is one of that verb's inputs
     for (const ch of [...b.chips, ...(b.listChips || [])]) {
-      if (!chipInputs(t.dev, ch).some((i) => b.in.includes(i))) P.push(`${at}: chip ${ch} is not an input of ${b.verb}`);
+      if (!chipInputs(t.dev, ch).some((i) => b.in.some((k) => baseOf(k) === i))) P.push(`${at}: chip ${ch} is not an input of ${b.verb}`);
     }
     if (b.list && !b.chips.length) P.push(`${at}: ${b.verb} is listed without a chip`);
   }
@@ -560,7 +613,7 @@ function menuProblems() {
 function keyboardsDisjoint() {
   const P = [], use = { kb1: new Set(), kb2: new Set() };
   for (const d of ['kb1', 'kb2']) {
-    for (const c of COMBOS) for (const b of BINDINGS[d][c].all) if (!b.global) for (const i of b.in) use[d].add(i);
+    for (const c of COMBOS) for (const T of [BINDINGS, BINDINGS_3D]) for (const b of T[d][c].all) if (!b.global) for (const i of b.in) use[d].add(i);
     for (const verb of MENU_VERBS) for (const i of MENU[d][verb]) use[d].add(i);
     for (const i of JOIN[d].in) use[d].add(i);
   }
@@ -571,7 +624,7 @@ function keyboardsDisjoint() {
 
 export function bindingProblems() {
   const P = [];
-  for (const d of DEVICES) for (const c of COMBOS) P.push(...tableProblems(BINDINGS[d][c]));
+  for (const T of [BINDINGS, BINDINGS_3D]) for (const d of DEVICES) for (const c of COMBOS) P.push(...tableProblems(T[d][c]));
   P.push(...menuProblems(), ...keyboardsDisjoint());
   return P;
 }

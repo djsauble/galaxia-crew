@@ -9,7 +9,11 @@ export const DT = 1 / 60;
 
 // ---------------------------------------------------------------- events
 
-export function emit(w, ev) { w.events.push(ev); }
+// 3D mode (fp.js) gives every event a height: the shot's own while one lands (w.fp.ez), else its ship's.
+export function emit(w, ev) {
+  if (w.fp && ev.z === undefined) ev.z = w.fp.ez ?? (ev.ship ? ev.ship.z || 0 : 0);
+  w.events.push(ev);
+}
 export function say(w, text, tone = 'info', role = 'all', verb = null) { w.events.push({ type: 'msg', text, tone, role, verb }); }
 export function floatText(w, x, y, str, kind = 'callout', color = null) { w.events.push({ type: 'text', x, y, str, kind, color }); }
 
@@ -77,12 +81,12 @@ export function bodyVel(b, t, out = {}) {
   return out;
 }
 
-// Gravity felt by the player ship, KSP-style "patched conics": inside a planet's sphere of
+// Gravity felt by the player ship, KSP-style "patched conics": inside a planet's (or a wild world's) sphere of
 // influence only that planet pulls (plus the planet's own orbital acceleration, so parking
 // orbits stay put while the planet moves); everywhere else only the sun pulls.
 const GP = { x: 0, y: 0 };
 export function gravityAt(w, x, y, t, out) {
-  for (const b of w.planets) {
+  for (const b of w.worlds) {
     let bx = b.x, by = b.y;
     if (t !== w.t) { bodyPosAt(b, t, GP); bx = GP.x; by = GP.y; }
     const dx = bx - x, dy = by - y;
@@ -106,7 +110,7 @@ export function gravityAt(w, x, y, t, out) {
 // to world position and velocity in out. The belt turns as one piece with Scallywag Rock.
 const VEL = { x: 0, y: 0 };
 function planetOf(w, id) {
-  for (const p of w.planets) if (p.id === id) return p;
+  for (const p of w.worlds) if (p.id === id) return p;
   return undefined;
 }
 export function anchorPos(w, an, out) {

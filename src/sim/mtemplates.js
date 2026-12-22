@@ -1023,6 +1023,7 @@ export const TEMPLATES = deep({
       comps: [{ type: 'flee', when: { hull: 0.9, tag: 'mark' }, tag: 'mark', to: 'X', speedOfPlayer: 0.5, say: 'flee' }],
       hud: 'Stop the hauler: ENGINE only',
       advice: { weapons: 'Target ENGINE, then STOP', helm: 'Get in front of her' },
+      in3: { advice: { helm: 'Get behind her' }, say: { flee: 'She is running! Stay behind her and hit that engine!' } }, // 3D mode: an engine only shows from behind
       say: {
         start: 'There she is, fat with gold. ENGINE first. Do not pop her, the gold burns!',
         flee: 'She is running! Get in front and hit that engine!',

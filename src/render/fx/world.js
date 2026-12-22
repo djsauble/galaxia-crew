@@ -18,6 +18,8 @@
 //   cutTrails(fx, ship)    lets go of a ship's engine ribbons after a jump (BLINK, warp, respawn)
 //   poseOf(fx, ship)       the ship record's pose request { pop, popK, popD, sq, sqD, sqA, boing } that tickPose turns
 //                          into ShipView.pose every frame (fx/tech.js uses it for BOING, BLINK arrival and fling wobbles)
+//   markH(ship)            3D mode: the height above the ship's centre for a decal of the event being handled (FPX[0] holds
+//                          the event's own height), kept within 0.45 radii so that a mark always sits on the hull
 //   WORLD_FX_IDS           the play() ids registered here
 //   TRAIL_SMOKE, FLAME     particle styles other modules reuse
 //   FQ + fqPut(quads), PE + pePut(pool, style, colour), RH + ribHead(ribbons, h) / ribHeadA, AP, decalsUpdate(decals,
@@ -29,12 +31,17 @@
 // nearest planet); the boarding tube runs from the crew's ship to the boardTick's `ship` (the mark), else the nearest
 // other ship within 600 u (disabled or yielded ships first), while `boardTick` events keep arriving; the scan beam shows
 // while `scanTick` events keep coming.
+// 3D mode (91 section 3, fx.fp): the recipes keep their classic numbers and FPX[0] (pools.js) lifts all they write to the
+// height of the ship or event in hand; every loop that sets it puts it back to 0. What differs is what the classic view
+// could leave out because it looks straight down: sparks, debris, fluff and lightning also fly up and down, marks sit where
+// the blow landed, arcs become rings, the light spill on the plane is left out, and blasts are dimmer (the eye looks along
+// them, so their light adds up).
 // Screen feedback goes through fx.screen (screenfx.js) only when the crew's ship is the one acting or hit (5.14), or
 // scaled by nearness for explosions. Per frame nobody calls this module: FxLayer.sync runs its ticks (no allocation).
 import * as THREE from '../../../vendor/three.module.min.js';
 import { ToonLit, markRange } from '../light.js';
 import { ANCHORS } from '../../sim/anchors.js';
-import { pstyle, qstyle, fxRand, fxRandN, FXR, fxRange, fxSign, hyp, bakeInked, GLYPH } from './pools.js';
+import { pstyle, qstyle, fxRand, fxRandN, FXR, fxRange, fxSign, hyp, bakeInked, GLYPH, FPX } from './pools.js';
 import { SUN } from '../../sim/data.js';
 
 const TAU = Math.PI * 2, PI = Math.PI;
@@ -107,12 +114,13 @@ const _l = { x: 0, z: 0 }, _p = { x: 0, y: 0, z: 0 };
 
 // The boxing-free frame-quad path for per-frame loops (fx/index.js re-exports it): fill FQ, then fqPut(fx.qOver |
 // fx.qUnder | fx.qAlpha). Writes the batch's frame buffer exactly as FxQuads.frame does, without a double crossing a call.
-export const FQ = new Float64Array(15);   // 0 shape, 1 x, 2 y (height), 3 z, 4 sx, 5 sy, 6 rot, 7-9 rgb, 10 a, 11 param, 12 flat, 13 minPx, 14 seed
+// FQ[15] is the pitch of a long quad's axis (3D mode): fqPut zeroes it, so only who needs it sets it.
+export const FQ = new Float64Array(16);   // 0 shape, 1 x, 2 y (height), 3 z, 4 sx, 5 sy, 6 rot, 7-9 rgb, 10 a, 11 param, 12 flat, 13 minPx, 14 seed, 15 pitch
 export function fqPut(Q) {
   if (Q.nf >= Q.frameCap) { Q.skipped++; return; }
   const f = Q.fb, o = Q.nf * 16;
-  f[o] = FQ[1]; f[o + 1] = FQ[2]; f[o + 2] = FQ[3]; f[o + 3] = FQ[6]; f[o + 4] = FQ[4]; f[o + 5] = FQ[5]; f[o + 6] = FQ[0]; f[o + 7] = FQ[11];
-  f[o + 8] = FQ[7]; f[o + 9] = FQ[8]; f[o + 10] = FQ[9]; f[o + 11] = FQ[10]; f[o + 12] = FQ[12]; f[o + 13] = FQ[13]; f[o + 14] = FQ[14]; f[o + 15] = 0;
+  f[o] = FQ[1]; f[o + 1] = FQ[2] + FPX[0]; f[o + 2] = FQ[3]; f[o + 3] = FQ[6]; f[o + 4] = FQ[4]; f[o + 5] = FQ[5]; f[o + 6] = FQ[0]; f[o + 7] = FQ[11];
+  f[o + 8] = FQ[7]; f[o + 9] = FQ[8]; f[o + 10] = FQ[9]; f[o + 11] = FQ[10]; f[o + 12] = FQ[12]; f[o + 13] = FQ[13]; f[o + 14] = FQ[14]; f[o + 15] = FQ[15] + FPX[1]; FQ[15] = 0;
   Q.nf++;
 }
 // The same for particle spawns (pePut(pool, style, colour), behind FxLayer.pe, reads PE: x, h, y, vx, vh, vy, sizeMul),
@@ -129,7 +137,7 @@ export function pePut(P, st, colour) {
   const d = P.d, o = n * PF, lj = st.lifeJ, sj = st.sizeJ;
   fxRandN(5);
   const life = st.life * (1 - lj * 0.5 + lj * FXR[0]), sz = PE[6] * (1 - sj * 0.5 + sj * FXR[1]);
-  d[o] = PE[0]; d[o + 1] = PE[1]; d[o + 2] = PE[2]; d[o + 3] = PE[3]; d[o + 4] = PE[4]; d[o + 5] = PE[5];
+  d[o] = PE[0]; d[o + 1] = PE[1] + FPX[0]; d[o + 2] = PE[2]; d[o + 3] = PE[3]; d[o + 4] = PE[4]; d[o + 5] = PE[5];
   d[o + 6] = st.drag; d[o + 7] = st.grav; d[o + 8] = life; d[o + 9] = life; d[o + 10] = st.s0 * sz; d[o + 11] = st.s1 * sz;
   d[o + 12] = FXR[2] * 6.283; d[o + 13] = st.spin * (FXR[3] < 0.5 ? -1 : 1) * (0.5 + FXR[4]);
   const c0 = colour || st.c0, cm = colour || st.cm, c1 = colour ? (st.c1 === st.c0 ? colour : _pcol.copy(colour).lerp(st.c1, 0.6)) : st.c1;
@@ -142,7 +150,7 @@ export function ribHead(R, h) {
   if (h < 0) return;
   const m = R.m, o = h * RM;
   if (!m[o] || m[o + 1]) return;
-  const x = RH[0], y = RH[1], z = RH[2], P = R.pts, cnt = m[o + 3];
+  const x = RH[0], y = RH[1] + FPX[0], z = RH[2], P = R.pts, cnt = m[o + 3];
   m[o + 14] = x; m[o + 15] = y; m[o + 16] = z; m[o + 18] = 1;
   if (cnt > 0) {
     const p = (h * RP + m[o + 2]) * 4, dx = x - P[p], dz = z - P[p + 2];
@@ -166,6 +174,10 @@ export function decalsUpdate(D, dt, fx) {
     const c = Math.cos(s.a), sn = Math.sin(s.a), lx = d[o + 1], lz = d[o + 2], sz = d[o + 5], kind = d[o + 6];
     const k = 1 - life / d[o + 8], fade = Math.min(1, (life / d[o + 8]) * 4);
     F[1] = s.x + lx * c - lz * sn; F[2] = d[o + 3]; F[3] = s.y + lx * sn + lz * c; F[6] = s.a + d[o + 4]; F[12] = 1; F[13] = 0; F[14] = 0;
+    if (fx.fp && fx.player && s !== fx.player) {   // 3D mode: a mark facing the crew, lifted off the hull toward them
+      const dx = fx.player.x - s.x, dy = fx.player.y - s.y, q = (0.35 * (s.radius || 20)) / (hyp(dx, dy) || 1);
+      F[1] += dx * q; F[2] += s.z || 0; F[3] += dy * q;
+    }
     if (kind === 0) {
       F[0] = 6; F[4] = sz; F[5] = sz * 0.8; F[7] = DENT.r; F[8] = DENT.g; F[9] = DENT.b; F[10] = 0.45 * fade; F[11] = 0.35; fqPut(QA);
       F[0] = 1; F[2] += 0.2; F[4] = sz * 1.1; F[5] = sz * 0.9; F[7] = PALE.r; F[8] = PALE.g; F[9] = PALE.b; F[10] = 0.18 * fade; F[11] = 0.08; fqPut(QP);
@@ -198,25 +210,28 @@ export function explode(fx, tier, x, y, r, faction = 'adv', crew = false, noDebr
   }
   if (!fx.near(x, y)) return;
   const pirates = fac === 'pirates';
-  fx.glow(x, 9, y, T.core, HOT, 1, T.coreT, 1.3);
-  fx.glow(x, 7, y, T.core * 1.9, ORANGE, 0.55, T.coreT * 1.7, 1.35);
+  const dim = fx.fp ? 0.6 : 1;   // 3D mode looks along the blast, so its light adds up over more of it
+  fx.glow(x, 9, y, T.core, HOT, dim, T.coreT, 1.3);
+  fx.glow(x, 7, y, T.core * 1.9, ORANGE, 0.55 * dim, T.coreT * 1.7, 1.35);
   if (tier !== 'XS') fx.glow(x, 5, y, T.core * 7, WARM, 0.08, T.coreT * 3, 1.1);   // wide bloom card
-  fx.flatGlow(x, -6, y, T.core * 3, WARM, 0.15, 0.2);                             // light spill on the plane
-  if (T.star) fx.star(x, 10, y, T.star, W, 1, 0.1, 18, fxRand() * 0.6);
-  fx.burst(FIRE, T.fire, x, 7, y, T.fireV, 0.45, 0, PI, 0, 0, T.fireS);
+  if (!fx.fp) fx.flatGlow(x, -6, y, T.core * 3, WARM, 0.15, 0.2);                 // light spill on the plane (3D mode has no plane)
+  if (T.star) fx.star(x, 10, y, T.star, W, dim, 0.1, 18, fxRand() * 0.6);
+  fx.burst(FIRE, T.fire * dim, x, 7, y, T.fireV, 0.45, 0, PI, 0, 0, T.fireS);
   if (T.sparks) fx.burst(SPARK, T.sparks, x, 8, y, T.fireV * 1.4, 0.5);
   for (let i = 0, n = Math.round(T.streaks * fx.quality); i < n; i++) {
     const a = fxRand() * TAU, sp = 320 * (0.6 + 0.8 * fxRand()) * (tier === 'L' ? 1.5 : tier === 'M' ? 1.2 : 1);
-    fx.q(STREAK_SPARK, x + Math.cos(a) * r * 0.3, 8, y + Math.sin(a) * r * 0.3, tier === 'L' ? 1.6 : 1, 0, Math.cos(a) * sp, 0, Math.sin(a) * sp);
+    const e = fx.fp ? fxSign() : 0, ce = fx.fp ? Math.sqrt(1 - e * e) : 1;   // 3D mode: sparks fly up and down too
+    fx.q(STREAK_SPARK, x + Math.cos(a) * r * 0.3, 8, y + Math.sin(a) * r * 0.3, tier === 'L' ? 1.6 : 1, 0, Math.cos(a) * sp * ce, sp * e, Math.sin(a) * sp * ce);
   }
   const nSmoke = Math.round(T.smoke * (pirates ? 1.5 : 1) * fx.quality);
   for (let i = 0; i < nSmoke; i++) {
     const a = fxRand() * TAU, d = r * 0.5 * fxRand(), sp = fxRange(18, 50) * (T.sm1 / 70);
     const s0 = T.sm0 * fxRange(0.7, 1.2), life = T.smL * fxRange(0.7, 1.1);
     const sh = i % 3 === 0 ? 0.25 : 0.12;
-    const q = fx.qAlpha.add(12, x + Math.cos(a) * d, 12 + i * 0.3, y + Math.sin(a) * d, s0, s0, T.sm1 * fxRange(0.8, 1.2), T.sm1 * fxRange(0.8, 1.2), fxRand() * TAU,
+    const up = fx.fp ? fxSign() : 0;
+    const q = fx.qAlpha.add(12, x + Math.cos(a) * d, 12 + i * 0.3 + up * d, y + Math.sin(a) * d, s0, s0, T.sm1 * fxRange(0.8, 1.2), T.sm1 * fxRange(0.8, 1.2), fxRand() * TAU,
       sh, sh * 1.03, sh * 1.2, 0.6, 0, life, GLYPH.puff, 0, 0, 2, 1, false);
-    fx.qAlpha.setVel(q, Math.cos(a) * sp, 6, Math.sin(a) * sp, 0.6); fx.qAlpha.setSpin(q, fxSign() * 0.5);
+    fx.qAlpha.setVel(q, Math.cos(a) * sp, 6 + up * sp, Math.sin(a) * sp, 0.6); fx.qAlpha.setSpin(q, fxSign() * 0.5);
   }
   const th = tier === 'XS' ? 0.07 : tier === 'S' ? 0.045 : tier === 'M' ? 0.03 : 0.02;
   fx.ring(x, y, 0, T.ring, T.ringT, W, 0.9, 4, th);
@@ -231,7 +246,7 @@ export function explode(fx, tier, x, y, r, faction = 'adv', crew = false, noDebr
     fx.debrisBurst(T.debris, x, y, T.fireV * 0.9, r * 0.06 + 2, r * 0.13 + 3, T.debrisL, hc[0], hc[1], 0, 0);
     for (let i = 0; i < big; i++) {
       const a = fxRand() * TAU, sp = fxRange(60, 130);
-      fx.debris.spawn(x, 5, y, Math.cos(a) * sp, 10, Math.sin(a) * sp, r * 0.24 + 4, T.debrisL, i % 2 ? hc[1] : DEBRIS_DARK, 0, true);
+      fx.debris.spawn(x, 5, y, Math.cos(a) * sp, fx.fp ? fxSign() * sp : 10, Math.sin(a) * sp, r * 0.24 + 4, T.debrisL, i % 2 ? hc[1] : DEBRIS_DARK, 0, true);
     }
   }
   if (T.embers) fx.burst(EMBER, T.embers, x, 8, y, T.fireV * 0.6, 0.6);
@@ -245,13 +260,14 @@ function garnish(fx, fac, g, x, y, r, tier) {
     const n = Math.max(1, Math.round(6 * Math.min(g, 2)));
     for (let i = 0; i < n; i++) {
       const a = fxRand() * TAU, l = r * fxRange(1.2, 2.6) * (tier === 'L' ? 1.6 : 1);
-      fx.bolt(x + Math.cos(a) * r * 0.2, y + Math.sin(a) * r * 0.2, x + Math.cos(a) * l, y + Math.sin(a) * l, 6, 0.3, 4 + g, BLUEW, 1, 0.22, 1);
+      if (fx.fp) { const e = fxSign() * l; fx.bolts.bolt(x + Math.cos(a) * r * 0.2, 6 + e * 0.1, y + Math.sin(a) * r * 0.2, x + Math.cos(a) * l, 6 + e, y + Math.sin(a) * l, 0.3, 4 + g, BLUEW, 1, 0.22, 1); }
+      else fx.bolt(x + Math.cos(a) * r * 0.2, y + Math.sin(a) * r * 0.2, x + Math.cos(a) * l, y + Math.sin(a) * l, 6, 0.3, 4 + g, BLUEW, 1, 0.22, 1);
     }
     fx.ring(x, y, r * 0.3, r * 3 * Math.sqrt(g), 0.35, BLUEW, 0.8, 5, 0.05);
   } else if (fac === 'plush') {
     for (let i = 0, n = Math.round(8 * g * fx.quality); i < n; i++) {
       const a = fxRand() * TAU, sp = fxRange(20, 60) * (1 + g * 0.3);
-      fx.q(FLUFF_Q, x + Math.cos(a) * r * 0.3, 14 + i * 0.2, y + Math.sin(a) * r * 0.3, 1 + g * 0.25, fxRand() * TAU, Math.cos(a) * sp, 4, Math.sin(a) * sp);
+      fx.q(FLUFF_Q, x + Math.cos(a) * r * 0.3, 14 + i * 0.2, y + Math.sin(a) * r * 0.3, 1 + g * 0.25, fxRand() * TAU, Math.cos(a) * sp, fx.fp ? fxSign() * sp : 4, Math.sin(a) * sp);
     }
     fx.burst(BUTTON, 2 * g, x, 10, y, 160, 0.4);
     for (let i = 0, n = Math.round(10 * g); i < n; i++) { const a = fxRand() * TAU, sp = fxRange(60, 220); fx.p(CONFETTI, x, 12, y, Math.cos(a) * sp, fxRange(10, 60), Math.sin(a) * sp, 1, PASTEL[i % 6]); }
@@ -472,7 +488,7 @@ function stationMoment(fx, s, st, off) {
     fx.star(p.x, p.y + 5, p.z, r * 1.2, c, 1, 0.1, 16, fxRand());
     fx.ring(p.x, p.z, 0, 0.8 * r, 0.22, c, 1, p.y + 2, 0.1);
     if (id === 'engine') fx.p(SMOKE_DARK, p.x, p.y, p.z, 0, 25, 0, 1.2);
-    if (id === 'reactor') fx.bolt(p.x - r * 0.3, p.z, p.x + r * 0.3, p.z + fxSign() * r * 0.2, p.y + 2, 0.18, 3, CYAN, 1, 0.3, 1);
+    if (id === 'reactor' && !(fx.fp && s === fx.player)) fx.bolt(p.x - r * 0.3, p.z, p.x + r * 0.3, p.z + fxSign() * r * 0.2, p.y + 2, 0.18, 3, CYAN, 1, 0.3, 1);
   } else {
     fx.ring(p.x, p.z, 0, r, 0.25, GREEN, 0.9, p.y, 0.08);
     fx.burst(PLUS, 8, p.x, p.y + 4, p.z, 60, 0.6);
@@ -488,6 +504,7 @@ function tickShips(fx, w, simDt, dt) {
   for (let i = 0; i < R.length; i++) {
     const r = R[i], s = r.ship;
     if (!s || s.alive === false || s.disabled || s.yielded || !fx.near(s.x, s.y)) continue;
+    FPX[0] = r.z;
     const f = s.maxHp > 0 ? s.hp / s.maxHp : 1;
     const st = s.stations;
     let anyOff = false;
@@ -521,6 +538,7 @@ function tickShips(fx, w, simDt, dt) {
     }
     if (anyOff) tickStations(fx, s, D, dt, rad);
   }
+  FPX[0] = 0;
   const d = fx.ext.deaths; if (d) d.tick(fx, dt);
   fx.ext.pods.update(dt);
 }
@@ -545,6 +563,7 @@ function tickStations(fx, s, D, dt, rad) {
         T[k] = fxRange(0.6, 1.2); break;
       }
       case 'reactor': {
+        if (fx.fp && s === fx.player) { T[k] = 1 / 3; break; }   // 3D mode: the pilot sits inside it
         const a = fxRand() * TAU, l = fxRange(15, 25), cx = s.x + Math.cos(a) * rad * 0.4, cy = s.y + Math.sin(a) * rad * 0.4, b = a + fxSign() * 1.2;
         fx.bolt(cx, cy, cx + Math.cos(b) * l, cy + Math.sin(b) * l, rad * 0.35, 0.14, 2.5, CYAN, 1, 0.3, 0);
         T[k] = 1 / 3; break;
@@ -600,10 +619,12 @@ function collision(fx, x, y, light, boing, a, b) {
   }
 }
 const GREY_W = C('#cfd6e6');
+// 3D mode: how high on a hull a mark goes, from the height of the event that made it
+export function markH(s) { const r = 0.45 * (s.radius || 20), h = FPX[0] - (s.z || 0); return h > r ? r : h < -r ? -r : h; }
 function dent(fx, s, x, y) {
   if (!s || s.alive === false) return;
   localOf(s, x, y, _l);
-  fx.decals.add(s.id, _l.x, _l.z, (s.radius || 20) * 0.45, fxRand() * TAU, (s.radius || 20) * 0.35, 0, 8);
+  fx.decals.add(s.id, _l.x, _l.z, fx.fp ? markH(s) : (s.radius || 20) * 0.45, fxRand() * TAU, (s.radius || 20) * 0.35, 0, 8);
 }
 function squash(fx, s, dur = 0.2, amp = 0.3) {
   if (!s || !fx.views || s.id == null) return;
@@ -624,7 +645,7 @@ function sideSwipe(fx, s, x, y) {
 function nearestBody(w, x, y) {
   let best = null, bd = Infinity, kind = 0;
   if (w) {
-    const P = w.planets || [];
+    const P = w.worlds || w.planets || [];
     for (let i = 0; i < P.length; i++) { const p = P[i], d = hyp(p.x - x, p.y - y) - p.radius; if (d < bd) { bd = d; best = p; kind = 1; } }
     const A = w.asteroids || [];
     for (let i = 0; i < A.length; i++) { const p = A[i], d = hyp(p.x - x, p.y - y) - p.radius; if (d < bd) { bd = d; best = p; kind = 2; } }
@@ -783,7 +804,7 @@ function onLastStand(fx, ev) {
 function lastStand(fx, x, y, r) {
   for (let i = 0, n = Math.round(24 * fx.quality); i < n; i++) {
     const a = fxRand() * TAU, sp = fxRange(2, 3) * r * 2.2;
-    fx.q(FLUFF_Q, x, 14 + i * 0.2, y, 1.1 + r / 60, fxRand() * TAU, Math.cos(a) * sp, 4, Math.sin(a) * sp);
+    fx.q(FLUFF_Q, x, 14 + i * 0.2, y, 1.1 + r / 60, fxRand() * TAU, Math.cos(a) * sp, fx.fp ? fxSign() * sp : 4, Math.sin(a) * sp);
   }
   fx.burst(BUTTON, 6, x, 10, y, r * 4, 0.4);
   fx.ring(x, y, 0, 4 * r, 0.3, W, 1, 6, 0.06);
@@ -797,7 +818,7 @@ function coins(fx, x, y, p) {
   for (let i = 0; i < 5; i++) {
     const ox = fxSign() * 20, oy = fxSign() * 20, life = 0.5 + i * 0.04;
     const q = fx.qOver.add(12, x + ox, 12, y + oy, 14, 14, 10, 10, 0, GOLD.r, GOLD.g, GOLD.b, 1, 0.6, life, GLYPH.coin, 0, 0, 0, 1, false);
-    fx.qOver.setVel(q, (p.x - x - ox) / life + (p.vx || 0), 0, (p.y - y - oy) / life + (p.vy || 0), 0);
+    fx.qOver.setVel(q, (p.x - x - ox) / life + (p.vx || 0), fx.fp ? (-6 - FPX[0]) / life : 0, (p.y - y - oy) / life + (p.vy || 0), 0);
     fx.qOver.setSpin(q, 6);
   }
 }
@@ -892,7 +913,7 @@ function exhaust(fx, r, s, dt) {
     if (h < 0) continue;
     if ((ab ? 1 : 0) !== ex.ab[i]) { ex.ab[i] = ab ? 1 : 0; R.setStyle(h, ab ? AB_HEAD : col, ab ? AB_TAIL : boost ? BOOST_TAIL : EXH_TAIL[fac], ab ? 1.05 : boost ? 0.42 : 0.35); }
     fx.anchorF(s, 'engine', i);
-    RH[0] = AP[0] - c * 2; RH[1] = -2; RH[2] = AP[2] - sn * 2; RH[3] = 0.35 + 0.4 * Math.min(1, th + speed / 600);
+    RH[0] = AP[0] - c * 2; RH[1] = fx.fp ? AP[1] : -2; RH[2] = AP[2] - sn * 2; RH[3] = 0.35 + 0.4 * Math.min(1, th + speed / 600);
     ribHeadA(R, h);
   }
 }
@@ -1044,7 +1065,7 @@ function drawTele(fx, r, s, dt, t) {
     case 'swarm': {
       const p = fx.anchor(s, 'heavy', 0, _p), pl = fx.player;
       fx.frameQuad(0, p.x, p.y + 4, p.z, rad * (0.8 + 0.4 * Math.sin(t * 20)), rad * (0.8 + 0.4 * Math.sin(t * 20)), 0, PINK, 0.9, 0, 0);
-      if (pl) { fx.frameQuad(12, pl.x, (pl.radius || 26) + 20, pl.y, 30, 30, 0, RED, 1, GLYPH.heart, 0); fx.frameQuad(12, pl.x, (pl.radius || 26) + 21, pl.y, 22, 22, 0, PINK, 1, GLYPH.heart, 0); }
+      if (pl && !fx.fp) { fx.frameQuad(12, pl.x, (pl.radius || 26) + 20, pl.y, 30, 30, 0, RED, 1, GLYPH.heart, 0); fx.frameQuad(12, pl.x, (pl.radius || 26) + 21, pl.y, 22, 22, 0, PINK, 1, GLYPH.heart, 0); }
       break;
     }
     case 'dragonfire': {
@@ -1063,7 +1084,7 @@ function drawTele(fx, r, s, dt, t) {
       const p = fx.anchor(s, 'heavy', 0, _p);
       fx.frameQuad(10, p.x, p.y + 3, p.z, rad * 2.4 * k + 10, rad * 2.4 * k + 10, t * 4, TELE_VIO, 0.6, 0.6, 0);
       fx.frameQuad(0, p.x, p.y + 4, p.z, rad * 2 * k + 6, rad * 2 * k + 6, 0, TELE_VIO, 0.9, 0, 0);
-      fx.frameQuad(8, T.x, -6, T.y, (2 * 360) / 0.85, (2 * 360) / 0.85, t * 0.6, hostile ? RED : TELE_VIO, 0.5, 20, 1, 2.5);
+      fx.frameQuad(8, T.x, fx.fp ? -30 - FPX[0] : -6, T.y, (2 * 360) / 0.85, (2 * 360) / 0.85, t * 0.6, hostile ? RED : TELE_VIO, 0.5, 20, 2, 2.5);
       break;
     }
     case 'boing': fx.frameQuad(8, s.x, -6, s.y, (2 * 300) / 0.85, (2 * 300) / 0.85, t, danger, 0.45, 18, 1, 2.5); break;
@@ -1090,10 +1111,12 @@ function tickExtras(fx, w, simDt, dt) {
   for (let i = 0; i < R.length; i++) {
     const r = R[i], s = r.ship;
     if (!s || s.alive === false || !fx.near(s.x, s.y)) continue;
+    FPX[0] = r.z;
     exhaust(fx, r, s, dt); statuses(fx, r, s, dt, t);   // emitters only advance with dt; frame quads are drawn every frame
     drawTele(fx, r, s, dt, t);
     aimLine(fx, r, s, dt);
   }
+  FPX[0] = 0;
 }
 
 // ---------------------------------------------------------------- 5.11: pickups, scanning, gates, boarding, alarm, hailing, mines
@@ -1118,15 +1141,15 @@ const FN5 = {
   wave(fx, x0, y0, x1, y1, pad, back) {
     const dx = x1 - x0, dy = y1 - y0, L = hyp(dx, dy) || 1, a = Math.atan2(dy, dx), go = Math.max(80, L - pad);
     const c = back ? GOLD : SCAN_C, ux = dx / L, uy = dy / L, r0 = back ? 50 : 34;
-    const q = fx.qOver.add(2, x0 + ux * (back ? pad * 0.4 : 0), 6, y0 + uy * (back ? pad * 0.4 : 0), r0 * 2.35, r0 * 2.35, r0 * 5.5, r0 * 5.5, a,
-      c.r, c.g, c.b, 1, 0, 0.6, 1 / 6, 1, 2, 1, 0, false);
+    const q = fx.qOver.add(fx.fp ? 1 : 2, x0 + ux * (back ? pad * 0.4 : 0), 6, y0 + uy * (back ? pad * 0.4 : 0), r0 * 2.35, r0 * 2.35, r0 * 5.5, r0 * 5.5, a,
+      c.r, c.g, c.b, 1, 0, 0.6, fx.fp ? 0.05 : 1 / 6, 1, 2, 1, 0, false);   // along its own flight an arc is a ring
     fx.qOver.setVel(q, ux * go / 0.6, 0, uy * go / 0.6, 0);
   },
   perk(fx, x, y, pr) { fx.ring(x, y, pr, pr * 1.35, 0.4, GOLD, 0.8, 8, 0.03); },
 };
 const nearestPlanet = (w, x, y) => {
   let best = null, bd = Infinity;
-  const P = (w && w.planets) || [];
+  const P = (w && (w.worlds || w.planets)) || [];
   for (let i = 0; i < P.length; i++) { const d = hyp(P[i].x - x, P[i].y - y) - (P[i].radius || 200); if (d < bd) { bd = d; best = P[i]; } }
   return best;
 };
@@ -1210,12 +1233,13 @@ function onBoarded(fx, ev) {
 function tickBoard(fx, w) {
   const B = fx.ext.board, fixed = B.fixed && fx.time < B.until;
   if (!fixed && fx.time - B.last > 0.35) return;
-  let sx, sy, tx, ty, r0 = 0, r1 = 0;
+  let sx, sy, tx, ty, r0 = 0, r1 = 0, tz = 0;   // tz: how steeply the tube climbs (3D mode)
   if (fixed) { B.prog = Math.min(1, (fx.time - B.t0) / 1.4); sx = B.sx; sy = B.sy; tx = B.tx; ty = B.ty; }
   else {
     const p = fx.player, m = B.ship, t = p && (m && m.alive !== false ? m : boardTarget(w, p));
     if (!t) return;
     sx = p.x; sy = p.y; tx = t.x; ty = t.y; r0 = (p.radius || 26) * 0.6; r1 = (t.radius || 20) * 0.6;
+    if (fx.fp) tz = (t.z || 0) / Math.max(40, hyp(tx - sx, ty - sy));
   }
   const dx = tx - sx, dy = ty - sy, D = hyp(dx, dy);
   if (D < 1 || !fx.near(sx, sy)) return;
@@ -1224,13 +1248,13 @@ function tickBoard(fx, w) {
     const d0 = Math.max(0, d), d1 = Math.min(L, d + 14);
     if (d1 - d0 < 2) continue;
     const m = r0 + (d0 + d1) / 2;
-    fx.qOver.frame(3, sx + ux * m, 3, sy + uy * m, d1 - d0, 6, a, BOARD_C.r, BOARD_C.g, BOARD_C.b, 0.9, 0.3, 1, 2, 0);
+    fx.qOver.frame(3, sx + ux * m, 3 + tz * m, sy + uy * m, d1 - d0, 6, a, BOARD_C.r, BOARD_C.g, BOARD_C.b, 0.9, 0.3, 1, 2, 0, tz);
   }
   for (let i = 0; i < 3; i++) {
     const f = r0 + ((fx.time * 0.7 + i / 3) % 1) * L;
-    fx.qOver.frame(0, sx + ux * f, 6, sy + uy * f, 14, 14, 0, 1, 1, 1, 0.9, 0, 0, 0, 0);
+    fx.qOver.frame(0, sx + ux * f, 6 + tz * f, sy + uy * f, 14, 14, 0, 1, 1, 1, 0.9, 0, 0, 0, 0);
   }
-  fx.qOver.frame(0, sx + ux * (r0 + L), 5, sy + uy * (r0 + L), 22, 22, 0, BOARD_C.r, BOARD_C.g, BOARD_C.b, 0.8, 0, 0, 0, 0);
+  fx.qOver.frame(0, sx + ux * (r0 + L), 5 + tz * (r0 + L), sy + uy * (r0 + L), 22, 22, 0, BOARD_C.r, BOARD_C.g, BOARD_C.b, 0.8, 0, 0, 0, 0);
 }
 // the stealth alarm: every sentry ship (propviews does the sentry turrets) throws a red ring and a '!'
 function onAlarm(fx) {
@@ -1238,6 +1262,7 @@ function onAlarm(fx) {
   for (let i = 0; i < L.length; i++) {
     const s = L[i];
     if (!s.sentry || s.type === 'turret' || s.alive === false || !fx.near(s.x, s.y)) continue;
+    if (fx.fp) FPX[0] = s.z || 0;
     alarmAt(fx, s.x, s.y, s.radius || 20);
   }
 }
