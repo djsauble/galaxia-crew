@@ -35,6 +35,13 @@
 // crew, lost too many first tries); sturdier friends where the kid lost the ward or convoy rather than the fight:
 // c_distress's ward x4.5 and quill_lamp's x3 (was MT.wardHp, 2), plush_parade floats x2.4 (1.6), the Lifeboat x6 (4);
 // griz_honey sends one more honey hunter at every level.
+// BALANCE ROUND II (D42; MT.scrap about doubled at levels 3 to 8): one more step from level 3 in c_patrol's
+// nibblers and the c_salvage and hop_egghunt ambushes, c_convoy's first ambush up a step to level 5; c_battle back
+// to one step from level 4; sturdier friends where the sweep lost them under the heavier fire (c_convoy x2.8 / x4.5
+// from level 6, c_distress's ward x4.5 / 5.5 / 7.5 / 10 / 16 at levels 1-2 / 3-5 / 6 / 7 / 8, quill_lamp's lighthouse x3 / 7 / 9 at 5- /
+// 6-7 / 8, plush_parade floats x2.8 / 6 from level 7, the Lifeboat x8 / 12 / 16 at 5- / 6 / 7+); softer guns where
+// the kid lost most first tries to one source: c_siege's fort, turrets and guards (x0.45, x0.6), pir_heist's escort
+// (x0.6), bambu_pillow's pillow pilots (x0.7), griz_honey's bees (x0.45, one fewer from level 5).
 
 const PI = Math.PI;
 
@@ -99,7 +106,10 @@ export const TEMPLATES = deep({
     }, {
       id: 'nibblers', obj: 'destroy', at: 'G4', arriveR: 0,
       p: { tag: 'obj' },
-      spawn: [{ squad: ['std', 1], faction: 'target', team: 'E', tag: 'obj', at: 'G4', off: 1100, mode: 'guard', home: 'G4', homeR: 300 }],
+      spawn: [
+        { squad: ['std', 1], maxL: 2, faction: 'target', team: 'E', tag: 'obj', at: 'G4', off: 1100, mode: 'guard', home: 'G4', homeR: 300 },
+        { squad: ['std', 2], minL: 3, faction: 'target', team: 'E', tag: 'obj', at: 'G4', off: 1100, mode: 'guard', home: 'G4', homeR: 300 },
+      ],
       hud: 'Chase off the buoy nibblers',
       say: {
         start: 'Uh oh. Somebody is nibbling on buoy number four!',
@@ -124,7 +134,8 @@ export const TEMPLATES = deep({
       spawn: [{ prop: 'pickup', n: 7, tag: 'pod', at: 'A', scatter: 650, skin: 'crate', hidden: 2, drift: 15 }],
       comps: [
         { type: 'thieves', when: { prog: 0.4 }, n: [1, 1, 2, 2, 3, 3, 3, 3], from: 1400, exit: 2200, faction: 'target', name: 'Scavenger', say: 'thieves' },
-        { type: 'ambush', when: { prog: 0.6 }, squad: ['std', -1], faction: 'target', from: 'flank', dist: 1300, aim: 'player', say: 'ambush' },
+        { type: 'ambush', when: { prog: 0.6 }, maxL: 2, squad: ['std', -1], faction: 'target', from: 'flank', dist: 1300, aim: 'player', say: 'ambush' },
+        { type: 'ambush', when: { prog: 0.6 }, minL: 3, squad: ['std', 0], faction: 'target', from: 'flank', dist: 1300, aim: 'player', say: 'ambush' },
       ],
       hud: 'Scoop up the crates', countLabel: 'crates',
       say: {
@@ -160,11 +171,15 @@ export const TEMPLATES = deep({
     stages: [{
       id: 'walk', obj: 'escort', at: 'R1', arriveR: 900, checkpoint: true,
       p: { tag: 'convoy', route: ['R2', 'R3'], speed: 90, slow: 35, leash: 1100, need: 1 },
-      spawn: [{ ship: 'freighter', n: 2, faction: 'giver', team: 'P', tag: 'convoy', at: 'R1', spread: 120,
-        name: '{callsign}', mode: 'haul' }],
+      spawn: [
+        { ship: 'freighter', n: 2, maxL: 5, faction: 'giver', team: 'P', tag: 'convoy', at: 'R1', spread: 120, hpMul: 2.8, name: '{callsign}', mode: 'haul' },
+        { ship: 'freighter', n: 2, minL: 6, faction: 'giver', team: 'P', tag: 'convoy', at: 'R1', spread: 120, hpMul: 4.5, name: '{callsign}', mode: 'haul' },
+      ],
       respawn: [], carry: false,
       comps: [
-        { type: 'ambush', when: { prog: 0.3 }, squad: ['std', 0], faction: 'target', from: 'ahead', of: 'convoy',
+        { type: 'ambush', when: { prog: 0.3 }, maxL: 5, squad: ['std', 1], faction: 'target', from: 'ahead', of: 'convoy',
+          dist: 1200, aim: 'protect', say: 'ambush1' },
+        { type: 'ambush', when: { prog: 0.3 }, minL: 6, squad: ['std', 0], faction: 'target', from: 'ahead', of: 'convoy',
           dist: 1200, aim: 'protect', say: 'ambush1' },
         { type: 'ambush', when: { prog: 0.7 }, squad: ['swarm', 1], faction: 'target', from: 'behind', of: 'convoy',
           dist: 1200, aim: 'protect', say: 'ambush2' },
@@ -196,8 +211,10 @@ export const TEMPLATES = deep({
     stages: [{
       id: 'hold', obj: 'defend', at: 'A',
       p: { tag: 'ward', waves: [{ squad: ['std', -1] }, { squad: ['swarm', 0] }, { squad: ['std', 0] }], gap: 8, aimFirst: 'protect' },
-      spawn: [{ ship: 'freighter', n: 1, faction: 'giver', team: 'P', tag: ['ward', 'convoy'], at: 'A', hpMul: 4.5,
-        mode: 'park', home: 'A', latch: { engine: 'off' }, name: 'Stuck Freighter' }],
+      spawn: [
+        ...[[1, 2, 4.5], [3, 5, 5.5], [6, 6, 7.5], [7, 7, 10], [8, 8, 16]].map(([minL, maxL, hpMul]) => ({ ship: 'freighter', n: 1, minL, maxL, faction: 'giver', team: 'P',
+          tag: ['ward', 'convoy'], at: 'A', hpMul, mode: 'park', home: 'A', latch: { engine: 'off' }, name: 'Stuck Freighter' })),
+      ],
       hud: 'Guard the stuck freighter', countLabel: 'waves',
       say: {
         start: 'Mayday! Our engine made a noise like a sad trombone and now we are stuck.',
@@ -208,8 +225,10 @@ export const TEMPLATES = deep({
     }, {
       id: 'walk', obj: 'escort', at: 'A', arriveR: 0, checkpoint: true, carry: true,
       p: { tag: 'convoy', route: ['J'], speed: 70, slow: 35 },
-      respawn: [{ ship: 'freighter', n: 1, faction: 'giver', team: 'P', tag: ['ward', 'convoy'], at: 'A', hpMul: 4.5, hull: 1,
-        mode: 'haul', name: 'Stuck Freighter' }],
+      respawn: [
+        ...[[1, 2, 4.5], [3, 5, 5.5], [6, 6, 7.5], [7, 7, 10], [8, 8, 16]].map(([minL, maxL, hpMul]) => ({ ship: 'freighter', n: 1, minL, maxL, faction: 'giver', team: 'P',
+          tag: ['ward', 'convoy'], at: 'A', hpMul, hull: 1, mode: 'haul', name: 'Stuck Freighter' })),
+      ],
       comps: [
         { type: 'turn', when: { on: 'start' }, tag: 'ward', latch: { engine: 'free' } },
         { type: 'ambush', when: { prog: 0.5 }, squad: ['swarm', -1], faction: 'target', from: 'behind', of: 'convoy',
@@ -279,7 +298,10 @@ export const TEMPLATES = deep({
     stages: [{
       id: 'clash', obj: 'destroy', at: 'A',
       p: { tag: 'obj' },
-      spawn: [{ squad: ['guard', 2], faction: 'target', team: 'E', tag: 'obj', at: 'A', off: 500, mode: 'guard', home: 'A' }],
+      spawn: [
+        { squad: ['guard', 2], maxL: 3, faction: 'target', team: 'E', tag: 'obj', at: 'A', off: 500, mode: 'guard', home: 'A' },
+        { squad: ['guard', 1], minL: 4, faction: 'target', team: 'E', tag: 'obj', at: 'A', off: 500, mode: 'guard', home: 'A' },
+      ],
       comps: [
         // std(L-1), at least one scout, 300 on the near side, a level up, damage x 1.3 (the allies defaults)
         { type: 'allies', when: { on: 'start' }, squad: ['std', -1], lv: 1, dmgMul: 1.3 },
@@ -313,9 +335,9 @@ export const TEMPLATES = deep({
       id: 'gens', obj: 'destroy', at: 'A',
       p: { tag: 'gen' },
       spawn: [
-        { struct: 'outpost', faction: 'target', team: 'E', tag: 'keep', at: 'A', garrison: 'default' },
+        { struct: 'outpost', faction: 'target', team: 'E', tag: 'keep', at: 'A', garrison: 'default', dmgMul: 0.45, turretFlags: { dmgMul: 0.45 } },
         // balance pass: std(L-3), the keep's turrets are the fight (sweep: at std(L-2) a kid crew won 50% at L5)
-        { squad: ['std', -3], faction: 'target', team: 'E', tag: 'guard', at: 'A', mode: 'guard', home: 'A' },
+        { squad: ['std', -3], faction: 'target', team: 'E', tag: 'guard', at: 'A', mode: 'guard', home: 'A', dmgMul: 0.6 },
       ],
       comps: [{ type: 'say', when: { dist: [0, 1100] }, say: 'turrets' }],
       hud: 'Smash the shield generators', countLabel: 'generators',
@@ -329,9 +351,9 @@ export const TEMPLATES = deep({
     }, {
       id: 'keep', obj: 'destroy', at: 'A', arriveR: 0, checkpoint: true, carry: true,
       p: { tag: 'keep' },
-      respawn: [{ struct: 'outpost', faction: 'target', team: 'E', tag: 'keep', at: 'A', garrison: 'default', gens: 0 }],
+      respawn: [{ struct: 'outpost', faction: 'target', team: 'E', tag: 'keep', at: 'A', garrison: 'default', gens: 0, dmgMul: 0.45, turretFlags: { dmgMul: 0.45 } }],
       comps: [
-        { type: 'reinforce', when: { on: 'start' }, squad: ['swarm', -3], faction: 'target', say: 'reinforce' },
+        { type: 'reinforce', when: { on: 'start' }, squad: ['swarm', -3], faction: 'target', dmgMul: 0.6, say: 'reinforce' },
       ],
       hud: 'Destroy the outpost',
       advice: { weapons: 'Hit the fort', helm: 'Stay out of turret range' },
@@ -555,7 +577,8 @@ export const TEMPLATES = deep({
       spawn: [{ prop: 'pickup', n: 9, tag: 'pod', at: 'giverPlanet', skin: 'egg', orbit: { alt: [250, 700] }, hidden: 3 }],
       comps: [
         { type: 'thieves', when: { prog: 0.33 }, n: [1, 1, 2, 2, 3, 3, 3, 3], from: 1400, exit: 2500, faction: 'target', name: 'Egg Bandit', say: 'thieves' },
-        { type: 'ambush', when: { prog: 0.66 }, squad: ['std', -1], faction: 'target', from: 'flank', dist: 1300, aim: 'player', say: 'ambush' },
+        { type: 'ambush', when: { prog: 0.66 }, maxL: 2, squad: ['std', -1], faction: 'target', from: 'flank', dist: 1300, aim: 'player', say: 'ambush' },
+        { type: 'ambush', when: { prog: 0.66 }, minL: 3, squad: ['std', 0], faction: 'target', from: 'flank', dist: 1300, aim: 'player', say: 'ambush' },
       ],
       hud: 'Find the eggs', countLabel: 'eggs',
       say: {
@@ -588,9 +611,9 @@ export const TEMPLATES = deep({
     stages: [{
       id: 'fight', obj: 'survive', at: 'A',
       p: { secs: 50, zone: { r: 900 } },
-      spawn: [{ squad: ['swarm', 0], faction: 'giver', team: 'E', tag: 'pillow', at: 'A', mode: 'guard', home: 'A', spar: true, name: 'Pillow Pilot' }],
+      spawn: [{ squad: ['swarm', 0], faction: 'giver', team: 'E', tag: 'pillow', at: 'A', mode: 'guard', home: 'A', spar: true, name: 'Pillow Pilot', dmgMul: 0.7 }],
       comps: [
-        { type: 'reinforce', when: { t: 25 }, squad: ['swarm', -1], faction: 'giver', tag: 'pillow', spar: true, name: 'Pillow Pilot', say: 'reinforce' },
+        { type: 'reinforce', when: { t: 25 }, squad: ['swarm', -1], faction: 'giver', tag: 'pillow', spar: true, name: 'Pillow Pilot', dmgMul: 0.7, say: 'reinforce' },
       ],
       hud: 'Pillow fight! Stay in the ring',
       say: {
@@ -640,9 +663,12 @@ export const TEMPLATES = deep({
       p: { tag: 'convoy', route: ['R2', 'R3', 'R4'], speed: 80, slow: 35, need: 2, antics: { wave: { every: 20, secs: 4 } } },
       // three floats in line astern, 120 apart (30 2.6)
       spawn: [
-        { ship: 'freighter', faction: 'giver', team: 'P', tag: 'convoy', at: 'R1', hpMul: 2.4, mode: 'haul', name: 'Cupcake Float', skin: 'cupcake' },
-        { ship: 'freighter', faction: 'giver', team: 'P', tag: 'convoy', at: 'R1', off: [-120, 0], hpMul: 2.4, mode: 'haul', name: 'Duck Float', skin: 'duck' },
-        { ship: 'freighter', faction: 'giver', team: 'P', tag: 'convoy', at: 'R1', off: [-240, 0], hpMul: 2.4, mode: 'haul', name: 'Balloon Float', skin: 'balloon' },
+        { ship: 'freighter', faction: 'giver', team: 'P', maxL: 6, tag: 'convoy', at: 'R1', hpMul: 2.8, mode: 'haul', name: 'Cupcake Float', skin: 'cupcake' },
+        { ship: 'freighter', faction: 'giver', team: 'P', maxL: 6, tag: 'convoy', at: 'R1', off: [-120, 0], hpMul: 2.8, mode: 'haul', name: 'Duck Float', skin: 'duck' },
+        { ship: 'freighter', faction: 'giver', team: 'P', maxL: 6, tag: 'convoy', at: 'R1', off: [-240, 0], hpMul: 2.8, mode: 'haul', name: 'Balloon Float', skin: 'balloon' },
+        { ship: 'freighter', faction: 'giver', team: 'P', minL: 7, tag: 'convoy', at: 'R1', hpMul: 6, mode: 'haul', name: 'Cupcake Float', skin: 'cupcake' },
+        { ship: 'freighter', faction: 'giver', team: 'P', minL: 7, tag: 'convoy', at: 'R1', off: [-120, 0], hpMul: 6, mode: 'haul', name: 'Duck Float', skin: 'duck' },
+        { ship: 'freighter', faction: 'giver', team: 'P', minL: 7, tag: 'convoy', at: 'R1', off: [-240, 0], hpMul: 6, mode: 'haul', name: 'Balloon Float', skin: 'balloon' },
       ],
       comps: [
         { type: 'cloud', when: { on: 'start' }, skin: 'glitter', r: 900, at: 'C' },
@@ -741,8 +767,8 @@ export const TEMPLATES = deep({
       comps: [
         { type: 'rocks', count: 8, r: 700 },
         // Space Bees: 1 + L of the giver's scouts (plain plasma), stinging at 60%
-        { type: 'ambush', when: { prog: 0.5 }, ship: 'scout', n: [3, 4, 5, 6, 7, 8, 9, 10], faction: 'giver', tag: 'hunter', hunter: true,
-          dmgMul: 0.6, noBounty: true, name: 'Space Bee', skin: 'bee', from: 'out', dist: 1300, aim: 'player', say: 'bees' },
+        { type: 'ambush', when: { prog: 0.5 }, ship: 'scout', n: [3, 4, 5, 6, 6, 7, 8, 9], faction: 'giver', tag: 'hunter', hunter: true,
+          dmgMul: 0.45, noBounty: true, name: 'Space Bee', skin: 'bee', from: 'out', dist: 1300, aim: 'player', say: 'bees' },
       ],
       hud: 'Grab honey barrels', countLabel: 'barrels',
       say: {
@@ -778,7 +804,11 @@ export const TEMPLATES = deep({
     stages: [{
       id: 'lamp', obj: 'scan', at: 'A',
       p: { pts: ['A'], sys: 'shields', min: 3, secs: 5, r: 300, label: 'LIGHTHOUSE' },
-      spawn: [{ struct: 'outpost', faction: 'giver', team: 'P', tag: 'ward', at: 'A', gens: 0, turrets: 1, hpMul: 3, name: 'Owl Lighthouse' }],
+      spawn: [
+        { struct: 'outpost', maxL: 5, faction: 'giver', team: 'P', tag: 'ward', at: 'A', gens: 0, turrets: 1, hpMul: 3, name: 'Owl Lighthouse' },
+        { struct: 'outpost', minL: 6, maxL: 7, faction: 'giver', team: 'P', tag: 'ward', at: 'A', gens: 0, turrets: 1, hpMul: 7, name: 'Owl Lighthouse' },
+        { struct: 'outpost', minL: 8, faction: 'giver', team: 'P', tag: 'ward', at: 'A', gens: 0, turrets: 1, hpMul: 9, name: 'Owl Lighthouse' },
+      ],
       comps: [{ type: 'cloud', when: { on: 'start' }, skin: 'dark', r: 1600, at: 'A' }],
       hud: 'Charge the lamp: SHIELDS 3+',
       say: {
@@ -788,7 +818,11 @@ export const TEMPLATES = deep({
     }, {
       id: 'watch', obj: 'defend', at: 'A', arriveR: 0, checkpoint: true, carry: true,
       p: { tag: 'ward', waves: [{ squad: ['swarm', 0] }, { squad: ['std', 0] }, { squad: ['guard', 1] }], gap: 10, from: 'out', aimFirst: 'protect' },
-      respawn: [{ struct: 'outpost', faction: 'giver', team: 'P', tag: 'ward', at: 'A', gens: 0, turrets: 1, hpMul: 3, hull: 1, name: 'Owl Lighthouse' }],
+      respawn: [
+        { struct: 'outpost', maxL: 5, faction: 'giver', team: 'P', tag: 'ward', at: 'A', gens: 0, turrets: 1, hpMul: 3, hull: 1, name: 'Owl Lighthouse' },
+        { struct: 'outpost', minL: 6, maxL: 7, faction: 'giver', team: 'P', tag: 'ward', at: 'A', gens: 0, turrets: 1, hpMul: 7, hull: 1, name: 'Owl Lighthouse' },
+        { struct: 'outpost', minL: 8, faction: 'giver', team: 'P', tag: 'ward', at: 'A', gens: 0, turrets: 1, hpMul: 9, hull: 1, name: 'Owl Lighthouse' },
+      ],
       comps: [
         { type: 'cloud', when: { on: 'start' }, skin: 'dark', r: 1600, litR: 900, at: 'A' },
         // from L 4 the night watch flies in with the third wave (two waves cleared)
@@ -891,7 +925,10 @@ export const TEMPLATES = deep({
       id: 'home', obj: 'escort', at: 'A', arriveR: 0, checkpoint: true, carry: true,
       p: { tag: 'convoy', route: ['J'], speed: 100, slow: 45, need: 1 },
       respawn: [{ ship: 'freighter', faction: 'target', team: 'E', tag: 'mark', at: 'A', hpMul: 1.5, capture: true, disabled: true, name: 'Prison Barge' }],
-      spawn: [{ ship: 'scout', faction: 'giver', team: 'P', tag: 'convoy', at: '@mark', passive: true, hpMul: 6, mode: 'haul', name: 'Lifeboat' }],
+      spawn: [
+        ...[[1, 5, 8], [6, 6, 12], [7, 8, 16]].map(([minL, maxL, hpMul]) => ({ ship: 'scout', minL, maxL, faction: 'giver', team: 'P', tag: 'convoy', at: '@mark',
+          passive: true, hpMul, mode: 'haul', name: 'Lifeboat' })),
+      ],
       comps: [
         { type: 'ambush', when: { prog: 0.2 }, squad: ['swarm', -1], faction: 'target', from: 'behind', of: 'convoy', dist: 1200, aim: 'protect', say: 'ambush1' },
         { type: 'ambush', when: { prog: 0.65 }, squad: ['std', -2], faction: 'target', from: 'ahead', of: 'convoy', dist: 1200, aim: 'protect', say: 'ambush2' },
@@ -981,7 +1018,7 @@ export const TEMPLATES = deep({
         { ship: 'freighter', faction: 'target', team: 'E', tag: 'mark', at: 'E1', lane: ['E1', 'E2'], gap: 600, speed: 80,
           mode: 'haul', hpMul: 1.5, capture: true, floor: 0, name: 'Treasure Hauler' },
         // balance pass: guard(L-2) (sweep: at guard(L-1) the ok crew won 50% first time at L5, hull 0.21)
-        { squad: ['guard', -2], faction: 'target', team: 'E', tag: 'escort', at: 'A', mode: 'guard', home: '@mark' },
+        { squad: ['guard', -2], faction: 'target', team: 'E', tag: 'escort', at: 'A', mode: 'guard', home: '@mark', dmgMul: 0.6 },
       ],
       comps: [{ type: 'flee', when: { hull: 0.9, tag: 'mark' }, tag: 'mark', to: 'X', speedOfPlayer: 0.5, say: 'flee' }],
       hud: 'Stop the hauler: ENGINE only',

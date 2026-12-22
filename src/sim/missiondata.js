@@ -2,19 +2,25 @@
 // and mstory.js (encoding notes at the top of mtemplates.js) and are merged into MISSIONS here. Imports only
 // those two files.
 import { TEMPLATES } from './mtemplates.js';
-import { STORY } from './mstory.js';
+import { STORY, FINALE_BOSS } from './mstory.js';
 
 export const MT = {
   arriveR: 1300, siteRing: 150,
-  // extra dmgMul on mission-spawned hostiles, by effective level 1..8. Balance pass (90 9.6): raised where every
-  // level read above 70% hull, up to the ceiling of 20 8.4 rule 2 (the raid as flown at most 1.30: L5's 1.19 caps
-  // it at 1.09), and no higher at L3 and L4 than keeps LEVEL.dmg x scrap climbing, so a notch of ease (30 1.9)
-  // never hits harder. The rest of the scrap comes from squad deltas (30 7.2 step 2)
-  scrap: [1, 1, 1.1, 1.05, 1.05, 1.4, 1.35, 2.05],
-  // finale boss and escort multipliers by the crew's hull class: hull, shields, damage. A class 1 hull has a third of
-  // a class 3's hull and one barrel, so its boss hits softer and regenerates less (AI regen is 3 + 2% of shCap).
-  // Balance pass: class 2 0.8 -> 0.85, which holds 20 8.4 rule 3 (1.2 to 1.5) with the flagship's lighter shields
-  finaleClass: [0.65, 0.85, 1],
+  // extra dmgMul on mission-spawned hostiles, by effective level 1..8. Balance round II (D42, the missions sweep
+  // with the kid bot as the family proxy): the kid won 95-97% of first tries at levels 3 to 8 and the ok crew ended
+  // missions at 0.96 hull, so levels 3 to 8 hit about twice as hard as round I (1.1 / 1.05 / 1.05 / 1.4 / 1.35 /
+  // 2.05); a class 2 or 3 hull regrows its shields fast, hence the steps at 6 and 8. LEVEL.dmg x scrap still climbs
+  // with the level, so a notch of ease (30 1.9) never hits harder (tests/ladder.test.mjs).
+  scrap: [1, 1, 2, 2, 2, 3.2, 3.2, 4.4],
+  // finale boss and escort multipliers by the crew's hull class: hull, shields, damage. Round I's 0.65 / 0.85 / 1
+  // made class 2 and 3 finales walkovers (ok 100% first try at 0.97-1.00 hull): a frigate crew fights about 2.5x,
+  // a flagship crew about 6x as hard as a Tri-Cannon and regrows its shields as fast, so the curve is steep. Set from
+  // the missions sweep (D42: ok 55-75% first try at 0.20-0.45 hull in every class, the kid needing retries).
+  finaleClass: [1.1, 1.4, 2.2],
+  // a finale's foes of one fleet on top (damage): the Men's disintegrator ray (ai.js, aim error x 0.8, 20 5.2) held on
+  // a crew's hull out-hit the other fleets' flagships in the same finale, so their finale guns are softer
+  finaleFleet: { men: 0.75 },
+  finaleBoss: FINALE_BOSS, // the finale boss's own ladder by effective level (mstory.js): [L, damage, hull, shields]
   sparDmg: 0.6, sparYield: 0.25,
   markFloor: 0.15,
   convoyHp: 2.0, wardHp: 2.0,

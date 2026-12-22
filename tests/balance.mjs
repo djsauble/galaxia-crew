@@ -2,8 +2,11 @@
 // core (once per hull class) around a crew with the 20 8.2 loadout, flown by the bot crew until one side is gone or
 // 300 s pass. Prints first-try win, lowest hull, time, heavy / gadget / maneuver uses per minute and the main
 // source of hull damage, and flags a fitted button never pressed or one source over half the damage (90 10.6).
-// Also exports dangerIndex, the design check of 20 8.4 that tests/ladder.test.mjs asserts, dangerIndexV1 (its
-// one-off calibration, D34) and dangerModel (a printed diagnostic). Fights run in a pool of worker threads.
+// The finale rows fight scenarios.js's finale core, without any chapter's twist: a reference, not a band. D42 makes
+// the missions sweep (tests/missions.mjs sweep, the second half of `npm run balance`) the authority on every band.
+// Also exports dangerIndex (20 8.4's P; tests/ladder.test.mjs holds rule 1 on it), dangerIndexV1 (its one-off
+// calibration, D34) and dangerModel (the reach- and regen-aware model rule 2 is checked on, D42). Fights run in a
+// pool of worker threads.
 // Usage: node tests/balance.mjs [--seeds N] [--skills kid,ok,ace] [--kits men,plush,fantasy,pirates]
 //                               [--levels 1,2,...] [--no-raid] [--no-finale] [--index]
 import { isMainThread, parentPort, workerData, Worker } from 'node:worker_threads';
@@ -16,6 +19,7 @@ import { ARCH, FLEET, LEVEL, fleetTech } from '../src/sim/fleetdata.js';
 import { HULLS } from '../src/sim/hulldata.js';
 import { TECH, techMk } from '../src/sim/techdata.js';
 import { MT } from '../src/sim/missiondata.js';
+import { GUN_ERR } from '../src/sim/ai.js';
 import { TUNE, FACTION_IDS, WAR_FACTIONS } from '../src/sim/data.js';
 import { lvl, clamp } from '../src/sim/util.js';
 import { isMain } from './lib/cli.mjs';
@@ -156,11 +160,12 @@ function p84(fight, loadout, fixed) {
 export const dangerIndex = (fight, loadout) => p84(fight, loadout, true);
 export const dangerIndexV1 = (fight, loadout) => p84(fight, loadout, false);
 
-// A diagnostic only (printed, never asserted): the same ratio with each side measured more the way v2 plays it
+// D42's model for rules 2 and 3 (tests/ladder.test.mjs): the same ratio with each side measured more the way v2 plays it
 // (shields first then hull at each gun's vsShield / vsHull and armor, the crew's shield regen off the enemy's
 // shield damage, half each enemy's regen off the crew's, each enemy gun's chance to land from its aim error).
-// It reads about 1 where the fight sweep's ok bot ends a fight near 0.3 hull; the rules stay on 20 8.4's P.
-const AIM = Object.freeze({ plasma: 1, disint: 0.8, bubble: 1, storm: 1, scrap: 1 }); // ai.js GUN errMul
+// Round II reads the finales (ok 55-75% first try in the missions sweep) at about 2 to 3.6 and every raid as flown
+// at 1.3 or less.
+const AIM = GUN_ERR; // ai.js GUN errMul
 const BIG = Object.freeze({ bubble: 20 }); // a bubble's radius widens the target
 const vs = (id) => TECH[id] || TECH.plasma;
 export function dangerModel(fight, loadout) {
@@ -208,11 +213,15 @@ export function raidFight(L, fleet, flown = false) {
   return { foes, allies: [] };
 }
 
-// The finale core for a hull class (30 4.1): the flagship and frigate, fighter, scout at the class factor; the
-// kit's frigate, fighter, fighter, scout one level up with hull × 1.5 and damage × 1.3.
+// The finale core for a hull class as missions spawn it (30 4.1, D42): the flagship at the class factor and its own
+// ladder at that level (MT.finaleBoss: damage, hull, shields), the escorts std(L) at the class factor, every foe's
+// damage times its fleet's MT.finaleFleet; the kit's frigate, fighter, fighter, scout one level up with hull x 1.5 and
+// damage x 1.3. Each finale's twist is the missions sweep's to measure.
 export function finaleFight(cls, fleet, kit) {
-  const L = FINALE_LEVEL[cls - 1], f = MT.finaleClass[cls - 1];
-  const foes = ['flagship', 'frigate', 'fighter', 'scout'].map((type) => ({ type, faction: fleet, level: L, hpMul: f, shieldMul: f, dmgMul: f }));
+  const L = FINALE_LEVEL[cls - 1], f = MT.finaleClass[cls - 1], fd = f * ((MT.finaleFleet && MT.finaleFleet[fleet]) || 1);
+  const lad = (MT.finaleBoss || []).find((r) => r[0] === L) || [L, 1, 1, 1];
+  const foes = [{ type: 'flagship', faction: fleet, level: L, hpMul: f * lad[2], shieldMul: f * lad[3], dmgMul: fd * lad[1] }];
+  for (const type of buildSquad('std', L, fleet)) foes.push({ type, faction: fleet, level: L, hpMul: f, shieldMul: f, dmgMul: fd });
   const allies = ['frigate', 'fighter', 'fighter', 'scout'].map((type) => ({ type, faction: kit, level: Math.min(8, L + 1), hpMul: 1.5, dmgMul: 1.3 }));
   return { foes, allies };
 }
@@ -243,7 +252,7 @@ function arg(name, def) {
 }
 
 function printIndex() {
-  console.log('danger index (20 8.4 with the reach and heat corrections; [the formula as written]; {diagnostic model}):');
+  console.log('danger index (20 8.4 with the reach and heat corrections; [the formula as written]; {dangerModel, D42}):');
   for (let L = 1; L <= 8; L++) {
     const r = raidIndex(L), f = raidIndex(L, true), v = raidIndex(L, false, dangerIndexV1), d = raidIndex(L, true, dangerModel);
     console.log(`  raid L${L}  P ${r.mean.toFixed(2)}  (${r.min.toFixed(2)}–${r.max.toFixed(2)})  as flown (MT.scrap ${MT.scrap[L - 1]}) ${f.mean.toFixed(2)}  [${v.mean.toFixed(2)}]  {${d.mean.toFixed(2)}}`);

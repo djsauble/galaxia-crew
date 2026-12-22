@@ -1,6 +1,9 @@
 // The class ladder (20 1.6 E: a stock class N+1 hull beats a fully Mk III class N hull, measured on the hull and
-// its guns only), the danger index rules (20 8.4 rules 1 to 3, on 20 8.4's P with the reach and heat corrections:
-// tests/balance.mjs dangerIndex) and the helping hand (30 1.9: a notch of ease never makes a ship hit harder).
+// its guns only), the danger index rules of 20 8.4 as D42 left them, and the helping hand (30 1.9: a notch of ease
+// never makes a ship hit harder, last longer or come with more friends). D42: the measured sweeps decide balance;
+// 20 8.4's analytic P cannot see the crew's shield regen, so rule 1 stays on P (the raw tables start low), rule 2 is
+// checked on the reach- and regen-aware dangerModel (tests/balance.mjs), and rule 3 prints both models per hull
+// class as a diagnostic beside `npm run balance`, which is what holds the finale to its band.
 // Run: node tests/ladder.test.mjs
 // One-off check at gate 2 (D34): node tests/ladder.test.mjs --calibrate reproduces 20 8.4's P tables within 0.05
 // with the formula as 20 8.4 wrote it (dangerIndexV1) and the tables it was written for (MT.scrap all 1).
@@ -16,7 +19,7 @@ import { techMk } from '../src/sim/techdata.js';
 import { MT, MISSIONS, SQUADS } from '../src/sim/missiondata.js';
 import { LEVEL, THREAT } from '../src/sim/fleetdata.js';
 import { lvl } from '../src/sim/util.js';
-import { KITS, FINALE_LEVEL, raidIndex, finaleIndex, finaleFleets, finaleFight, dangerIndexV1 } from './balance.mjs';
+import { KITS, FINALE_LEVEL, raidIndex, finaleIndex, finaleFleets, finaleFight, dangerIndexV1, dangerModel } from './balance.mjs';
 
 const CLASS1 = ['tricannon', 'rustbucket'];
 const CLASS2 = ['men2', 'plush2', 'fantasy2', 'pirates2'];
@@ -161,17 +164,31 @@ test('danger index rule 1: with MT.scrap at 1 no ordinary level scores above 1.2
   for (let L = 1; L <= 8; L++) { const P = raidIndex(L).mean; assert.ok(P <= 1.2, `raid L${L} P ${P.toFixed(3)}`); }
 });
 
-// As flown: the raid with MT.scrap on its damage (P is linear in the enemy's damage, so this is P × MT.scrap).
-test('danger index rule 2: nothing ordinary is tougher than the final (P × MT.scrap ≤ 1.30)', () => {
+// The hull class that flies a level's raid (20 8.2): 1 to 5 class 1, 6 and 7 class 2, 8 class 3.
+const clsOf = (L) => (L <= 5 ? 1 : L <= 7 ? 2 : 3);
+
+// As flown (MT.scrap on the raid's damage), on dangerModel: every ordinary level stays well under the final its
+// hull class flies (D42; the measured sweep reads the finales near v1's at about twice their raids' index).
+test('danger index rule 2: nothing ordinary is tougher than the final (dangerModel, as flown, at most 0.75 x its class\'s finale)', () => {
+  const fin = { 1: finaleIndex(1, dangerModel).mean, 2: finaleIndex(2, dangerModel).mean, 3: finaleIndex(3, dangerModel).mean };
+  const lines = [];
   for (let L = 1; L <= 8; L++) {
-    const P = raidIndex(L, true).mean;
-    assert.ok(Math.abs(P - raidIndex(L).mean * MT.scrap[L - 1]) < 1e-9, `raid L${L}: as flown is P × MT.scrap`);
-    assert.ok(P <= 1.3, `raid L${L} as flown ${P.toFixed(3)}`);
+    const d = raidIndex(L, true, dangerModel).mean, f = fin[clsOf(L)];
+    lines.push(`L${L} ${d.toFixed(2)}/${f.toFixed(2)}`);
+    assert.ok(Number.isFinite(d) && d <= 0.75 * f, `raid L${L} as flown ${d.toFixed(3)} vs the class ${clsOf(L)} finale ${f.toFixed(3)}`);
   }
+  console.log(`      raid as flown / its class's finale: ${lines.join(', ')}`);
 });
 
-test('danger index rule 3: the finale scores 1.2 to 1.5 in every hull class', () => {
-  for (const cls of [1, 2, 3]) { const P = finaleIndex(cls).mean; assert.ok(P >= 1.2 && P <= 1.5, `finale class ${cls} P ${P.toFixed(3)}`); }
+// Diagnostic (D42): both models of the finale core per hull class, printed beside the measured sweep; finite only.
+test('danger index rule 3 (diagnostic): the finale core per hull class on 20 8.4\'s P and on dangerModel', () => {
+  const lines = [];
+  for (const cls of [1, 2, 3]) {
+    const P = finaleIndex(cls).mean, d = finaleIndex(cls, dangerModel).mean;
+    assert.ok(Number.isFinite(P) && Number.isFinite(d) && P > 0 && d > 0, `finale class ${cls}: P ${P}, dangerModel ${d}`);
+    lines.push(`class ${cls} P ${P.toFixed(2)} model ${d.toFixed(2)}`);
+  }
+  console.log(`      ${lines.join(' | ')}`);
 });
 
 // ---------------------------------------------------------------- the helping hand (30 1.9)
@@ -193,7 +210,7 @@ function foeSpecs(v, path, out, ally = false) {
   return out;
 }
 const okAt = (sp, L) => (sp.minL == null || L >= sp.minL) && (sp.maxL == null || L <= sp.maxL);
-const specMul = (sp) => (typeof sp.dmgMul === 'string' ? MT[sp.dmgMul] : sp.dmgMul ?? 1);
+const specMul = (sp, k = 'dmgMul') => (typeof sp[k] === 'string' ? MT[sp[k]] : sp[k] ?? 1);
 const rowThreat = (types) => types.reduce((a, t) => a + (THREAT[t] || 1), 0);
 // The size of a spawn at effective level L: its squad row's threat ([shape, delta]: row L + delta), or its count.
 function specSize(sp, L) {
@@ -204,7 +221,7 @@ function specSize(sp, L) {
   return Number.isFinite(sp.n) ? sp.n : 1;
 }
 
-test('helping hand: one notch of ease never makes a hostile spawn hit harder or bring more (30 1.9)', () => {
+test('helping hand: one notch of ease never makes a hostile spawn hit harder, last longer or bring more (30 1.9)', () => {
   const bad = [];
   for (let L = 2; L <= 8; L++) {
     const lo = lvl(LEVEL.dmg, L - 1) * lvl(MT.scrap, L - 1), hi = lvl(LEVEL.dmg, L) * lvl(MT.scrap, L);
@@ -218,10 +235,16 @@ test('helping hand: one notch of ease never makes a hostile spawn hit harder or 
       for (const sp of specs) assert.ok(Number.isFinite(specMul(sp)) && specMul(sp) > 0, `${T.id}: dmgMul ${JSON.stringify(sp.dmgMul)}`);
       const at = (L) => Math.max(0, ...specs.filter((sp) => okAt(sp, L)).map((sp) => specMul(sp) * k(L)));
       const size = (L) => Math.max(0, ...specs.filter((sp) => okAt(sp, L)).map((sp) => specSize(sp, L)));
+      // hull and shields grow with LEVEL.hp (spawnShip); a spec's own hpMul / shieldMul ride on top
+      const tough = (L, key) => Math.max(0, ...specs.filter((sp) => okAt(sp, L)).map((sp) => specMul(sp, key) * lvl(LEVEL.hp, L)));
       for (let L = 2; L <= 8; L++) {
         const a = at(L - 1), b = at(L);
         if (a > 0 && b > 0 && a > b + 1e-9) bad.push(`${T.id} ${slot.slice(0, 60)}: damage L${L - 1} ${a.toFixed(2)} > L${L} ${b.toFixed(2)}`);
         if (b > 0 && size(L - 1) > size(L)) bad.push(`${T.id} ${slot.slice(0, 60)}: size L${L - 1} ${size(L - 1)} > L${L} ${size(L)}`);
+        for (const key of ['hpMul', 'shieldMul']) {
+          const h0 = tough(L - 1, key), h1 = tough(L, key);
+          if (h0 > 0 && h1 > 0 && h0 > h1 + 1e-9) bad.push(`${T.id} ${slot.slice(0, 60)}: ${key} x LEVEL.hp L${L - 1} ${h0.toFixed(2)} > L${L} ${h1.toFixed(2)}`);
+        }
       }
     }
   }

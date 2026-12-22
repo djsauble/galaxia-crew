@@ -7,6 +7,11 @@
 // Balance pass (90 9.6, 30 7.2 step 2): st_plush_2's squads one step up, st_fan_2's one step down (a kid crew in a
 // class 1 hull won its first try 25% of the time), one Fun Police thief a wave in st_plush_1, and tougher lads in
 // st_pir_3. The finale core is untouched; the boss itself is fleetdata.js's flagship row and MT.finaleClass.
+// Balance round II (D42): the finales are v1's fight again in every hull class (see FINALE_BOSS and FIN below); the
+// escorts are std(L) (frigate, fighter, scout at level 5, as v1, more at 7 and 8, fewer on a retry); st_men_3's
+// flagship calls its escorts back at half hull. Chapters 1 and 2 met MT.scrap's rise with squads one step up in
+// st_plush_1's ambushes, st_fan_1's and st_pir_2's squads and st_plush_2's lap reinforcements, a sturdier Big Brain
+// (x4) in st_men_2, and st_fan_2's keep and turrets at x0.35 (the kid lost the class 1 chapter to them).
 
 // One chapter's shared fields: chapter n of faction f (30 4.1 table).
 const chapter = (f, n) => ({
@@ -19,14 +24,43 @@ const chapter = (f, n) => ({
 // The dock: the enemy flagship's home for the whole chain, 1900 out from c.story.rs (30 4.1).
 const K = { site: 'rs', r: [1900, 1900], prefer: 'dock' };
 
-// The v1 final, kept as the core of every chapter 3 (30 4.1). ESCORTS and ALLY_CAST are spawn-list forms (a
-// literal squad); ALLIES is the form an `allies` complication takes (types), placed 300 on the near side.
+// The v1 final, kept as the core of every chapter 3 (30 4.1). ESCORTS and ALLY_CAST are spawn-list forms (ESCORTS
+// is std(L): v1's frigate, fighter, scout at level 5; ALLY_CAST a literal squad); ALLIES is the form an `allies`
+// complication takes (types), placed 300 on the near side.
 const BOSS = { ship: 'flagship', faction: 'target', team: 'E', tag: 'boss', at: 'K', mode: 'guard', home: 'K', homeR: 300, name: '{E} Flagship' };
-const ESCORTS = { squad: ['frigate', 'fighter', 'scout'], faction: 'target', team: 'E', tag: 'obj', at: 'K', off: 500, mode: 'guard', home: 'K' };
+const ESCORTS = { squad: ['std', 0], faction: 'target', team: 'E', tag: 'obj', at: 'K', off: 500, mode: 'guard', home: 'K' };
 const ALLY = { faction: 'giver', team: 'P', tag: 'ally', lv: 1, dmgMul: 1.3, hpMul: 1.5 };
 const ALLIES = { ...ALLY, types: ['frigate', 'fighter', 'fighter', 'scout'] };
 const ALLY_CAST = { ...ALLY, squad: ['frigate', 'fighter', 'fighter', 'scout'], at: 'K', off: -300, mode: 'guard', home: 'K', homeR: 600 };
 const HUGGERS = ['fighter', 'fighter', 'fighter', 'scout', 'scout', 'scout']; // the Plushie finale's allies: more bodies
+
+// The finale's helping hand (D42, 30 1.9). A finale spawns at the effective level max(3, level - ease), and
+// LEVEL.dmg barely moves between levels 3 and 5, so a retried class 1 finale used to be the same fight. The boss has
+// its own ladder by effective level instead, [level, damage, hull, shields] on top of MT.finaleClass, one spec per
+// level gated by minL / maxL: each notch of ease takes about a quarter off its damage (with LEVEL.dmg, x1.33 a
+// level), and its hull and shields (with LEVEL.hp) never grow on a retry. Shields climb slower than LEVEL.hp from
+// level 6, since MT.finaleClass multiplies them too and a boss regrows 3 + 2% of them a second.
+export const FINALE_BOSS = [[3, 0.6, 0.8, 0.8], [4, 0.76, 0.9, 0.9], [5, 1, 1, 1], [6, 1.21, 1, 0.87], [7, 1.52, 1, 0.8], [8, 1.52, 1, 0.6]];
+// Each finale's own boss on top: a damage factor (one, or by level) and a hull factor by effective level 3..8 (its
+// twist makes it easier or harder than the core, and not the same way in every hull class). Damage x LEVEL.dmg and
+// hull x LEVEL.hp never fall with the level (tests/ladder.test.mjs).
+const FIN = {
+  // levels 3 and 4 are a class 1 crew's retries: x1.2 (was 1.35) took the kid's by-the-third from 67% to 100%;
+  // level 8 x1.8 (was 1.7) brought the ok crew's class 3 first try from 83% to 67%
+  men: { dmg: [1.2, 1.2, 1.25, 1.5, 1.5, 1.8], hp: [1.15, 1.15, 1.15, 1.3, 1.3, 2.5] },
+  // level 7 x1.06 (was 1): the kid crew won its class 2 first try 58%, now 42%
+  plush: { dmg: [1, 1, 1, 1, 1.06, 1], hp: [0.7, 0.7, 0.7, 0.95, 0.95, 1] },
+  // level 6 is a class 3 crew's third try: x0.91 (was 0.95) took the kid's by-the-third from 58% to 75%
+  fantasy: { dmg: [1, 1, 1.2, 0.91, 1.05, 0.95], hp: [1.3, 1.3, 1.3, 1.13, 1.03, 0.78] },
+  // levels 7 and 8 hit 10% softer: the ok crew won its class 2 and 3 first try 50% (12 seeds; now 58% and 67%)
+  pirates: { dmg: [1, 1, 1, 1, 0.9, 0.9], hp: [0.6, 0.6, 0.6, 1, 1, 0.75] },
+};
+const r2 = (x) => Math.round(100 * x) / 100;
+const at = (v, i) => (Array.isArray(v) ? v[i] : v);
+const boss = (o, f) => FINALE_BOSS.map(([L, dmg, hp, sh], i) => ({
+  ...BOSS, ...o, ...(i ? { minL: L } : {}), ...(i < FINALE_BOSS.length - 1 ? { maxL: L } : {}),
+  dmgMul: r2(dmg * at(FIN[f].dmg, i)), hpMul: r2(hp * FIN[f].hp[i] * (o.hpMul ?? 1)), shieldMul: r2(sh * (o.shieldMul ?? 1)),
+}));
 
 export const STORY = deep({
   // ---------------------------------------------------------------- 4.2 the Men: "The Destiny Protocol"
@@ -95,7 +129,7 @@ export const STORY = deep({
       id: 'descent', obj: 'escort', at: 'R1', arriveR: 900,
       p: { tag: 'convoy', route: ['S'], speed: 80, slow: 35, need: 1, stay: true },
       // sunscreen: flareSafe
-      spawn: [{ ship: 'freighter', faction: 'giver', team: 'P', tag: ['convoy', 'ward'], at: 'R1', hpMul: 3, flareSafe: true, mode: 'haul', name: 'Big Brain' }],
+      spawn: [{ ship: 'freighter', faction: 'giver', team: 'P', tag: ['convoy', 'ward'], at: 'R1', hpMul: 4, flareSafe: true, mode: 'haul', name: 'Big Brain' }],
       comps: [
         { type: 'ambush', when: { prog: 0.5 }, squad: ['std', -2], faction: 'target', from: 'ahead', of: 'convoy', dist: 1200, aim: 'protect', say: 'ambush' },
       ],
@@ -107,7 +141,7 @@ export const STORY = deep({
     }, {
       id: 'charge', obj: 'defend', at: 'S', arriveR: 0, checkpoint: true, carry: true,
       p: { tag: 'ward', secs: 75, count: { flares: 3 } },
-      respawn: [{ ship: 'freighter', faction: 'giver', team: 'P', tag: ['convoy', 'ward'], at: 'S', hpMul: 3, hull: 1, flareSafe: true, mode: 'park', home: 'S', name: 'Big Brain' }],
+      respawn: [{ ship: 'freighter', faction: 'giver', team: 'P', tag: ['convoy', 'ward'], at: 'S', hpMul: 4, hull: 1, flareSafe: true, mode: 'park', home: 'S', name: 'Big Brain' }],
       comps: [
         { type: 'flare', first: 15, every: 25, warn: 5, secs: 5, say: 'flare' },
         { type: 'reinforce', when: { t: 3 }, squad: ['swarm', -2], faction: 'target', aim: 'protect' },
@@ -141,9 +175,9 @@ export const STORY = deep({
       // the boss's shields are x 1.25 to pay for the windows; the escort frigate goes for Big Brain
       spawn: [
         { ship: 'freighter', faction: 'giver', team: 'P', tag: ['convoy', 'lens'], at: 'F0', hpMul: 4, mode: 'haul', name: 'Big Brain' },
-        { ...BOSS, shieldMul: 1.25 },
+        ...boss({ shieldMul: 1.25 }, 'men'),
         { ...ESCORTS, squad: undefined, ship: 'frigate', aim: 'protect' },
-        { ...ESCORTS, squad: ['fighter', 'scout'] },
+        { ...ESCORTS, squad: ['std', -2] },
       ],
       comps: [{ type: 'allies', when: { on: 'start' }, ships: [ALLIES] }],
       hud: 'Bring Big Brain into firing range',
@@ -152,16 +186,17 @@ export const STORY = deep({
       id: 'destiny', obj: 'destroy', at: 'K', arriveR: 0, checkpoint: true, carry: true, bossHello: true,
       p: { tag: 'boss', count: 1 },
       respawn: [
-        { ...BOSS, shieldMul: 1.25 },
+        ...boss({ shieldMul: 1.25 }, 'men'),
         { ...ESCORTS, squad: undefined, ship: 'frigate', aim: 'protect' },
-        { ...ESCORTS, squad: ['fighter', 'scout'] },
+        { ...ESCORTS, squad: ['std', -2] },
         ALLY_CAST,
         { ship: 'freighter', faction: 'giver', team: 'P', tag: ['convoy', 'lens'], at: 'F', hpMul: 4, mode: 'park', home: 'F', name: 'Big Brain' },
       ],
       comps: [
         // if Big Brain is lost the stage carries on without windows (byLost)
         { type: 'shieldDrop', tag: 'boss', by: 'lens', first: 10, every: 30, warn: 3, secs: 12, label: 'LENS FIRES IN', downLabel: 'SHIELDS DOWN', say: 'lens' },
-        { type: 'say', when: { hull: 0.5, tag: 'boss' }, say: 'half' },
+        // at half hull the flagship calls its escorts back (balance round II: the Lens alone made it a walkover)
+        { type: 'reinforce', when: { hull: 0.5, tag: 'boss' }, squad: ['std', -2], faction: 'target', say: 'half' },
       ],
       hud: 'Destroy the {E} flagship',
       say: {
@@ -169,7 +204,7 @@ export const STORY = deep({
         lens: 'Lens firing in three... two... one...',
         shieldsDown: 'SHIELDS DOWN! Twelve seconds! Everything you have!',
         shieldsUp: 'Shields are back. Regroup. Next shot in 18 seconds.',
-        half: '{E} Flagship: "This was NOT in our schedule!"',
+        half: '{E} Flagship: "This was NOT in our schedule! All escorts: report to me AT ONCE!"',
         byLost: 'Big Brain is venting smoke. No more Lens. We do this the hard way.',
         done: 'Target destroyed. Destiny: achieved. Please remain seated for the 400 meetings.',
       },
@@ -193,9 +228,9 @@ export const STORY = deep({
         { type: 'cloud', when: { on: 'start' }, skin: 'glitter', r: 1200 },
         // balance pass: one thief a wave (two let the ok crew finish only 42-75% first time, short of bales)
         { type: 'thieves', when: { prog: 0.25 }, n: 1, faction: 'target', name: 'Fun Police', say: 'thieves' },
-        { type: 'ambush', when: { prog: 0.4 }, squad: ['std', -2], faction: 'target', from: 'flank', dist: 1300, aim: 'player', say: 'ambush' },
+        { type: 'ambush', when: { prog: 0.4 }, squad: ['std', -1], faction: 'target', from: 'flank', dist: 1300, aim: 'player', say: 'ambush' },
         { type: 'thieves', when: { prog: 0.6 }, n: 1, faction: 'target', name: 'Fun Police' },
-        { type: 'ambush', when: { prog: 0.75 }, squad: ['swarm', -2], faction: 'target', from: 'flank', dist: 1300, aim: 'player' },
+        { type: 'ambush', when: { prog: 0.75 }, squad: ['swarm', -1], faction: 'target', from: 'flank', dist: 1300, aim: 'player' },
       ],
       hud: 'Catch the fluff bales', countLabel: 'bales',
       advice: { helm: 'Wait till it hops, then scoop' },
@@ -243,7 +278,7 @@ export const STORY = deep({
       respawn: [{ ship: 'flagship', faction: 'target', team: 'N', tag: 'sleeper', at: 'K', asleep: true, name: '{E} Flagship' }],
       comps: [
         { type: 'timer', secs: 50, kind: 'bonus' },
-        { type: 'reinforce', when: { gate: 4 }, squad: ['std', -1], faction: 'target', say: 'lap' },
+        { type: 'reinforce', when: { gate: 4 }, squad: ['std', 0], faction: 'target', say: 'lap' },
       ],
       hud: 'Tie the bow', countLabel: 'rings',
       advice: { helm: 'Slow is smooth. Tight turns!' },
@@ -271,7 +306,7 @@ export const STORY = deep({
     stages: [{
       id: 'wobble', obj: 'destroy', at: 'K', arriveR: 1300, bossHello: true,
       p: { tag: 'boss', count: 1, toFrac: 0.15 },
-      spawn: [{ ...BOSS, floor: 0.15, skin: 'bow' }, ESCORTS],
+      spawn: [...boss({ floor: 0.15, skin: 'bow' }, 'plush'), ESCORTS],
       comps: [
         { type: 'allies', when: { on: 'start' }, ships: [{ ...ALLY, types: HUGGERS }] },
         { type: 'cloud', when: { on: 'start' }, skin: 'glitter', r: 1500 },
@@ -287,9 +322,9 @@ export const STORY = deep({
       id: 'hug', obj: 'disable', at: 'K', arriveR: 0, checkpoint: true, carry: true,
       p: { tag: 'boss', parts: ['engine'], board: { r: 340, secs: 8, relMax: 160 } },
       respawn: [
-        { ...BOSS, capture: true, floor: 0.15, hull: 0.15, skin: 'bow' },
+        ...boss({ capture: true, floor: 0.15, hull: 0.15, skin: 'bow' }, 'plush'),
         { ...ALLY_CAST, squad: HUGGERS },
-        { ...ESCORTS, squad: ['fighter', 'scout'] },
+        { ...ESCORTS, squad: ['std', -2] },
       ],
       comps: [
         { type: 'turn', when: { on: 'start' }, tag: 'boss', flags: { capture: true } },
@@ -332,7 +367,7 @@ export const STORY = deep({
     stages: [{
       id: 'elf', obj: 'scan', at: 'B1',
       p: { pts: ['B1'], sys: 'guns', min: 3, secs: 5, r: 330, label: 'ELF FIRE', skin: 'bonfire' },
-      comps: [{ type: 'ambush', when: { prog: 0.4 }, squad: ['swarm', -2], faction: 'target', from: 'flank', dist: 1300, aim: 'player' }],
+      comps: [{ type: 'ambush', when: { prog: 0.4 }, squad: ['swarm', -1], faction: 'target', from: 'flank', dist: 1300, aim: 'player' }],
       hud: 'Light the elf bonfire: GUNS 3+',
       say: {
         start: 'Elowen: "Three bonfires call the three peoples. Park in the ring and give your GUNS power."',
@@ -346,7 +381,7 @@ export const STORY = deep({
         { type: 'rocks', count: 8, r: 600 },
         // six kegs 520 out: 190 clear of the bonfire ring, with 300-wide gaps between their trigger rings
         { type: 'mines', layout: 'ring', count: 6, r: 520 },
-        { type: 'ambush', when: { prog: 0.5 }, squad: ['std', -2], faction: 'target', from: 'flank', dist: 1300, aim: 'player' },
+        { type: 'ambush', when: { prog: 0.5 }, squad: ['std', -1], faction: 'target', from: 'flank', dist: 1300, aim: 'player' },
       ],
       hud: 'Light the dwarf bonfire: GUNS 3+',
       advice: { eng: 'GUNS 3, RADAR 2 for keg rings' },
@@ -357,7 +392,7 @@ export const STORY = deep({
     }, {
       id: 'orc', obj: 'scan', at: 'B3', checkpoint: true,
       p: { pts: ['B3'], sys: 'guns', min: 3, secs: 5, r: 330, label: 'ORC FIRE', skin: 'bonfire' },
-      spawn: [{ squad: ['guard', -1], faction: 'target', team: 'E', tag: 'obj', at: 'B3', mode: 'guard', home: 'B3', homeR: 250 }],
+      spawn: [{ squad: ['guard', 0], faction: 'target', team: 'E', tag: 'obj', at: 'B3', mode: 'guard', home: 'B3', homeR: 250 }],
       hud: 'Light the orc bonfire: GUNS 3+',
       say: {
         start: 'The {E} are sitting on the orc bonfire. Kindly remove them.',
@@ -379,7 +414,7 @@ export const STORY = deep({
       id: 'gens', obj: 'destroy', at: 'A',
       p: { tag: 'gen', count: 3 },
       spawn: [
-        { struct: 'outpost', faction: 'target', team: 'E', tag: ['keep', 'mark'], at: 'A', gens: 3, turrets: 2, capture: true, floor: 0.3, name: 'Floating Keep' },
+        { struct: 'outpost', faction: 'target', team: 'E', tag: ['keep', 'mark'], at: 'A', gens: 3, turrets: 2, capture: true, floor: 0.3, name: 'Floating Keep', dmgMul: 0.35, turretFlags: { dmgMul: 0.35 } },
         { squad: ['std', -3], faction: 'target', team: 'E', tag: 'guard', at: 'A', mode: 'guard', home: 'A' },
       ],
       hud: 'Smash the shield generators', countLabel: 'generators',
@@ -392,7 +427,7 @@ export const STORY = deep({
     }, {
       id: 'lock', obj: 'disable', at: 'A', arriveR: 0, checkpoint: true, carry: true,
       p: { tag: 'mark', parts: ['reactor'] },
-      respawn: [{ struct: 'outpost', faction: 'target', team: 'E', tag: ['keep', 'mark'], at: 'A', gens: 0, turrets: 2, capture: true, floor: 0.3, name: 'Floating Keep' }],
+      respawn: [{ struct: 'outpost', faction: 'target', team: 'E', tag: ['keep', 'mark'], at: 'A', gens: 0, turrets: 2, capture: true, floor: 0.3, name: 'Floating Keep', dmgMul: 0.35, turretFlags: { dmgMul: 0.35 } }],
       comps: [{ type: 'reinforce', when: { on: 'start' }, squad: ['swarm', -3], faction: 'target' }],
       hud: "Crack the keep's REACTOR",
       advice: { weapons: 'Target REACTOR, then STOP' },
@@ -435,7 +470,8 @@ export const STORY = deep({
       id: 'charge', obj: 'destroy', at: 'K', arriveR: 0, checkpoint: true, bossHello: true,
       p: { tag: 'boss', count: 1 },
       // the escort frigate is a bulwark here: flank it
-      spawn: [BOSS, { ...ESCORTS, squad: ['bulwark', 'fighter', 'scout'] }],
+      // the escorts are guard(L); a flagship crew meets guard(7), as the Plushies' bubbles stick to its slow hull
+      spawn: [...boss({}, 'fantasy'), { ...ESCORTS, squad: ['guard', 0], maxL: 7 }, { ...ESCORTS, squad: ['guard', -1], minL: 8 }],
       comps: [
         { type: 'allies', when: { on: 'start' }, ships: [ALLIES] },
         // first horn: Elowen's wing dives in and the flagship is jammed
@@ -540,7 +576,7 @@ export const STORY = deep({
         // circling A at 1500 at about half the crew's top speed, never stopping; the key must survive (floor 0.12)
         { ship: 'frigate', faction: 'target', team: 'E', tag: 'mark', at: 'A', hpMul: 1.2, capture: true, floor: 0.12, focus: 'aft',
           circle: { r: 1500, speedOfPlayer: 0.5, dir: 1 }, name: 'Courier' },
-        { squad: ['std', -2], faction: 'target', team: 'E', tag: 'escort', at: 'A', mode: 'guard', home: '@mark', homeR: 300 },
+        { squad: ['std', -1], faction: 'target', team: 'E', tag: 'escort', at: 'A', mode: 'guard', home: '@mark', homeR: 300 },
       ],
       hud: 'Stop the courier: get ahead, ENGINE',
       advice: { helm: 'Get in FRONT of it', weapons: 'Target ENGINE, then STOP' },
@@ -555,7 +591,7 @@ export const STORY = deep({
       id: 'kegs', obj: 'goto', at: 'Kf', arriveR: 0, checkpoint: true,
       p: { r: 600 },
       comps: [
-        { type: 'reinforce', when: { on: 'start' }, squad: ['std', -1], faction: 'target', hunter: true },
+        { type: 'reinforce', when: { on: 'start' }, squad: ['std', 0], faction: 'target', hunter: true },
         { type: 'rocks', count: 12, r: 700, at: 'Kf' },
         // the law sets the kegs off too
         { type: 'mines', layout: 'scatter', count: 10, r: 600, at: 'Kf' },
@@ -592,7 +628,7 @@ export const STORY = deep({
     stages: [{
       id: 'crack', obj: 'destroy', at: 'K', arriveR: 1300, bossHello: true,
       p: { tag: 'boss', count: 1 },
-      spawn: [BOSS, ESCORTS],
+      spawn: [...boss({}, 'pirates'), ESCORTS],
       comps: [
         // the lads turn up 20 s late; the flagship leaks optional gold as it breaks. Balance pass (30 7.2 step 3):
         // the lads hit and last harder than the core allies, as the crew flies this one in the Pirates' kit against

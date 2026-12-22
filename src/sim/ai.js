@@ -25,6 +25,8 @@ const GUN = {
   storm: { win: 520, lead: 0, errMul: 1, tele: 'storm', dur: 0.35, cone: 0.25, toHull: true },
   scrap: { win: 300, lead: 780, errMul: 1, tele: null, dur: 0, cone: 0, toHull: false },
 };
+// Each gun's aim error factor, for the balance models (tests/balance.mjs reads it, so it cannot drift from GUN).
+export const GUN_ERR = Object.freeze(Object.fromEntries(Object.entries(GUN).map(([k, g]) => [k, g.errMul])));
 const gunOf = (s) => GUN[s.tech && s.tech.gun && s.tech.gun.id] || GUN.plasma;
 
 // Style ranges (20 5.1) by archetype.

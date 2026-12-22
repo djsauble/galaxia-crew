@@ -163,8 +163,8 @@ function place(s, x, y, a) {
 }
 
 // The raid (std(L) plus two freighters of one fleet, at level L, with MT.scrap as missions spawn them) or the
-// finale core (30 4.1: the flagship and its frigate, fighter, scout at the class factor, and the crew's allies
-// one level up), around a crew with the level's loadout (20 8.4, 9.4).
+// finale core (30 4.1 as D42 tuned it: the flagship on MT.finaleBoss's ladder and std(L) escorts at the class
+// factor, and the crew's allies one level up), around a crew with the level's loadout (20 8.4, 9.4).
 function fight(w, o) {
   if (!w.c) startCampaign(w, newCampaign(o.kit === 'pirates' ? 'pirates' : 'adventurers'));
   const c = w.c;
@@ -185,9 +185,11 @@ function fight(w, o) {
   }
   const f = MT.finaleClass[info.cls - 1]; // the same class factor a story finale's spawns get (spawns.js)
   const mul = { hpMul: f, shieldMul: f, dmgMul: f, a: dir };
-  const boss = spawnShip(w, 'flagship', o.fleet, 'E', P.x, P.y, L, { tag: 'boss', mode: 'guard', home, homeR: 300, ...mul });
+  // the boss on its own level ladder and std(L) escorts, as the story finales spawn them (D42; tests/balance.mjs finaleFight)
+  const lad = (MT.finaleBoss || []).find((r) => r[0] === L) || [L, 1, 1, 1];
+  const boss = spawnShip(w, 'flagship', o.fleet, 'E', P.x, P.y, L, { tag: 'boss', mode: 'guard', home, homeR: 300, hpMul: f * lad[2], shieldMul: f * lad[3], dmgMul: f * lad[1], a: dir });
   info.boss = boss.id; info.foes.push(boss.id);
-  for (const s of spawnGroup(w, ['frigate', 'fighter', 'scout'], o.fleet, 'E', P.x - ux * 500, P.y - uy * 500, L, { tag: 'obj', mode: 'patrol', home, homeR: 500, ...mul }, 160)) info.foes.push(s.id);
+  for (const s of spawnGroup(w, buildSquad('std', L, o.fleet), o.fleet, 'E', P.x - ux * 500, P.y - uy * 500, L, { tag: 'obj', mode: 'patrol', home, homeR: 500, ...mul }, 160)) info.foes.push(s.id);
   const ax = P.x + ux * (D - 300), ay = P.y + uy * (D - 300);
   for (const s of spawnGroup(w, ['frigate', 'fighter', 'fighter', 'scout'], o.kit, 'P', ax, ay, Math.min(8, L + 1), { tag: 'ally', mode: 'follow', home: w.player, homeR: 220, hpMul: 1.5, dmgMul: 1.3, a: dir + Math.PI }, 140)) info.allies.push(s.id);
   return info;

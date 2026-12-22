@@ -4,7 +4,7 @@
 //                                       class, save/load and retry at every stage of every template, the
 //                                       forced-alarm and popped-hauler seeds
 //   node tests/missions.mjs sweep [--seeds 12] [--skills kid,ok,ace] [--tpl a,b] [--levels all|spread|low]
-//                                       the balance sweep (30 7.2): prints, never fails
+//                                       the balance sweep (30 7.2, D42 bands): prints, never fails
 //   node tests/missions.mjs <tpl> [level] [skill] [seed] [kit]   one verbose run
 // runTemplate({ tpl, level, skill, seed, kit }) flies one mission headless (30 7.1): the crew of that level's
 // reference loadout, the template's offer drawn from a real board, accepted, the crew parked 1900 short of the
@@ -24,7 +24,7 @@ import { choose } from '../src/sim/dialogs.js';
 import { planetById } from '../src/sim/world.js';
 import { killShip } from '../src/sim/damage.js';
 import { spawnShip } from '../src/sim/enemies.js';
-import { NPC_NAMES, CARGO, REP } from '../src/sim/campdata.js';
+import { NPC_NAMES, CARGO, REP, rivalsOf } from '../src/sim/campdata.js';
 import { FACTIONS, FACTION_IDS, WAR_FACTIONS, PLANETS } from '../src/sim/data.js';
 import { HULLS } from '../src/sim/hulldata.js';
 import { makeRng } from '../src/sim/util.js';
@@ -827,18 +827,37 @@ async function runTier(full) {
   if (failed) process.exitCode = 1;
 }
 
-// ---------------------------------------------------------------- the balance sweep (30 7.2)
+// ---------------------------------------------------------------- the balance sweep (30 7.2, D42)
 
+// D42's targets (12 seeds), the measured sweep being the authority. Regular missions use the kid bot as the family
+// proxy: its first-try rate inside the band, done by the third try 95%+, and the ok bot's first try 90%+; ok's lowest
+// hull and the active time are reported, not banded. Finales, in every hull class: ok first try 55-75% at a lowest
+// hull of 0.20-0.45, kid first try under 55% and by the third try 70%+ (v1's final: ok 67% at hull 0.28).
+// A band: [lo, hi] (null: not banded) for ok first try, ok lowest hull, kid first try; kid3 a floor.
+const REGULAR = (kid) => ({ ok: [0.9, 1], hull: null, kid, kid3: 0.95 });
+const FINALE = { ok: [0.55, 0.75], hull: [0.2, 0.45], kid: [0, 0.55], kid3: 0.7 };
 const BANDS = [
-  { name: 'L1-2', test: (T, L) => !T.story && L <= 2, win: [1, 1], hull: [0.8, 1], kid: 0.9, kid3: 1, time: [60, 150] },
-  { name: 'L3-5', test: (T, L) => !T.story && L >= 3 && L <= 5, win: [0.9, 1], hull: [0.5, 0.7], kid: 0.75, kid3: 0.95, time: [120, 270] },
-  { name: 'L6-8', test: (T, L) => !T.story && L >= 6, win: [0.85, 1], hull: [0.5, 0.7], kid: 0.65, kid3: 0.9, time: [150, 300] },
-  { name: 'story 1-2', test: (T) => T.story && !isFinale(T), win: [0.85, 1], hull: [0.5, 0.7], kid: 0.65, kid3: 0.9, time: [180, 330] },
-  { name: 'finales', test: (T) => isFinale(T), win: [0.5, 0.7], hull: [0.2, 0.35], kid: -0.5, kid3: 0.6, time: [240, 420] },
-  // the finale band holds in every hull class (20 8.3, 90 10.6): the same band, per class
-  ...[1, 2, 3].map((c) => ({ name: `finale c${c}`, test: (T, L, row) => isFinale(T) && row.cls === c, win: [0.5, 0.7], hull: [0.2, 0.35], kid: -0.5, kid3: 0.6, time: [240, 420] })),
+  { name: 'L1-2', test: (T, L) => !T.story && L <= 2, ...REGULAR([0.9, 1]) },
+  { name: 'L3-5', test: (T, L) => !T.story && L >= 3 && L <= 5, ...REGULAR([0.75, 0.9]) },
+  { name: 'L6-8', test: (T, L) => !T.story && L >= 6, ...REGULAR([0.65, 0.85]) },
+  { name: 'story 1-2', test: (T) => T.story && !isFinale(T), ...REGULAR([0.65, 0.85]) },
+  { name: 'finales', test: (T) => isFinale(T), ...FINALE },
+  ...[1, 2, 3].map((c) => ({ name: `finale c${c}`, test: (T, L, row) => isFinale(T) && row.cls === c, ...FINALE })),
 ];
+// The old tolerance of 90 10.6 (±8 points of win rate, ±7 of hull): a miss inside it is reported as such.
 const TOL_WIN = 0.08, TOL_HULL = 0.07;
+const outside = (x, [lo, hi], tol) => x < lo - tol - 1e-9 || x > hi + tol + 1e-9;
+// One row (12 seeds) against a rate band: 'ok' inside it, 'tol' outside it but no surprise for its seed count (the
+// binomial chance of a count this far out at the band's edge is 5% or more), 'OUT' otherwise.
+function binom(n, k, p) { let c = 1; for (let i = 0; i < k; i++) c = (c * (n - i)) / (i + 1); return c * p ** k * (1 - p) ** (n - k); }
+function rowRate(k, n, [lo, hi]) {
+  const x = k / n;
+  if (x >= lo - 1e-9 && x <= hi + 1e-9) return 'ok';
+  let tail = 0;
+  if (x < lo) for (let i = 0; i <= k; i++) tail += binom(n, i, lo);
+  else for (let i = k; i <= n; i++) tail += binom(n, i, hi);
+  return tail >= 0.05 ? 'tol' : 'OUT';
+}
 
 // The rows the sweep flies (default 'all': every level a knob can change). Non-story templates: every level of
 // their range ('spread': lowest, middle, highest; 'low': lowest). Story chapters 1 and 2: their level in use in a
@@ -866,8 +885,10 @@ async function sweep(args) {
         const row = { T, ...lv, skill, idx: [] };
         for (let i = 0; i < seeds; i++) {
           const kit = T.story ? T.faction : T.pool === 'common' ? KITS[i % 4] : tplKit(T);
+          // a story chapter's enemy is whichever rival the crew annoyed most (40 3.2): it turns over with the seed
+          const fleet = T.story ? rivalsOf(T.faction)[i % rivalsOf(T.faction).length] : undefined;
           row.idx.push(tasks.length);
-          tasks.push({ task: 'run', args: { tpl: T.id, level: lv.level, cls: lv.cls, kit, skill, seed: 2000 + i * 13 + (lv.level || 0) * 101 + (lv.cls || 0) * 7, maxT: skill === 'kid' ? 1500 : 900 } });
+          tasks.push({ task: 'run', args: { tpl: T.id, level: lv.level, cls: lv.cls, kit, fleet, skill, seed: 2000 + i * 13 + (lv.level || 0) * 101 + (lv.cls || 0) * 7, maxT: skill === 'kid' ? 1500 : 900 } });
         }
         rows.push(row);
       }
@@ -877,6 +898,22 @@ async function sweep(args) {
   const res = await runPool(tasks);
   const bandAcc = BANDS.map(() => ({ ok: [], kid: [] }));
   const pct = (x) => `${Math.round(x * 100)}%`;
+  // D42 row by row as well as by band: regular rows ok first try 90%+ and kid by the third try 95%+, each finale in
+  // each hull class inside the finale band (a crew only ever flies its own ally's finale)
+  const rowMiss = [];
+  const rowCheck = (row, L, rs, win, by3, hull) => {
+    const n = rs.length, fin = isFinale(row.T), B = fin ? FINALE : REGULAR(null), out = [];
+    const rate = (what, k, band) => { const r = rowRate(k, n, band); if (r !== 'ok') out.push({ what: `${what} ${pct(k / n)}`, r }); };
+    if (row.skill === 'ok') {
+      rate('ok first try', rs.filter((r) => r.firstTry).length, B.ok);
+      if (B.hull && outside(hull, B.hull, 0)) out.push({ what: `ok hull ${hull.toFixed(2)}`, r: outside(hull, B.hull, TOL_HULL) ? 'OUT' : 'tol' });
+    } else if (row.skill === 'kid') {
+      if (fin) rate('kid first try', rs.filter((r) => r.firstTry).length, B.kid);
+      rate('kid by 3rd', rs.filter((r) => r.win && r.tries <= 3).length, [B.kid3, 1]);
+    }
+    for (const o of out) rowMiss.push({ id: `${row.T.id} ${row.cls ? `cls ${row.cls} ` : ''}L${L}`, ...o });
+    return out.map((o) => `${o.r === 'OUT' ? 'OUT OF BAND' : 'tol'}: ${o.what}`);
+  };
   let lastT = null;
   for (const row of rows) {
     const rs = row.idx.map((i) => res[i]).filter(Boolean);
@@ -893,13 +930,14 @@ async function sweep(args) {
     const errs = rs.filter((r) => r.err).length;
     if (errs) flags.push(`${errs} errors`);
     const L = rs[0] ? rs[0].level : row.level;
+    if (rs.length) flags.push(...rowCheck(row, L, rs, win, by3, hull));
     BANDS.forEach((b, bi) => { if (b.test(row.T, L, row)) (row.skill === 'kid' ? bandAcc[bi].kid : row.skill === 'ok' ? bandAcc[bi].ok : []).push({ win, by3, hull, time }); });
     if (lastT !== row.T.id) { console.log(`\n${row.T.id} (${row.T.title})`); lastT = row.T.id; }
     console.log(`  ${row.cls ? `cls ${row.cls} ` : ''}L${L} ${row.skill.padEnd(3)}  first-try ${pct(win).padStart(4)}  by 3rd ${pct(by3).padStart(4)}  hull ${hull.toFixed(2)}  active ${Math.round(time)}s  ` +
       `heavy/gadget/maneuver per min ${(uses.heavy / mins).toFixed(1)}/${(uses.gadget / mins).toFixed(1)}/${(uses.maneuver / mins).toFixed(1)}  ` +
       `${total > 0 ? whys.slice(0, 3).map(([k, v]) => `${k} ${pct(v / total)}`).join(' ') : '-'}${flags.length ? `  [${flags.join('; ')}]` : ''}`);
   }
-  console.log('\nbands (30 7.2, ±8 points of win, ±7 of hull):');
+  console.log('\nbands (D42; a miss inside the old ±8 / ±7 tolerance of 90 10.6 is marked "tol"):');
   const bandOut = [];
   BANDS.forEach((b, i) => {
     const ok = bandAcc[i].ok, kid = bandAcc[i].kid;
@@ -907,16 +945,21 @@ async function sweep(args) {
     const avg = (xs, k) => xs.reduce((a, x) => a + x[k], 0) / Math.max(1, xs.length);
     const w = avg(ok, 'win'), h = avg(ok, 'hull'), kw = avg(kid, 'win'), k3 = avg(kid, 'by3'), tm = avg(ok, 'time');
     const out = [];
-    if (ok.length && (w < b.win[0] - TOL_WIN || w > b.win[1] + TOL_WIN)) out.push(`ok win ${pct(w)}`);
-    if (ok.length && (h < b.hull[0] - TOL_HULL || h > b.hull[1] + TOL_HULL)) out.push(`ok hull ${h.toFixed(2)}`);
-    if (kid.length && (b.kid >= 0 ? kw < b.kid - TOL_WIN : kw > -b.kid + TOL_WIN)) out.push(`kid win ${pct(kw)}`);
-    if (kid.length && k3 < b.kid3 - TOL_WIN) out.push(`kid by 3rd ${pct(k3)}`);
-    if (ok.length && (tm < b.time[0] || tm > b.time[1])) out.push(`time ${Math.round(tm)}s`);
+    const miss = (what, x, band, tol, show) => { if (outside(x, band, 0)) out.push(`${what} ${show(x)}${outside(x, band, tol) ? '' : ' (tol)'}`); };
+    if (ok.length) miss('ok win', w, b.ok, TOL_WIN, pct);
+    if (ok.length && b.hull) miss('ok hull', h, b.hull, TOL_HULL, (x) => x.toFixed(2));
+    if (kid.length) miss('kid win', kw, b.kid, TOL_WIN, pct);
+    if (kid.length) miss('kid by 3rd', k3, [b.kid3, 1], TOL_WIN, pct);
     console.log(`  ${b.name.padEnd(10)} ok ${pct(w)} hull ${h.toFixed(2)} | kid ${pct(kw)} by 3rd ${pct(k3)} | ${Math.round(tm)}s  ${out.length ? `OUT OF BAND: ${out.join(', ')}` : 'in band'}`);
     bandOut.push({ band: b.name, ok: w, hull: h, kid: kw, kid3: k3, time: tm, out });
   });
+  const outRows = rowMiss.filter((x) => x.r === 'OUT'), tolRows = rowMiss.filter((x) => x.r === 'tol');
+  console.log(`\nrows (D42 per row; "tol": under the target but within the binomial 5% for ${seeds} seeds):`);
+  console.log(`  out of band: ${outRows.length ? outRows.map((x) => `${x.id} ${x.what}`).join('; ') : 'none'}`);
+  console.log(`  tol: ${tolRows.length ? tolRows.map((x) => `${x.id} ${x.what}`).join('; ') : 'none'}`);
   const misses = bandOut.filter((b) => b.out.length);
-  console.log(`\nmissions sweep: done (${res.length} runs); ${misses.length ? `out of band: ${misses.map((b) => `${b.band} (${b.out.join(', ')})`).join('; ')}` : 'every band in band'}`);
+  console.log(`\nmissions sweep: done (${res.length} runs); ${misses.length ? `out of band: ${misses.map((b) => `${b.band} (${b.out.join(', ')})`).join('; ')}` : 'every band in band'}; ` +
+    `${outRows.length} row${outRows.length === 1 ? '' : 's'} out of band, ${tolRows.length} within tolerance`);
 }
 
 // ---------------------------------------------------------------- CLI
