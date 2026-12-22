@@ -1,0 +1,219 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Galaxia Crew: world art preview</title>
+<link rel="icon" href="data:,">
+<style>
+  html, body { margin: 0; height: 100%; background: #060818; overflow: hidden; font: 13px system-ui, sans-serif; color: #cfe0ff; }
+  canvas { display: block; width: 100vw; height: 100vh; }
+  #label { position: fixed; left: 10px; top: 8px; pointer-events: none; text-shadow: 0 1px 2px #000; white-space: pre; }
+  .tag { position: fixed; transform: translate(-50%, 0); pointer-events: none; font-weight: 700; text-shadow: 0 1px 3px #000; white-space: nowrap; }
+  #help { position: fixed; right: 10px; bottom: 8px; opacity: 0.6; text-align: right; white-space: pre; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="label"></div>
+<div id="help"></div>
+<script type="module">
+// Preview of the world art: sky (sky.js), planets, sun, asteroids and belt (bodies.js) on light.js.
+// URL parameters
+//   view=system | sun | belt | harbour | rock:<i|ice|gold|rust|crystal> | sheet | <planet id> (whiskeron, vulpina, hopperion,
+//        bambu, grizzelda, quillhaven, scallywag)
+//   ppu=1.0          gameplay zoom for close-ups (0.5 floor, 1.0 cruise, 1.6 closest)
+//   t=0              sim time in seconds (orbit positions); anim=1 lets it run
+//   mood=NEUTRAL     HOSTILE | WARY | NEUTRAL | FRIENDLY | ALLIED for every planet (or mood=whiskeron:HOSTILE,bambu:ALLIED)
+//   ally=plush&home=hopperion&crown=1   allied and home-port dressing
+//   ship=1           a stand-in crew ship near the focus (planets look at it); ship=heat puts it in the sun's heat zone
+//   speed=300        the stand-in ship's speed (speed motes show above 120)
+//   flare=warn|go    the sun's flare warning or the flare itself
+//   warm=3           seconds of effects clock run before the first frame (repeatable screenshots)
+//   cam=orbit&az=0.6 an orbit camera (also exercises the sky dome toward the horizon)
+//   labels=0         hide the planet name tags; hud=0 hides the text
+import * as THREE from '../vendor/three.module.min.js';
+import { SHARED, CLEAR, tick, setView } from '../src/render/light.js';
+import { SkyLayer } from '../src/render/sky.js';
+import { BodyLayer } from '../src/render/bodies.js';
+import { PLANETS, SUN, BELT, PLANET_G, PLANET_SPEED, SOI_MULT } from '../src/sim/data.js';
+
+const q = new URLSearchParams(location.search);
+const view = q.get('view') || 'sheet';
+const ppu = Number(q.get('ppu') || 1.0);
+const anim = q.get('anim') === '1';
+const hudOn = q.get('hud') !== '0';
+const labelsOn = q.get('labels') !== '0' && view === 'system';
+
+// ---------------------------------------------------------------- a fake world with v1's body shapes
+function mulberry(seed) { let a = seed >>> 0; return () => { a = (a + 0x6d2b79f5) >>> 0; let t = a; t = Math.imul(t ^ (t >>> 15), t | 1); t ^= t + Math.imul(t ^ (t >>> 7), t | 61); return ((t ^ (t >>> 14)) >>> 0) / 4294967296; }; }
+const w = { t: Number(q.get('t') || 0), planets: [], asteroids: [], props: [], bodies: [], player: null, nearPlanet: null };
+w.sun = { id: 'sun', kind: 'sun', name: 'The Sun', x: 0, y: 0, radius: SUN.radius, mu: SUN.mu, soi: Infinity };
+for (const p of PLANETS) w.planets.push({ ...p, kind: 'planet', mu: PLANET_G * p.radius * p.radius, soi: p.radius * SOI_MULT, w: PLANET_SPEED / p.orbitR, x: 0, y: 0 });
+const rockP = w.planets.find((p) => p.id === 'scallywag');
+{
+  const r = mulberry(1);
+  for (let i = 0; i < BELT.count; i++) {
+    const orbitR = BELT.inner + r() * (BELT.outer - BELT.inner);
+    const ang0 = rockP.ang0 + 0.2 + ((i + r() * 0.6) / BELT.count) * (Math.PI * 2 - 0.4);
+    w.asteroids.push({ id: 'a' + i, orbitR, ang0, w: rockP.w, radius: 28 + r() * 47, x: 0, y: 0, seed: Math.floor(r() * 9999) });
+  }
+}
+function place() {
+  for (const b of [...w.planets, ...w.asteroids]) { const a = b.ang0 + b.w * w.t; b.x = Math.cos(a) * b.orbitR; b.y = Math.sin(a) * b.orbitR; }
+}
+place();
+
+// ---------------------------------------------------------------- renderer, scene, the game's camera pose
+const canvas = document.getElementById('c');
+const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, powerPreference: 'high-performance' });
+renderer.outputColorSpace = THREE.SRGBColorSpace; renderer.toneMapping = THREE.NoToneMapping;
+renderer.setClearColor(CLEAR); renderer.autoClear = false;
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(46, 16 / 9, 20, view === 'system' ? 120000 : 40000);
+const sky = new SkyLayer(scene);
+const bodies = new BodyLayer(scene);
+bodies.build(w);
+
+// moods and allegiance
+const moodQ = q.get('mood');
+if (moodQ) for (const part of moodQ.split(',')) {
+  const [a, b] = part.includes(':') ? part.split(':') : [null, part];
+  for (const p of w.planets) if (!a || a === p.id) bodies.setPlanetMood(p.id, b.toUpperCase());
+}
+if (q.get('ally')) bodies.setAllegiance(q.get('ally'), q.get('home') || null, q.get('crown') === '1');
+
+// the focus for this view
+function focusFor(id) {
+  if (id === 'sun') return { x: 0, y: 0 };
+  if (id === 'belt') { const a = rockP.ang0 + rockP.w * w.t + 0.45; return { x: Math.cos(a) * 7000, y: Math.sin(a) * 7000 }; }
+  if (id === 'harbour') { const a = rockP.ang0 + rockP.w * w.t + 0.2; return { x: Math.cos(a) * 7000, y: Math.sin(a) * 7000 }; }
+  if (id.startsWith('rock:')) {
+    // rock:<i> or rock:ice / rock:gold / rock:rust / rock:crystal (the first of that kind)
+    const k = id.slice(5), kinds = { rust: [9, 12], ice: [12, 14], gold: [14, 15], crystal: [15, 16] };
+    const a = kinds[k] ? w.asteroids.find((r) => r.seed % 16 >= kinds[k][0] && r.seed % 16 < kinds[k][1]) : w.asteroids[Number(k) || 0];
+    return a ? { x: a.x, y: a.y } : { x: 7000, y: 0 };
+  }
+  const p = w.planets.find((pp) => pp.id === id);
+  return p ? { x: p.x, y: p.y } : { x: 0, y: 0 };
+}
+
+// a stand-in crew ship: a little dart so there is something for the planets to look at and for scale (Tri-Cannon size)
+const shipQ = q.get('ship');
+let ship = null;
+if (shipQ) {
+  const g = new THREE.ConeGeometry(14, 52, 4).rotateZ(-Math.PI / 2);
+  ship = new THREE.Mesh(g, new THREE.MeshBasicMaterial({ color: '#ffd34d' }));
+  scene.add(ship);
+  w.player = { x: 0, y: 0, vx: 0, vy: 0, alive: true, afterT: 0, ramT: 0 };
+}
+function placeShip(f, time) {
+  if (!ship) return;
+  const sp = Number(q.get('speed') || 0);
+  if (shipQ === 'heat') { w.player.x = 560; w.player.y = 260; }
+  else { const a = time * 0.4; w.player.x = f.x + 330 + Math.cos(a) * 60; w.player.y = f.y + 160 + Math.sin(a) * 40; }
+  w.player.vx = sp; w.player.vy = 0;
+  ship.position.set(w.player.x, 0, w.player.y);
+}
+
+// ---------------------------------------------------------------- the camera rig (70 3.0 pose)
+function pose(cam3, fx, fy, h, W, H, k) {
+  cam3.aspect = W / H; cam3.updateProjectionMatrix();
+  if (q.get('cam') === 'orbit') {
+    const az = Number(q.get('az') || 0.6), d = h * 1.3;
+    cam3.position.set(fx + Math.cos(az) * d, d * 0.35, fy + Math.sin(az) * d);
+    cam3.lookAt(fx, 0, fy);
+  } else {
+    cam3.position.set(fx, h, fy + 0.62 * h);
+    cam3.lookAt(fx, 0, fy);
+    cam3.setViewOffset(W, H, 0, 49 * k, W, H);
+  }
+  cam3.updateMatrixWorld();
+}
+
+const tags = [];
+if (labelsOn) for (const p of [...w.planets, { id: 'sun', name: 'The Sun', x: 0, y: 0, radius: SUN.radius }]) {
+  const d = document.createElement('div'); d.className = 'tag'; d.textContent = p.name; document.body.appendChild(d); tags.push({ p, d });
+}
+const help = document.getElementById('help');
+if (hudOn) help.textContent = 'views: ?view=sheet | system | sun | belt | whiskeron | vulpina | hopperion | bambu | grizzelda | quillhaven | scallywag\n&ppu=0.5..1.6  &mood=FRIENDLY  &ally=plush&home=hopperion  &ship=1  &flare=warn';
+
+// ---------------------------------------------------------------- frame
+const SHEET = ['sun', 'whiskeron', 'hopperion', 'grizzelda', 'scallywag', 'vulpina', 'bambu', 'quillhaven'];
+const _p = new THREE.Vector3();
+let last = performance.now(), fxTime = 0, stats = { draws: 0, tris: 0, calls: 0 };
+const camObj = { focus: { x: 0, y: 0 }, h: 720, aspect: 16 / 9 };
+
+function frame(dt) {
+  const W = innerWidth, H = innerHeight, k = H / 720;
+  renderer.setPixelRatio(Math.min(2, devicePixelRatio)); renderer.setSize(W, H, false);
+  if (anim) { w.t += dt; place(); }
+  tick(dt); fxTime += dt;
+  renderer.setScissorTest(false); renderer.clear();
+  renderer.info.autoReset = false; renderer.info.reset();
+  if (view === 'sheet') {
+    // a contact sheet: the sun and every planet at gameplay zoom, one tile each
+    const cols = 4, rows = 2, tw = Math.floor(W / cols), th = Math.floor(H / rows);
+    SHEET.forEach((id, i) => {
+      const f = focusFor(id), R = id === 'sun' ? SUN.radius * 1.5 : w.planets.find((p) => p.id === id).radius;
+      const h = R * 4.2;
+      camObj.focus.x = f.x; camObj.focus.y = f.y; camObj.h = h; camObj.aspect = tw / th;
+      placeShip(f, fxTime);
+      sky.sync(w, 0, i ? 0 : dt, camObj);
+      bodies.sync(w, 0, i ? 0 : dt, camObj);
+      pose(camera, f.x, f.y, h, tw, th, th / 720);
+      camera.clearViewOffset();
+      setView(camera, renderer, (th / h) * 0.9989);
+      const x = (i % cols) * tw, y = H - (Math.floor(i / cols) + 1) * th;
+      renderer.setViewport(x, y, tw, th); renderer.setScissor(x, y, tw, th); renderer.setScissorTest(true);
+      renderer.render(scene, camera);
+    });
+  } else {
+    const f = view === 'system' ? { x: 0, y: 0 } : focusFor(view);
+    const h = view === 'system' ? 26000 : 720 / ppu;
+    camObj.focus.x = f.x; camObj.focus.y = f.y; camObj.h = h; camObj.aspect = W / H;
+    placeShip(f, fxTime);
+    if (ship) ship.scale.setScalar(view === 'system' ? 20 : 1);
+    sky.sync(w, dt, dt, camObj);
+    bodies.sync(w, dt, dt, view === 'system' ? null : camObj);
+    pose(camera, f.x, f.y, h, W, H, k);
+    setView(camera, renderer, ppu * k);
+    renderer.setViewport(0, 0, W, H);
+    renderer.render(scene, camera);
+    for (const { p, d } of tags) {
+      _p.set(p.x, 0, p.y + p.radius * 1.4).project(camera);
+      d.style.left = ((_p.x * 0.5 + 0.5) * W) + 'px'; d.style.top = ((-_p.y * 0.5 + 0.5) * H) + 'px';
+    }
+  }
+  stats.calls = renderer.info.render.calls; stats.tris = renderer.info.render.triangles;
+  const bs = bodies.stats(); stats.draws = bs.draws;
+  if (hudOn) document.getElementById('label').textContent = `view ${view}  ppu ${view === 'sheet' || view === 'system' ? '-' : ppu}  t ${w.t.toFixed(0)} s\n` +
+    `frame: ${stats.calls} draw calls, ${(stats.tris / 1000).toFixed(1)}k tris   (bodies on: ${bs.draws} draws, ${(bs.tris / 1000).toFixed(1)}k tris)`;
+}
+
+// warm the effects clock so screenshots catch everything mid-life
+const warm = Number(q.get('warm') || 3);
+for (let s = 0; s < warm; s += 1 / 30) {
+  tick(1 / 30); fxTime += 1 / 30;
+  const f = focusFor(view === 'sheet' || view === 'system' ? 'hopperion' : view);
+  camObj.focus.x = f.x; camObj.focus.y = f.y; camObj.h = 720 / ppu;
+  placeShip(f, fxTime);
+  if (view === 'sheet') { for (const id of SHEET) { const ff = focusFor(id); camObj.focus.x = ff.x; camObj.focus.y = ff.y; bodies.sync(w, 0, 1 / 30 / SHEET.length, camObj); } }
+  else bodies.sync(w, 1 / 30, 1 / 30, view === 'system' ? null : camObj);
+}
+// after the warm-up, so the first frame catches the 3 s warning (the swell and the O mouth) mid-way
+if (q.get('flare') === 'warn') { bodies.event({ type: 'flareWarn', secs: 3 }); for (let s = 0; s < 1.5; s += 1 / 30) { tick(1 / 30); bodies.sync(w, 1 / 30, 1 / 30, view === 'system' || view === 'sheet' ? null : camObj); } }
+if (q.get('flare') === 'go') bodies.event({ type: 'flare' });
+if (q.get('hail')) bodies.event({ type: 'dock', planet: q.get('hail'), home: q.get('home') === q.get('hail') });
+
+function loop() {
+  const now = performance.now(), dt = Math.max(0, Math.min(0.05, (now - last) / 1000)); last = now;
+  frame(dt);
+  requestAnimationFrame(loop);
+}
+last = performance.now();
+frame(1 / 60);
+requestAnimationFrame(loop);
+window.__world = { ready: true, stats: () => ({ ...stats, shared: { inkPx: SHARED.uInkPx.value, pxWorld: SHARED.uPxWorld.value, bufH: SHARED.uBufH.value } }), bodies, sky, w };
+</script>
+</body>
+</html>

@@ -1,0 +1,458 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<link rel="icon" href="data:,">
+<title>Galaxia Crew · HUD frame and overlays</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #05061a; overflow: hidden; }
+  canvas { position: fixed; inset: 0; width: 100vw; height: 100vh; display: block; }
+  #hud { pointer-events: none; background: radial-gradient(ellipse at center, rgba(5,6,26,0) 55%, rgba(5,6,26,0.28) 100%); }
+</style>
+</head>
+<body>
+<canvas id="bg"></canvas>
+<canvas id="hud"></canvas>
+<script type="module">
+// Preview of the HUD frame (src/render/hudframe.js) and the world overlays (src/render/overlays.js) with fake world
+// state, a fake 2D backdrop and the real one-camera projection (70 3.0: fov 46, pose (fx, h, fy + 0.62 h), the 49u
+// view offset). Parameters:
+//   scene=fight|escort|stealth|calm|done|stage|dead   players=1|2|3   ppu=0.5..1.6   hints=0   freeze=<seconds> (fixed clock)
+//   fx=1 (route screenfx.js through the HUD)   selftest=1 (random states through a second Hud, see window.__selftest)
+// window.__hud is the Hud; window.__check() reports reserved-rectangle overlaps (70 11.4) and other sanity checks.
+import * as THREE from '../vendor/three.module.min.js';
+import { Hud } from '../src/render/hudframe.js';
+import { PLANETS, FACTIONS } from '../src/sim/data.js';
+import { partsOf } from '../src/sim/hulldata.js';
+
+const P = new URLSearchParams(location.search);
+const SCENE = P.get('scene') || 'fight';
+const PLAYERS = Math.max(1, Math.min(3, +(P.get('players') || 3)));
+const FREEZE = P.has('freeze') ? +P.get('freeze') : null;
+
+// ------------------------------------------------------------ fake world
+
+let nextId = 1;
+const planets = PLANETS.map((p) => ({ ...p, kind: 'planet', x: Math.cos(p.ang0) * p.orbitR, y: Math.sin(p.ang0) * p.orbitR }));
+const byName = (id) => planets.find((p) => p.id === id);
+const STATIONS = ['helm', 'engine', 'reactor', 'guns', 'heavy'];
+
+function ship(o) {
+  const model = o.model || 'tricannon', radius = o.radius || 26;
+  let st = [];
+  try { st = partsOf(model, radius).stations.map((q) => ({ id: q.id, lx: q.lx, ly: q.ly, integ: 100, offline: false })); } catch { st = STATIONS.map((id, i) => ({ id, lx: 10 - i * 6, ly: 0, integ: 100, offline: false })); }
+  const shCap = o.shCap ?? 120, share = o.focus === 'fore' ? 0.8 : o.focus === 'aft' ? 0.2 : 0.5;
+  const s = {
+    id: nextId++, type: o.type || 'fighter', model, hullId: model, cls: o.cls || 1, K: o.K || 1, faction: o.faction || null,
+    team: o.team || 'E', name: o.name || '', tag: o.tag || null, tags: o.tag ? [o.tag] : [], alive: true, gone: false,
+    isPlayer: !!o.isPlayer, boss: !!o.boss, x: o.x, y: o.y, vx: o.vx || 0, vy: o.vy || 0, a: o.a || 0, radius,
+    hp: o.hp ?? 100, maxHp: o.maxHp ?? 100, armor: o.armor ?? 0.05, shCapBase: shCap, shCap, focus: o.focus || 'even', foreShare: share,
+    capFore: shCap * share, capAft: shCap * (1 - share), shFore: o.shFore ?? shCap * share, shAft: o.shAft ?? shCap * (1 - share),
+    oneArc: !!o.oneArc, barrier: !!o.barrier, immovable: !!o.immovable, stations: st, lastHitT: -9,
+    tech: o.tech || { gun: { id: 'plasma', mk: 1 }, heavy: null, defense: null, drive: null },
+    power: o.power || { guns: 2, engines: 2, shields: 1, radar: 1 }, pips: o.pips || 6, bonusPips: 0, radarBonus: o.radarBonus || 0,
+    ctl: { heading: o.heading ?? null, sub: o.sub ?? null }, rawAim: o.rawAim ?? o.a ?? 0, livery: o.livery || 'adv', perk: o.perk || null,
+    burnT: o.burnT || 0, bubN: o.bubStage || 0, bubT: o.bubStage ? 2 : 0, bubStage: o.bubStage || 0, stunT: o.stunT || 0, jamT: o.jamT || 0,
+    tele: o.tele || null, energy: o.energy ?? 72, warp: o.warp ?? 64, eng: { row: 'shields', pick: 'auto' },
+    gun: { cd: 0, rr: 0, heat: 0, on: false }, heavy: { cd: 3.2, cdMax: 8, live: [] },
+    gadget: { charge: 6, cooldown: 14, charges: 1, activeT: 0, activeMax: 0 }, maneuver: { charge: 12, cooldown: 12, charges: 1, activeT: 0, activeMax: 0 },
+    sunWarn: false, edgeWarn: false, disabled: false, hull: { pips: o.pips || 6, cls: o.cls || 1 },
+  };
+  return s;
+}
+
+function makeWorld() {
+  const c = {
+    v: 2, origin: 'adventurers', gold: 245, rations: 7, cells: 2, ordnance: 5, rep: { men: 12, plush: 46, fantasy: 18, pirates: -30 },
+    ally: null, homePort: null, hull: 'men2', perk: { wingName: 'Sir Biscuit' },
+  };
+  const w = { t: 100, c, planets, asteroids: [], ships: [], byId: new Map(), sun: { id: 'sun', kind: 'sun', x: 0, y: 0, radius: 420 },
+    lock: null, lockPoint: null, nearPlanet: null, hostilesNear: false, kegs: [], rockets: [], props: [], events: [] };
+  for (let i = 0; i < 60; i++) { const a = i * 2.39996, r = 6500 + (i * 137) % 1000; w.asteroids.push({ id: 900 + i, x: Math.cos(a) * r, y: Math.sin(a) * r, radius: 30 }); }
+  const add = (s) => { w.ships.push(s); w.byId.set(s.id, s); return s; };
+  w.add = add;
+  return w;
+}
+
+const w = makeWorld();
+let hint = null, view = null;
+const base = byName('hopperion');
+
+function viewFor(ally) {
+  const tiers = ['HOSTILE', 'WARY', 'NEUTRAL', 'FRIENDLY', 'ALLIED'];
+  const tierOf = (r) => (r <= -25 ? 0 : r < 0 ? 1 : r < 30 ? 2 : r < 60 || !ally ? 3 : 4);
+  return {
+    banner: ally ? 'HONORARY PLUSHIES' : 'FREE AGENTS', ally, homePort: ally ? 'hopperion' : null, crown: false,
+    chips: ['men', 'plush', 'fantasy', 'pirates'].map((f) => {
+      const rep = w.c.rep[f], ti = f === ally ? 4 : tierOf(rep);
+      return { faction: f, short: FACTIONS[f].short, tier: tiers[ti], tierIndex: ti, rep, bar: (rep + 100) / 200,
+        cap: ally && f !== ally ? (45 + 100) / 200 : null, locked: !!ally && f !== ally, role: f === ally ? 'ally' : ally && f === 'men' ? 'enemy' : ally && f === 'fantasy' ? 'rival' : null,
+        pledgeReady: !ally && f === 'plush' };
+    }),
+    planets: Object.fromEntries(planets.map((p) => [p.id, { label: `${FACTIONS[p.faction].short} · ${p.faction === ally ? 'ALLIED' : tiers[tierOf(w.c.rep[p.faction])]}${p.id === 'hopperion' && ally ? ' · HOME' : ''}${ally && p.faction === 'men' ? ' · RIVAL' : ''}`, tier: 'NEUTRAL', home: !!ally && p.id === 'hopperion', role: p.faction === ally ? 'ally' : null }])),
+    boosts: ally ? [{ id: 'stuffing', on: true }, { id: 'glitter', on: true }, { id: 'insured', on: false }] : [],
+  };
+}
+
+function fightScene() {
+  const ox = base.x + 900, oy = base.y - 400;
+  const me = w.add(ship({ isPlayer: true, type: 'player', model: 'men2', cls: 2, K: 2, radius: 36, team: 'P', x: ox, y: oy, a: -0.35, vx: 210, vy: -60,
+    hp: 186, maxHp: 240, armor: 0.2, shCap: 216, focus: 'fore', shFore: 150, shAft: 0, heading: -0.55, rawAim: -0.2, livery: 'plush', faction: 'plush',
+    tech: { gun: { id: 'disint', mk: 2 }, heavy: { id: 'swarm', mk: 1 }, defense: { id: 'aegis', mk: 1 }, drive: { id: 'ram', mk: 2 } },
+    power: { guns: 3, engines: 2, shields: 1, radar: 1 }, pips: 7, radarBonus: 1, perk: 'computer', burnT: 3, sub: 'engine' }));
+  me.capAft = 216 * 0.2;
+  w.player = me;
+  const t1 = w.add(ship({ type: 'frigate', model: 'pirates2', cls: 2, K: 2, radius: 36, faction: 'pirates', name: 'Captain Grumblebeard', x: ox + 470, y: oy - 170, a: 2.7, hp: 120, maxHp: 170, shCap: 110, focus: 'fore', shFore: 70, shAft: 10, boss: false }));
+  t1.stations[1].offline = true; t1.stations[1].integ = 0; t1.stations[3].integ = 45; t1.lastHitT = 99.8;
+  w.lock = t1; w.lockPoint = { x: t1.x, y: t1.y };
+  const f2 = w.add(ship({ type: 'fighter', model: 'fighter_pirates', radius: 20, faction: 'pirates', name: 'Raider', x: ox + 260, y: oy + 210, a: 3.6, hp: 40, maxHp: 60, shCap: 40, tele: { kind: 'ram', t: 0.2, dur: 0.8 } }));
+  w.add(ship({ type: 'scout', model: 'scout_pirates', radius: 16, faction: 'pirates', name: 'Sneaky', x: ox - 380, y: oy - 120, a: 0.2, hp: 22, maxHp: 30, shCap: 20, shFore: 0, shAft: 0 }));
+  w.add(ship({ type: 'turret', model: 'turret', radius: 22, faction: 'pirates', name: 'Gun Tower', x: ox + 620, y: oy + 250, a: 3, hp: 80, maxHp: 90, shCap: 60, oneArc: true, immovable: true }));
+  const boss = w.add(ship({ type: 'flagship', model: 'pirates3', cls: 3, K: 4, radius: 58, faction: 'pirates', name: 'The Big Grumble', boss: true, x: ox + 2600, y: oy - 1200, a: 2.6, hp: 900, maxHp: 1000, shCap: 400 }));
+  w.add(ship({ type: 'fighter', model: 'fighter_pirates', radius: 20, faction: 'pirates', x: ox - 1500, y: oy + 600, a: 0 }));
+  w.add(ship({ type: 'fighter', model: 'fighter_plush', radius: 20, faction: 'plush', team: 'P', tag: 'patrol', name: 'Fuzzbutt', x: ox - 260, y: oy + 220, a: -0.4, hp: 50, maxHp: 60, shCap: 40 }));
+  w.rockets.push({ x: ox + 900, y: oy + 200, team: 'E' }, { x: ox + 950, y: oy + 260, team: 'E' });
+  hint = {
+    title: 'Wanted: Grumblebeard', stage: 2, stages: 3, state: 'active', verb: 'DESTROY', text: 'Pop Grumblebeard and his pals',
+    bonus: { text: 'No hull under half', gold: 40, state: 'open' }, count: { have: 2, need: 5, label: 'popped' },
+    timer: { left: 41.6, kind: 'pressure', label: 'THE LAW ARRIVES' }, prog: 0.4, point: { x: t1.x, y: t1.y }, radius: 400, hold: false,
+    targets: [t1.id, f2.id, boss.id], objN: 2, marks: [], spare: [], look: [], part: 'engine', holdFire: false, protect: [], avoid: [],
+    power: [['guns', 3]], focus: 'fore', noise: null, susp: 0, advice: { helm: 'Get us in range', weapons: 'Brackets = targets', eng: 'Power to GUNS' },
+    markers: [{ kind: 'mine', x: ox - 200, y: oy - 330, r: 110 }], shine: ['weapons'],
+  };
+  view = viewFor(null);
+  return [
+    [0.05, { type: 'msg', text: 'Raiders ahead! Grumblebeard wants your lunch money.', tone: 'quest', role: 'all' }],
+    [0.1, { type: 'msg', text: "WE'RE ON FIRE! Engineer, hold REPAIR to put it out!", tone: 'warn', role: 'eng', verb: 'repair' }],
+    [0.12, { type: 'msg', text: 'Maneuver still charging. More ENGINES power speeds it up.', tone: 'info', role: 'helm' }],
+    [0.15, { type: 'tip', key: 'perk:computer', role: 'weapons', text: 'Press {sub} to pick a part. ENGINE makes them slow!' }],
+    [0.2, { type: 'msg', text: 'Ship sighted! Squeeze {fire} to say hello.', tone: 'info', role: 'all' }],
+    [0.25, { type: 'rep', faction: 'plush', delta: 5 }],
+  ];
+}
+
+function escortScene() {
+  const ox = base.x - 1400, oy = base.y + 900;
+  const me = w.add(ship({ isPlayer: true, type: 'player', model: 'tricannon', radius: 26, team: 'P', x: ox, y: oy, a: 0.4, vx: 120, vy: 60, hp: 62, maxHp: 110, shCap: 60, focus: 'even', shFore: 22, shAft: 30, heading: 0.5, rawAim: 0.9, bubStage: 2, stunT: 0.6, tech: { gun: { id: 'plasma', mk: 1 }, heavy: null, defense: null, drive: null } }));
+  w.player = me;
+  const c1 = w.add(ship({ type: 'freighter', model: 'freighter_plush', radius: 30, faction: 'plush', team: 'P', name: 'Biscuit', x: ox + 240, y: oy - 120, a: 0.3, hp: 140, maxHp: 200, shCap: 40 }));
+  const c2 = w.add(ship({ type: 'freighter', model: 'freighter_plush', radius: 30, faction: 'plush', team: 'P', name: 'Noodle', x: ox + 3400, y: oy + 300, a: 0.3, hp: 90, maxHp: 200, shCap: 40 }));
+  c2.lastHitT = 99.9;
+  w.add(ship({ type: 'fighter', model: 'fighter_pirates', radius: 20, faction: 'pirates', x: ox - 600, y: oy + 380, a: 0.3 }));
+  w.add(ship({ type: 'fighter', model: 'fighter_pirates', radius: 20, faction: 'pirates', x: ox - 680, y: oy + 300, a: 0.3 }));
+  hint = {
+    title: 'Convoy Duty', stage: 1, stages: 1, state: 'active', verb: 'ESCORT', text: 'Walk the convoy to the jump point',
+    bonus: { text: 'Both freighters make the jump', gold: 30, state: 'won' }, count: { have: 2, need: 1, label: 'safe' }, timer: null, prog: 0.55,
+    point: { x: ox + 4000, y: oy - 2600 }, radius: 350, targets: [], objN: 0, marks: [], spare: [], look: [], part: null, holdFire: false,
+    protect: [c1.id, c2.id], avoid: [], power: [], focus: 'fore', noise: null, susp: 0, advice: { helm: 'Stay by the convoy', weapons: 'Shoot what chases them', eng: 'Power to GUNS' },
+    markers: [
+      { kind: 'jump', x: ox + 4000, y: oy - 2600, r: 300 },
+      { kind: 'ring', x: ox - 120, y: oy - 380, r: 150, label: 'SCANNING', prog: 0.62 },
+      { kind: 'gate', x: ox + 420, y: oy + 330, r: 90, n: 2, state: 'next' },
+      { kind: 'gate', x: ox + 760, y: oy + 520, r: 90, n: 3, state: 'todo' },
+      { kind: 'gate', x: ox - 330, y: oy + 160, r: 90, n: 1, state: 'done' },
+      { kind: 'pickup', x: ox - 420, y: oy - 60, r: 30, label: 'POD' },
+      { kind: 'pickup', x: ox - 2400, y: oy + 1400, r: 30, label: 'CRATE' },
+      { kind: 'drop', x: ox + 520, y: oy - 300, r: 110 },
+      { kind: 'incoming', x: ox - 1500, y: oy - 1700, secs: 5 },
+    ], shine: ['weapons'],
+  };
+  view = viewFor('plush');
+  w.c.ally = 'plush';
+  return [
+    [0.05, { type: 'msg', text: 'More of them, behind us! Why is it always behind us?', tone: 'quest', role: 'all' }],
+    [0.1, { type: 'msg', text: 'BUBBLED! Helm, use your maneuver to pop free!', tone: 'warn', role: 'helm', verb: 'maneuver' }],
+    [0.2, { type: 'msg', text: 'STUNNED!', tone: 'warn', role: 'all' }],
+    [0.3, { type: 'arcDown', arc: 'fore', player: true }],
+  ];
+}
+
+function stealthScene() {
+  const ox = byName('whiskeron').x + 900, oy = byName('whiskeron').y + 700;
+  const me = w.add(ship({ isPlayer: true, type: 'player', model: 'rustbucket', radius: 28, team: 'P', x: ox, y: oy, a: -0.9, vx: 30, vy: -50, hp: 120, maxHp: 130, shCap: 50, focus: 'aft', shFore: 10, shAft: 40, heading: -1, rawAim: -0.6, jamT: 2, livery: 'pirates', tech: { gun: { id: 'scrap', mk: 1 }, heavy: { id: 'kegs', mk: 1 }, defense: null, drive: { id: 'boosters', mk: 1 } }, power: { guns: 0, engines: 2, shields: 2, radar: 0 } }));
+  w.player = me;
+  const s1 = w.add(ship({ type: 'scout', model: 'scout_men', radius: 16, faction: 'men', team: 'N', name: 'Lookout', x: ox + 420, y: oy - 380, a: 3 }));
+  const s2 = w.add(ship({ type: 'outpost', model: 'outpost', radius: 44, faction: 'men', team: 'E', name: 'Watch Post', x: ox - 420, y: oy - 360, a: 0, immovable: true, barrier: true, shCap: 200 }));
+  hint = {
+    title: 'Quiet, Please', stage: 2, stages: 4, state: 'active', verb: 'SNEAK', text: 'Slip past the lookouts to the lab',
+    bonus: { text: 'Never get spotted', gold: 35, state: 'lost' }, count: null, timer: { left: 8.4, kind: 'hard', label: 'TIME LEFT' }, prog: 0.25,
+    point: { x: ox + 200, y: oy - 2400 }, radius: 250, targets: [], objN: 0, marks: [], spare: [], look: [s1.id], part: null, holdFire: true,
+    protect: [], avoid: [], power: [['radar', 3]], focus: 'even', noise: { now: 3, max: 2 }, susp: 0.62,
+    advice: { helm: 'Slip between the rings', weapons: 'Mark the guards', eng: 'Run quiet: noise 2 or less' },
+    markers: [
+      { kind: 'sensor', x: s1.x, y: s1.y, r: 260, state: 'looking', marked: true, secs: 5, route: [s1.x, s1.y, s1.x + 300, s1.y + 200, s1.x + 500, s1.y - 100] },
+      { kind: 'sensor', x: ox - 120, y: oy + 420, r: 220, state: 'calm' },
+      { kind: 'sensor', x: s2.x, y: s2.y, r: 300, state: 'alarm' },
+      { kind: 'zone', x: ox + 1600, y: oy + 400, r: 700, label: 'QUIET ZONE' },
+    ], shine: ['eng'],
+  };
+  w.kegs.push({ mine: true, x: ox + 200, y: oy + 300 });
+  view = viewFor(null);
+  return [
+    [0.05, { type: 'msg', text: "JAMMED! Can't lock on. Aim by eye!", tone: 'warn', role: 'weapons' }],
+    [0.1, { type: 'tip', key: 'quiet', role: 'eng', text: 'ENGINEER: Less power means less noise. Try {power}.' }],
+    [0.15, { type: 'flareWarn', secs: 5 }],
+  ];
+}
+
+function calmScene() {
+  const p = byName('hopperion');
+  const me = w.add(ship({ isPlayer: true, type: 'player', model: 'plush3', cls: 3, K: 4, radius: 58, team: 'P', x: p.x + 520, y: p.y + 180, a: 2.8, vx: -20, vy: 5, hp: 850, maxHp: 850, shCap: 340, focus: 'even', heading: 2.8, livery: 'plush', faction: 'plush', pips: 8, tech: { gun: { id: 'bubble', mk: 3 }, heavy: { id: 'swarm', mk: 3 }, defense: { id: 'nanostitch', mk: 3 }, drive: { id: 'springy', mk: 3 } } }));
+  w.player = me;
+  w.nearPlanet = p;
+  w.c.ally = 'plush'; w.c.homePort = 'hopperion';
+  hint = null;
+  view = viewFor('plush');
+  return [
+    [0.05, { type: 'msg', text: 'You are now ALLIES of The Plushies. Check the mission board for your first story mission!', tone: 'quest', role: 'all' }],
+    [0.1, { type: 'repTier', faction: 'plush' }],
+    [0.2, { type: 'msg', text: 'Docking refills the shields. Snacks are on the house!', tone: 'good', role: 'eng' }],
+  ];
+}
+
+function doneScene() {
+  const evs = fightScene();
+  return [...evs, [0.02, { type: 'missionDone', tpl: 'c_bounty', giver: 'plush', gold: 80, repGiver: 10, repUp: true, bonusWon: true }]];
+}
+
+function stageScene() {
+  const evs = escortScene();
+  return [...evs, [0.02, { type: 'missionStage', idx: 0, id: 'walk', verb: 'ESCORT' }], [1.0, { type: 'bonus', won: true, text: 'Both freighters make the jump', gold: 30 }]];
+}
+function deadScene() {
+  const evs = fightScene();
+  return [...evs, [0.05, () => { w.player.alive = false; return { type: 'playerDead' }; }]];
+}
+
+const SCENES = { fight: fightScene, escort: escortScene, stealth: stealthScene, calm: calmScene, done: doneScene, stage: stageScene, dead: deadScene };
+const script = (SCENES[SCENE] || fightScene)();
+// repeated moments so callouts are on screen whenever a screenshot is taken
+const loops = SCENE === 'fight' || SCENE === 'done' ? [
+  [1.3, () => { const s = w.ships[2]; return { type: 'collision', a: w.player, b: s, x: w.player.x - 40, y: w.player.y + 70, dmgA: 12, dmgB: 8, rel: 140, player: true }; }],
+  [1.3, () => ({ type: 'ram', rammer: w.player, victim: w.ships[3], x: w.ships[3].x, y: w.ships[3].y, dmg: 85, byPlayer: true, player: true })],
+  [1.25, () => ({ type: 'maneuver', ship: w.player, id: 'ramspeed', player: true, x: w.player.x, y: w.player.y })],
+  [1.6, () => ({ type: 'text', x: w.ships[1].x, y: w.ships[1].y, str: 'ON FIRE!', kind: 'status' })],
+  [0.9, () => ({ type: 'shield', ship: w.player, arc: 'fore', x: 0, y: 0, amount: 6, left: 0.6, player: true })],
+] : SCENE === 'escort' ? [
+  [1.3, () => ({ type: 'collision', a: w.player, b: w.ships[1], x: w.player.x + 60, y: w.player.y - 40, dmgA: 0, dmgB: 0, boing: true, player: true })],
+  [1.2, () => ({ type: 'gadget', ship: w.player, id: 'patchup', player: true })],
+  [1.6, () => ({ type: 'crash', ship: w.player, x: w.player.x - 50, y: w.player.y + 60, dmg: 6, player: true })],
+] : SCENE === 'stealth' ? [
+  [1.6, () => ({ type: 'text', x: w.ships[1].x, y: w.ships[1].y, str: "WHERE'D THEY GO?", kind: 'status' })],
+] : [];
+
+// ------------------------------------------------------------ camera and projector (70 3.0)
+
+const bg = document.getElementById('bg'), bgc = bg.getContext('2d');
+const hud = new Hud(document.getElementById('hud'));
+window.__hud = hud; window.__world = w;
+const cam = new THREE.PerspectiveCamera(46, 16 / 9, 20, 40000);
+const v3 = new THREE.Vector3();
+let W = 0, H = 0, dpr = 1;
+const ppu = +(P.get('ppu') || (SCENE === 'calm' ? 1.25 : SCENE === 'escort' ? 0.82 : 0.92));
+function place() {
+  const s = w.player, fx = s.x + 40, fy = s.y - 10;
+  const h = hud.Hu / ppu;
+  cam.aspect = W / H;
+  cam.position.set(fx, h, fy + 0.62 * h); cam.lookAt(fx, 0, fy);
+  cam.setViewOffset(W, H, 0, 49 * hud.k, W, H);
+  cam.updateProjectionMatrix(); cam.updateMatrixWorld();
+}
+function project(x, y, h, out) {
+  v3.set(x, h, y).project(cam);
+  out.x = (v3.x * 0.5 + 0.5) * W; out.y = (-v3.y * 0.5 + 0.5) * H; out.ok = v3.z < 1 && v3.z > -1;
+  return out;
+}
+function resize() {
+  W = innerWidth; H = innerHeight; dpr = Math.min(2, devicePixelRatio || 1);
+  bg.width = Math.round(W * dpr); bg.height = Math.round(H * dpr);
+  hud.resize(W, H, dpr);
+  place(); stars = null;
+}
+let stars = null;
+addEventListener('resize', resize);
+
+// fake world.js predictPath: coast with a gentle pull toward the sun, into a caller-owned Float32Array
+const res = { n: 0, hit: null };
+function predictPath(w, s, secs, steps, out) {
+  let x = s.x, y = s.y, vx = s.vx, vy = s.vy;
+  const dt = secs / steps;
+  res.n = 0; res.hit = null;
+  for (let i = 0; i < steps; i++) {
+    const d = Math.hypot(x, y), g = 2.5e7 / (d * d);
+    vx -= (x / d) * g * dt; vy -= (y / d) * g * dt; x += vx * dt; y += vy * dt;
+    out[2 * i] = x; out[2 * i + 1] = y; res.n = i + 1;
+    for (const p of w.planets) if (Math.hypot(x - p.x, y - p.y) < p.radius) { res.hit = p; return res; }
+  }
+  return res;
+}
+
+// chips: which device holds which station (fake seats), per 70 1.6
+const DEV = PLAYERS === 1 ? { helm: 'pad', weapons: 'pad', eng: 'pad' } : PLAYERS === 2 ? { helm: 'pad', weapons: 'pad', eng: 'kb1' } : { helm: 'pad', weapons: 'kb2', eng: 'kb1' };
+const SHARED = PLAYERS === 1;
+const VERB_ROLE = { hail: 'helm', thrust: 'helm', brake: 'helm', maneuver: 'helm', warp: 'helm', fire: 'weapons', heavy: 'weapons', sub: 'weapons', power: 'eng', repair: 'eng', focusFore: 'eng', focusAft: 'eng', gadget: 'eng', cell: 'eng' };
+const MAP = {
+  pad: { hail: 'A', thrust: 'RT', brake: 'LT', maneuver: 'LB', warp: 'Y', fire: 'RT', heavy: 'RB', sub: 'X', power: SHARED ? 'D-pad' : 'L-stick', repair: SHARED ? 'B' : 'A', focusFore: SHARED ? 'R3' : 'RB', focusAft: SHARED ? 'R3' : 'LB', gadget: SHARED ? 'L3' : 'X', cell: 'Y' },
+  kb1: { hail: 'F', thrust: 'Space', brake: 'Shift', maneuver: 'Q', warp: 'T', fire: 'Click', heavy: 'R-click', sub: 'R', power: '1-4', repair: 'Space', focusFore: 'C', focusAft: 'X', gadget: 'V', cell: 'G' },
+  kb2: { hail: 'H', thrust: 'Enter', brake: '/', maneuver: 'R-Shift', warp: 'M', fire: 'Enter', heavy: ',', sub: '.', power: '7-0', repair: 'Enter', focusFore: "'", focusAft: ';', gadget: 'L', cell: 'O' },
+};
+const CREW = { pad: 'Back', kb1: 'Tab', kb2: '\\' };
+const crewChips = [...new Set(Object.values(DEV))].map((d) => CREW[d]);
+const chipCache = {};
+const chips = P.get('hints') === '0' ? null : (verb) => {
+  if (chipCache[verb]) return chipCache[verb];
+  if (verb === 'crew') return (chipCache[verb] = crewChips);
+  const role = VERB_ROLE[verb];
+  return (chipCache[verb] = role ? [MAP[DEV[role]][verb]] : null);
+};
+// the dock's seat fields: owner (station -> seat) and devs (device type per seat)
+const owner = { helm: 0, weapons: PLAYERS === 3 ? 1 : 0, eng: PLAYERS === 3 ? 2 : PLAYERS === 2 ? 1 : 0 };
+const devs = PLAYERS === 1 ? ['pad', null, null] : PLAYERS === 2 ? ['pad', 'kb1', null] : ['pad', 'kb2', 'kb1'];
+
+// ------------------------------------------------------------ the backdrop (stand-in for the 3D view)
+
+const SIL = {
+  tricannon: [48, 0, 12, -9, -2, -40, -20, -42, -16, -12, -40, -10, -40, 10, -16, 12, -20, 42, -2, 40, 12, 9],
+  rustbucket: [42, -6, 40, 9, 18, 15, -10, 24, -36, 20, -44, 5, -38, -15, -12, -24, 16, -15],
+  men: [52, 0, -6, -12, -30, -44, -40, -40, -28, -10, -44, -6, -44, 6, -28, 10, -40, 40, -30, 44, -6, 12],
+  plush: [42, 0, 36, -20, 18, -33, -6, -37, -28, -30, -42, -14, -42, 14, -28, 30, -6, 37, 18, 33, 36, 20],
+  fantasy: [52, 0, 38, -10, -26, -17, -46, -12, -40, 0, -46, 12, -26, 17, 38, 10],
+  pirates: [46, 0, 28, -14, -4, -18, -20, -32, -42, -27, -36, -8, -46, 0, -36, 8, -42, 27, -20, 32, -4, 18, 28, 14],
+  turret: [30, -8, 30, 8, 12, 8, 12, 30, -30, 30, -30, -30, 12, -30, 12, -8],
+  outpost: [40, 0, 20, -34, -20, -34, -40, 0, -20, 34, 20, 34],
+};
+const silOf = (s) => SIL[s.model] || SIL[(s.model || '').replace(/[23]$/, '').replace(/^(fighter|scout|freighter)_/, '')] || SIL.tricannon;
+const o1 = { x: 0, y: 0, ok: false }, o2 = { x: 0, y: 0, ok: false };
+function rng(seed) { let s = seed >>> 0; return () => ((s = (s * 1664525 + 1013904223) >>> 0) / 4294967296); }
+function backdrop(time) {
+  const c = bgc;
+  c.setTransform(dpr, 0, 0, dpr, 0, 0);
+  const g = c.createLinearGradient(0, 0, 0, H); g.addColorStop(0, '#080a24'); g.addColorStop(1, '#0c0720'); c.fillStyle = g; c.fillRect(0, 0, W, H);
+  if (!stars) { const r = rng(7); stars = Array.from({ length: 260 }, () => [r() * W, r() * H, r() * 1.6 + 0.3, r()]); }
+  for (const [x, y, s, b] of stars) { c.globalAlpha = 0.35 + 0.65 * b * (0.8 + 0.2 * Math.sin(time * 2 + x)); c.fillStyle = b > 0.8 ? '#ffe7c2' : '#cfe0ff'; c.fillRect(x, y, s, s); }
+  c.globalAlpha = 1;
+  // nebula wisps
+  for (const [nx, ny, nr, col] of [[0.2, 0.3, 0.45, 'rgba(120,60,200,0.16)'], [0.8, 0.7, 0.5, 'rgba(40,120,200,0.14)'], [0.55, 0.15, 0.3, 'rgba(255,90,160,0.08)']]) {
+    const rg = c.createRadialGradient(nx * W, ny * H, 0, nx * W, ny * H, nr * W); rg.addColorStop(0, col); rg.addColorStop(1, 'rgba(0,0,0,0)'); c.fillStyle = rg; c.fillRect(0, 0, W, H);
+  }
+  // sun and planets
+  for (const p of [w.sun, ...w.planets]) {
+    project(p.x, p.y, 0, o1); project(p.x + p.radius, p.y, 0, o2);
+    const r = Math.hypot(o2.x - o1.x, o2.y - o1.y);
+    if (o1.x < -r * 2 || o1.x > W + r * 2 || o1.y < -r * 2 || o1.y > H + r * 2) continue;
+    const col = p.kind === 'planet' ? p.color : '#ffd84a';
+    const halo = c.createRadialGradient(o1.x, o1.y, r * 0.8, o1.x, o1.y, r * 1.5); halo.addColorStop(0, col + '55'); halo.addColorStop(1, col + '00');
+    c.fillStyle = halo; c.beginPath(); c.arc(o1.x, o1.y, r * 1.5, 0, 7); c.fill();
+    const body = c.createRadialGradient(o1.x - r * 0.35, o1.y - r * 0.45, r * 0.1, o1.x, o1.y, r); body.addColorStop(0, '#ffffff'); body.addColorStop(0.25, col); body.addColorStop(1, '#1a1530');
+    c.fillStyle = body; c.beginPath(); c.ellipse(o1.x, o1.y, r, r * 0.86, 0, 0, 7); c.fill();
+    if (p.kind === 'planet') { // a sleepy animal face
+      c.fillStyle = '#1b1730'; c.beginPath(); c.arc(o1.x - r * 0.28, o1.y - r * 0.05, r * 0.07, 0, 7); c.arc(o1.x + r * 0.28, o1.y - r * 0.05, r * 0.07, 0, 7); c.fill();
+      c.strokeStyle = '#1b1730'; c.lineWidth = Math.max(1.5, r * 0.04); c.beginPath(); c.arc(o1.x, o1.y + r * 0.12, r * 0.16, 0.2, Math.PI - 0.2); c.stroke();
+    }
+  }
+  for (const a of w.asteroids) { project(a.x, a.y, 0, o1); if (o1.x > -40 && o1.x < W + 40 && o1.y > -40 && o1.y < H + 40) { c.fillStyle = '#5d5866'; c.beginPath(); c.arc(o1.x, o1.y, 6, 0, 7); c.fill(); } }
+  // ships
+  for (const s of w.ships) {
+    project(s.x, s.y, 0, o1); project(s.x + s.radius, s.y, 0, o2);
+    const r = Math.hypot(o2.x - o1.x, o2.y - o1.y);
+    project(s.x + Math.cos(s.a) * 10, s.y + Math.sin(s.a) * 10, 0, o2);
+    const ang = Math.atan2(o2.y - o1.y, o2.x - o1.x);
+    const col = s.isPlayer ? FACTIONS[s.livery]?.color || '#ffd34d' : s.faction ? FACTIONS[s.faction].color : '#aab3c5';
+    c.save(); c.translate(o1.x, o1.y); c.rotate(ang); c.scale(r / 46, r / 46 * 0.88);
+    const pts = silOf(s);
+    c.beginPath(); for (let i = 0; i < pts.length; i += 2) (i ? c.lineTo : c.moveTo).call(c, pts[i], pts[i + 1]); c.closePath();
+    c.fillStyle = '#20263f'; c.fill(); c.lineWidth = 7; c.strokeStyle = '#05060f'; c.stroke();
+    c.fillStyle = col; c.globalAlpha = 0.85; c.fill(); c.globalAlpha = 1;
+    c.fillStyle = 'rgba(255,255,255,0.35)'; c.beginPath(); c.ellipse(8, 0, 12, 6, 0, 0, 7); c.fill();
+    c.fillStyle = '#7ff3ff'; c.beginPath(); c.arc(-44, 0, 6, 0, 7); c.fill();
+    c.restore();
+  }
+}
+
+// ------------------------------------------------------------ frame
+
+resize();
+let t0 = performance.now(), last = t0, time = 0, fired = 0;
+const loopT = loops.map(() => 0);
+const fr = {
+  w, dt: 0, time: 0, project, hint, view, predictPath, canHail: SCENE === 'calm', warpBlocked: SCENE === 'fight' ? 'ENEMIES NEAR' : null,
+  caps: null, chips, players: PLAYERS, opts: { hints: P.get('hints') !== '0', reminders: true }, screenfx: null,
+  owner, devs, hold: { cell: 0, safeFire: SCENE === 'stealth' ? 0.4 : 0, safeHeavy: 0 },
+};
+window.__fr = fr;
+// ?fx=1: route screenfx.js (vignettes, flash, panel glows) through the HUD as main.js will (opt-in: it is another module)
+let sfx = null;
+if (P.get('fx')) import('../src/render/screenfx.js').then((m) => { sfx = m.screenfx; fr.screenfx = sfx; });
+const perf = window.__perf = { n: 0, bg: 0, hud: 0 };
+function frame(now) {
+  const dt = Math.min(0.25, (now - last) / 1000); last = now;   // real clock: headless software compositing is slow
+  time = FREEZE ?? (now - t0) / 1000;
+  w.t = 100 + time;
+  while (fired < script.length && script[fired][0] <= time) { const e = script[fired][1]; hud.event(typeof e === 'function' ? e() : e); fired++; }
+  for (let i = 0; i < loops.length; i++) if ((loopT[i] -= dt) <= 0) { loopT[i] = loops[i][0]; hud.event(loops[i][1]()); }
+  if (hint?.timer && FREEZE == null) hint.timer.left = Math.max(0, hint.timer.left - dt);
+  fr.dt = FREEZE != null ? 0.016 : dt; fr.time = time; fr.hint = hint; fr.view = view;
+  if (sfx) { sfx.update(dt, w); sfx.panelGlow('eng', '#ffd34d', true, 5); sfx.panelGlow('helm', '#5ad1ff', true, 5); }
+  place();
+  const pa = performance.now();
+  backdrop(time);
+  const pb = performance.now();
+  hud.draw(fr);
+  const pc = performance.now();
+  perf.n++; perf.bg += pb - pa; perf.hud += pc - pb;
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+
+// ?selftest=1: random worlds, hints, views and events through a second Hud on an offscreen canvas; window.__selftest
+// reports { states, frames, errors, msPerFrame }. Run: node .design/shot.mjs '<url>?selftest=1' '[{"wait":4000},{"eval":"JSON.stringify(window.__selftest)"}]'
+if (P.get('selftest')) setTimeout(() => {
+  const r = rng(11), pick = (a) => a[Math.floor(r() * a.length)];
+  const cv = document.createElement('canvas'), H2 = new Hud(cv), errors = [];
+  const EV = ['msg', 'tip', 'tipDone', 'nudge', 'rep', 'repTier', 'missionStage', 'missionDone', 'missionFail', 'bonus', 'wave', 'arcDown', 'arcUp', 'alarm', 'flareWarn',
+    'lastStand', 'playerDead', 'respawn', 'collision', 'crash', 'ram', 'bonk', 'text', 'maneuver', 'gadget', 'shield', 'incoming', 'boardTick', 'yield', 'ready', 'denied', 'heavy', 'focus', 'warp'];
+  let frames = 0, ms = 0;
+  for (let it = 0; it < 150; it++) {
+    const size = pick([[1280, 720], [1920, 1080], [2560, 1080], [1024, 768], [576, 324]]);
+    H2.resize(size[0], size[1], pick([1, 2]));
+    const ww = makeWorld();
+    const me = ww.add(ship({ isPlayer: true, type: 'player', model: pick(['tricannon', 'men2', 'plush3', 'rustbucket']), team: 'P', x: 0, y: 3000, a: r() * 6, hp: r() * 100, maxHp: 100,
+      shCap: pick([0, 80, 200]), shFore: r() * 60, shAft: pick([0, 30]), focus: pick(['fore', 'aft', 'even']), heading: pick([null, 1]), burnT: pick([0, 2]), jamT: pick([0, 2]), bubStage: pick([0, 3]) }));
+    me.alive = r() > 0.1; ww.player = me;
+    for (let i = 0; i < 12; i++) ww.add(ship({ type: pick(['fighter', 'frigate', 'turret', 'gen', 'flagship', 'freighter']), team: pick(['E', 'P', 'N']), x: (r() - 0.5) * 4000, y: 3000 + (r() - 0.5) * 4000,
+      a: r() * 6, boss: r() > 0.8, immovable: r() > 0.8, oneArc: r() > 0.8, barrier: r() > 0.9, shCap: pick([0, 60]), name: pick(['', 'Sir Reginald Fluffington the Third']), tele: r() > 0.8 ? { kind: 'ram' } : null }));
+    ww.lock = r() > 0.4 ? pick(ww.ships) : null;
+    const ids = ww.ships.map((q) => q.id);
+    const h = r() > 0.3 ? { title: pick(['Convoy Duty', 'A Rather Long Mission Title For Testing']), stage: 2, stages: pick([0, 3, 6]), verb: 'GO', text: pick(['Go', 'x'.repeat(60)]), prog: r(),
+      bonus: pick([null, { text: 'Bonus', gold: 10, state: pick(['open', 'won', 'lost']) }]), count: pick([null, { have: 1, need: null }, { have: 1, need: 3, label: 'pods' }]),
+      timer: pick([null, { left: r() * 12, kind: pick(['bonus', 'pressure', 'hard']), label: null }]), point: pick([null, { x: 5000, y: -2000 }]), targets: ids.slice(0, 4), objN: 2, marks: [ids[2]], spare: [],
+      look: [], part: pick([null, 'engine']), holdFire: r() > 0.7, protect: [ids[3]], avoid: [], susp: pick([0, 0.5, 1]), advice: {},
+      markers: [{ kind: pick(['site', 'ring', 'gate', 'zone', 'exit', 'jump', 'drop', 'pickup', 'sensor', 'mine', 'incoming']), x: 200, y: 3100, r: 150, prog: r(), state: pick(['calm', 'looking', 'alarm', 'next', 'done']), n: 1, marked: true, secs: 3, route: [0, 0, 10, 10] }] } : null;
+    for (let e = 0; e < 5; e++) H2.event({ type: pick(EV), text: pick(['Hi {fire}!', 'y'.repeat(140)]), tone: pick(['info', 'warn', 'good', 'quest']), role: pick(['helm', 'weapons', 'eng', 'all']), key: 'k', name: 'swap',
+      faction: 'plush', delta: pick([5, -6]), arc: pick(['fore', 'aft']), player: true, secs: 4, a: me, b: pick(ww.ships), x: 0, y: 3000, dmgA: 3, dmgB: 2, boing: r() > 0.5, dmg: 30, victim: pick(ww.ships), byPlayer: r() > 0.5,
+      str: 'ON FIRE!', kind: pick(['status', 'verb', 'gold']), id: pick(['blink', 'brace']), ship: pick(ww.ships), prog: r(), left: 2, what: 'heavy', reason: 'cooldown', won: true, gold: 5, giver: 'men' });
+    const f2 = { w: ww, dt: 0.1, time: it, project: (x, y, hh, out) => { out.x = size[0] / 2 + (x - me.x) * 0.8; out.y = size[1] / 2 + (y - me.y) * 0.7 - hh; out.ok = true; return out; },
+      hint: h, view: r() > 0.3 ? viewFor(pick([null, 'plush'])) : null, predictPath, canHail: r() > 0.5, warpBlocked: null, chips: r() > 0.3 ? chips : null, players: pick([1, 2, 3]),
+      opts: { hints: r() > 0.2, reminders: true }, owner, devs, hold: { safeFire: r() } };
+    for (let k = 0; k < 3; k++) {
+      const a = performance.now();
+      try { H2.draw(f2); } catch (e) { if (errors.length < 5) errors.push(String(e && e.stack || e)); }
+      ms += performance.now() - a; frames++; f2.time += 0.3;
+    }
+  }
+  window.__selftest = { states: 150, frames, errors, msPerFrame: +(ms / frames).toFixed(2) };
+}, 50);
+
+// sanity checks for the smoke driver
+window.__check = () => {
+  const R = hud.rects, names = ['top', 'status', 'radar', 'under', 'stack', 'alert', 'prompt', 'laneHelm', 'laneWeapons', 'laneEng', 'helm', 'weapons', 'eng', 'rail'];
+  const hit = [];
+  for (let i = 0; i < names.length; i++) for (let j = i + 1; j < names.length; j++) {
+    const a = R[names[i]], b = R[names[j]];
+    if (a.x < b.x + b.w - 0.5 && b.x < a.x + a.w - 0.5 && a.y < b.y + b.h - 0.5 && b.y < a.y + a.h - 0.5) hit.push(names[i] + '/' + names[j]);
+  }
+  return { k: hud.k, Wu: Math.round(hud.Wu), Hu: Math.round(hud.Hu), overlaps: hit, msgs: hud.msgs.length, banners: hud.banners.length, dock: !!hud.dockView };
+};
+</script>
+</body>
+</html>

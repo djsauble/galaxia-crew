@@ -1,0 +1,438 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Galaxia Crew · Audio router</title>
+<link rel="icon" href="data:,">
+<!--
+  The audio router (src/audio/router.js) on a pretend 36-second adventure: exploring, a fight, a flagship, then
+  docking at home. A fake world is stepped by script and its events go through AudioRouter.event, then
+  AudioRouter.frame sets the loops, the muffle and the music mood, exactly as main.js will. Everything plays through
+  src/audio/engine.js. Left: the world from above (the dashed ring is how far you can hear, 1,900 u), with a ping for
+  every sound at the place it came from. Right: the mood, the loops, the muffle, the voices and the log.
+  Bottom: the event catalogue of 90 §6 and the sounds each event makes (from a run against a spy engine).
+  On load the self-test runs; the result is in window.__routerTest and failures go to console.error.
+  URL parameters:
+    ?t=20      start the adventure 20 s in (0 explore, 6 fight, 15 flagship, 28 docked)
+    ?mute=1    no sound (the page still runs)
+-->
+<style>
+  :root { --bg: #070a1a; --ink: #eaf2ff; --dim: #8fa3c7; --gold: #ffd34d; --line: #24305a; }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; background: radial-gradient(1200px 700px at 70% -10%, #1c2557 0%, #0b1030 45%, var(--bg) 100%) fixed; color: var(--ink);
+    font: 600 14px "Arial Rounded MT Bold", "Nunito", "Varela Round", ui-rounded, "Trebuchet MS", system-ui, sans-serif; }
+  header { padding: 12px 22px 10px; border-bottom: 2px solid var(--line); display: flex; gap: 16px; align-items: center; flex-wrap: wrap; background: rgba(7, 10, 26, 0.9); }
+  h1 { margin: 0; font-size: 24px; color: var(--gold); text-shadow: 0 2px 0 #7a4b00, 0 0 18px rgba(255, 211, 77, 0.35); }
+  .sub { color: var(--dim); font-size: 13px; flex: 1; min-width: 280px; }
+  .sub b { color: var(--ink); }
+  button { font: inherit; cursor: pointer; border: 0; }
+  .big { padding: 7px 15px; border-radius: 999px; background: linear-gradient(#ffe27a, #ffb347); box-shadow: 0 3px 0 #9a5a00; color: #16182b; }
+  .big.alt { background: linear-gradient(#bfe6ff, #5ad1ff); box-shadow: 0 3px 0 #1f6c95; }
+  main { display: grid; grid-template-columns: 660px 1fr; gap: 16px; padding: 14px 22px 0; }
+  .panel { background: #0d1331; border: 2px solid var(--line); border-radius: 14px; padding: 10px 12px; }
+  #world { width: 636px; height: 636px; display: block; border-radius: 10px; background: #060918; }
+  .side { display: grid; gap: 12px; align-content: start; }
+  .mood { display: flex; gap: 14px; align-items: center; }
+  .mood .name { font-size: 30px; color: var(--gold); text-shadow: 0 2px 0 #7a4b00; min-width: 210px; }
+  .mood .meta { color: var(--dim); font-size: 12px; line-height: 1.5; }
+  .mood .meta b { color: var(--ink); }
+  .chapter { font-size: 15px; color: #cfe3ff; margin-bottom: 6px; }
+  .chapter b { color: var(--gold); }
+  .tl { position: relative; height: 12px; border-radius: 6px; background: #141b3d; overflow: hidden; margin-top: 6px; }
+  .tl i { position: absolute; top: 0; bottom: 0; border-right: 2px solid #0d1331; }
+  .tl .cur { position: absolute; top: -2px; bottom: -2px; width: 3px; background: #fff; box-shadow: 0 0 6px #fff; }
+  h3 { margin: 0 0 7px; font-size: 13px; color: var(--dim); font-weight: 600; letter-spacing: 0.4px; text-transform: uppercase; }
+  .loops { display: grid; grid-template-columns: repeat(4, 1fr); gap: 7px 10px; }
+  .lp { font-size: 12px; }
+  .lp .row { display: flex; justify-content: space-between; color: var(--dim); }
+  .lp .row b { color: var(--ink); }
+  .lp .bar { height: 9px; border-radius: 5px; background: #141b3d; overflow: hidden; margin-top: 3px; }
+  .lp .bar i { display: block; height: 100%; width: 0; background: linear-gradient(90deg, #5ad1ff, #c9a8ff); border-radius: 5px; transition: width 0.08s; }
+  .stats { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; }
+  .stat { background: #141b3d; border-radius: 10px; padding: 6px 9px; }
+  .stat small { display: block; color: var(--dim); font-size: 11px; }
+  .stat b { font-size: 18px; }
+  .pan { position: relative; height: 12px; border-radius: 6px; background: linear-gradient(90deg, #5ad1ff44, #141b3d 45%, #141b3d 55%, #ff8fd044); margin-top: 4px; }
+  .pan i { position: absolute; top: -3px; width: 8px; height: 18px; margin-left: -4px; border-radius: 4px; background: var(--gold); left: 50%; transition: left 0.1s; }
+  #log { height: 196px; overflow: hidden; font: 500 12px ui-monospace, Menlo, monospace; color: #cfe3ff; line-height: 1.45; }
+  #log div:first-child { color: var(--gold); }
+  #log span { color: var(--dim); }
+  section.cat { padding: 14px 22px 40px; }
+  .cat h2 { font-size: 16px; margin: 4px 0 8px; display: flex; gap: 10px; align-items: baseline; }
+  .cat h2 small { color: var(--dim); font-size: 12px; font-weight: 500; }
+  .groups { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; }
+  .grp { background: #0d1331; border: 2px solid var(--line); border-radius: 12px; padding: 8px 10px; }
+  .grp h4 { margin: 0 0 5px; font-size: 12px; color: var(--gold); }
+  .ev { font: 500 11px ui-monospace, Menlo, monospace; line-height: 1.5; color: #cfe3ff; }
+  .ev b { color: #ffffff; font-weight: 700; }
+  .ev.quiet { color: #5d6b8f; }
+  .ev.quiet b { color: #7d89aa; }
+  #report { margin: 0 22px; padding: 9px 13px; border-radius: 12px; background: #10162f; border: 2px solid var(--line); white-space: pre-wrap; font: 500 12px ui-monospace, Menlo, monospace; color: #cfe3ff; }
+  #report.ok { border-color: #3f9c5a; } #report.bad { border-color: #ff7a66; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Audio router: a pretend adventure, by ear.</h1>
+  <div class="sub" id="info">Loading…</div>
+  <button class="big" id="hear">♪ Click to hear it</button>
+  <button class="big alt" id="restart">↺ From the top</button>
+</header>
+<main>
+  <div class="panel"><canvas id="world" width="636" height="636"></canvas></div>
+  <div class="side">
+    <div class="panel">
+      <div class="chapter" id="chapter"></div>
+      <div class="mood"><div class="name" id="mood">…</div><div class="meta" id="moodMeta"></div></div>
+      <div class="tl" id="tl"></div>
+    </div>
+    <div class="panel"><h3>Loops (level · pitch)</h3><div class="loops" id="loops"></div></div>
+    <div class="panel">
+      <div class="stats">
+        <div class="stat"><small>muffle</small><b id="muffle">0</b></div>
+        <div class="stat"><small>voices / cap</small><b id="voices">0</b></div>
+        <div class="stat"><small>sounds played</small><b id="count">0</b></div>
+        <div class="stat"><small>last pan</small><div class="pan"><i id="panDot"></i></div></div>
+      </div>
+    </div>
+    <div class="panel"><h3>Event → sound</h3><div id="log"></div></div>
+  </div>
+</main>
+<pre id="report" style="margin-top:14px">Self-test running…</pre>
+<section class="cat">
+  <h2>The event catalogue <small>90 §6 · every event a sample of it, through the router onto a spy engine · grey = silent on purpose</small></h2>
+  <div class="groups" id="groups"></div>
+</section>
+<script type="module">
+import { GameAudio } from '../src/audio/engine.js';
+import { AudioRouter } from '../src/audio/router.js';
+import { RECIPES, LOOP_NAMES } from '../src/audio/sfx.js';
+import { MOOD_NAMES, STING_NAMES } from '../src/audio/music.js';
+
+const $ = (id) => document.getElementById(id);
+const params = new URLSearchParams(location.search);
+const LEN = 36;
+const CHAPTERS = [[0, 'Out exploring', 'a bee buzzes by, the beacon pings, sneaky heartbeat, a gold pickup'], [6, 'A fight!', 'plasma pew-pew, a ram, cuddle rockets, lightning, powder kegs'],
+  [15, 'The flagship!', 'ray hum, a singularity, bubbles (muffled!), dragonfire, two boss phases, the big boom'], [28, 'Docked at home', 'Hopperion: the plush waltz plus the title tune, shopping']];
+const FCOL = { men: '#5ad1ff', plush: '#ff8fd0', fantasy: '#8dffa8', pirates: '#ff7a66' };
+
+// ---------------------------------------------------------------- a scripted world (a pure function of time)
+function makeScenario() {
+  const P = { id: 1, type: 'player', isPlayer: true, team: 'P', alive: true, x: 0, y: 0, a: 0, radius: 26, hp: 100, maxHp: 100, thrusting: 0, K: 1, cls: 1,
+    hull: { fan: false }, tech: { gun: { id: 'plasma', mk: 1 }, defense: { id: 'plate', mk: 1 } }, afterT: 0, overT: 0, patchT: 0, burnT: 0, bubStage: 0, stunT: 0 };
+  const mk = (id, type, faction, o) => ({ id, type, faction, team: 'E', alive: false, x: 0, y: 0, a: 0, radius: 20, ...o });
+  const F1 = mk(2, 'fighter', 'men'), F2 = mk(3, 'fighter', 'pirates'), B = mk(4, 'flagship', 'plush', { boss: true, radius: 64, cls: 3, ai: { phaseIdx: 1 } });
+  const BEE = mk(5, 'fighter', 'plush', { team: 'N', skin: 'bee', harmless: true, radius: 14 });
+  const ships = [P, F1, F2, B, BEE];
+  const beam = { player: true, x1: 0, y1: 0, x2: 0, y2: 0, heat: 0, hit: false, wid: 'disint' };
+  const well = { id: 77, x: 0, y: 0, r: 260, t: 0, dur: 3, player: true };
+  const flame = { x: 0, y: 0, a: 0, len: 380, half: 0.35, player: false };
+  const beacon = { kind: 'beacon', state: 'next', x: 760, y: 420, r: 40 };
+  const hint = { susp: 0, timer: null };
+  const w = { t: 0, player: P, ships, byId: new Map(ships.map((s) => [s.id, s])), beams: Object.assign([], { n: 0 }), flames: [], wells: [], props: [beacon],
+    planets: [{ id: 'hopperion', x: 1500, y: -1300, radius: 200 }], sun: { x: -9000, y: 7000 }, dialog: null,
+    c: { homePort: 'hopperion', mission: { giver: 'fantasy', rt: { hint } } } };
+  const inn = (T, a, b) => T >= a && T < b;
+  const orbit = (s, T, r, sp, ph) => { s.x = P.x + r * Math.cos(T * sp + ph); s.y = P.y + r * Math.sin(T * sp + ph); s.a = Math.atan2(P.y - s.y, P.x - s.x); };
+  // state at time T
+  function pose(T) {
+    w.t = T;
+    P.x = 260 * Math.cos(T * 0.12); P.y = 260 * Math.sin(T * 0.12); P.a = T * 0.12 + Math.PI / 2;
+    P.thrusting = T < 28 ? 0.55 + 0.45 * Math.sin(T * 1.3) : 0;
+    P.hp = T < 6 ? 100 : T < 15 ? 100 - (T - 6) * 4 : T < 28 ? Math.max(22, 64 - (T - 15) * 3.5) : 100;
+    P.afterT = inn(T, 10.6, 12.2) ? 1 : 0; P.overT = inn(T, 16, 19) ? 1 : 0; P.burnT = inn(T, 22.2, 24.5) ? 1 : 0;
+    P.bubStage = inn(T, 19, 20) ? 1 : inn(T, 20, 21) ? 2 : inn(T, 21, 21.8) ? 3 : 0; P.stunT = inn(T, 22.6, 23.6) ? 1 : 0;
+    P.patchT = inn(T, 13.4, 15) ? 1 : 0;
+    F1.alive = inn(T, 6, 12.5); orbit(F1, T, 620, 0.7, 0);
+    F2.alive = inn(T, 6, 13.1); orbit(F2, T, 900, -0.45, 2);
+    B.alive = inn(T, 15, 26); orbit(B, T, 1150, 0.12, 1); B.ai.phaseIdx = T < 18 ? 1 : T < 24 ? 2 : 3;
+    BEE.alive = inn(T, 0, 6); BEE.x = P.x + 380 + 60 * Math.sin(T * 3); BEE.y = P.y - 240 + 40 * Math.cos(T * 4);
+    w.beams.length = 0; w.beams.n = 0;
+    if (inn(T, 16, 20)) { beam.x1 = P.x; beam.y1 = P.y; beam.x2 = B.x; beam.y2 = B.y; beam.heat = (T - 16) / 4; beam.hit = true; w.beams.push(beam); w.beams.n = 1; }
+    w.wells.length = 0;
+    if (inn(T, 16.6, 19.6)) { well.t = T - 16.6; well.x = B.x * 0.6 + P.x * 0.4; well.y = B.y * 0.6 + P.y * 0.4; w.wells.push(well); }
+    w.flames.length = 0;
+    if (inn(T, 21, 23)) { flame.x = B.x; flame.y = B.y; flame.a = B.a; w.flames.push(flame); }
+    beacon.state = T < 6 ? 'next' : 'done';
+    hint.susp = T < 6 ? Math.min(0.9, Math.max(0, (T - 0.5) / 4)) : 0;
+    hint.timer = inn(T, 0, 5.9) ? { left: 6 - T, kind: 'hard', label: 'TIME LEFT' } : null;
+    w.dialog = T >= 28 ? { id: 'hub', kind: 'hub', planet: 'hopperion' } : null;
+  }
+  // the events, by time
+  const evs = [];
+  const at = (t, type, f) => evs.push([t, type, f || (() => ({}))]);
+  const rep = (a, b, every, type, f) => { for (let t = a; t < b; t += every) at(+t.toFixed(3), type, f); };
+  at(0.6, 'pickupSeen', () => ({ x: P.x + 300, y: P.y - 120 }));
+  at(1.4, 'pickup', () => ({ skin: 'gold', x: P.x + 120, y: P.y }));
+  rep(2, 3, 0.3, 'scanTick', (t) => ({ prog: (t - 2) / 1, x: P.x + 200, y: P.y + 200 }));
+  at(3.1, 'scanDone', () => ({ x: P.x + 200, y: P.y + 200 }));
+  at(4, 'gate', () => ({ n: 1, of: 3, x: P.x + 150, y: P.y })); at(4.6, 'gate', () => ({ n: 2, of: 3, x: P.x + 150, y: P.y })); at(5.2, 'gate', () => ({ n: 3, of: 3, x: P.x + 150, y: P.y }));
+  at(6.05, 'ui', () => ({ name: 'alarm' }));
+  rep(6.3, 12.4, 0.32, 'shot', () => ({ wid: 'plasma', player: true, ship: P, x: P.x, y: P.y }));
+  rep(6.5, 12.4, 0.55, 'shot', (t) => { const e = Math.round(t * 10) % 2 ? F1 : F2; return { wid: 'plasma', ship: e, x: e.x, y: e.y }; });
+  rep(6.7, 12.4, 0.64, 'hit', (t) => { const e = Math.round(t * 10) % 2 ? F2 : F1; return { ship: e, x: e.x, y: e.y, dmg: 4 }; });
+  rep(7, 12, 1.1, 'shield', (t) => ({ player: true, ship: P, x: P.x, y: P.y, left: Math.max(0, 1 - (t - 7) / 4), arc: 'fore' }));
+  at(7.3, 'focus', () => ({ player: true, focus: 'fore' }));
+  at(7.6, 'telegraph', () => ({ kind: 'ram', ship: F1, dur: 0.8, x: F1.x, y: F1.y }));
+  at(8.5, 'ram', () => ({ rammer: F1, victim: P, x: (F1.x + P.x) / 2, y: (F1.y + P.y) / 2, player: true }));
+  at(8.55, 'hit', () => ({ player: true, ship: P, x: P.x, y: P.y, dmg: 12 }));
+  at(9, 'heavy', () => ({ wid: 'swarm', mk: 2, player: true, ship: P, x: P.x, y: P.y, targets: [2, 3] }));
+  at(9.6, 'rocketPop', () => ({ hit: true, x: F1.x, y: F1.y, player: true })); at(9.75, 'rocketPop', () => ({ hit: false, x: F2.x + 80, y: F2.y }));
+  at(9.9, 'lockWarn', () => ({ on: true, n: 2 })); at(11.3, 'lockWarn', () => ({ on: false, n: 0 }));
+  at(10.2, 'chain', () => ({ pts: [P.x, P.y, F1.x, F1.y, F2.x, F2.y], n: 3, mk: 2, player: true }));
+  at(10.6, 'maneuver', () => ({ id: 'afterburn', player: true, ship: P, x: P.x, y: P.y })); at(12.2, 'maneuverEnd', () => ({ id: 'afterburn', player: true, ship: P }));
+  at(10.9, 'kegDrop', () => ({ x: P.x - 60, y: P.y, player: true })); at(11.4, 'kegArm', () => ({ x: P.x - 60, y: P.y, player: true }));
+  at(11.9, 'kegBoom', () => ({ x: F2.x, y: F2.y, chain: 1, player: true })); at(12.05, 'kegBoom', () => ({ x: F2.x + 90, y: F2.y, chain: 2, player: true }));
+  at(12.5, 'boom', () => ({ ship: F1, x: F1.x, y: F1.y, size: 20 })); at(13.1, 'boom', () => ({ ship: F2, x: F2.x, y: F2.y, size: 20 }));
+  at(13.4, 'gadget', () => ({ id: 'patchup', player: true, ship: P, dur: 1.6 })); at(15, 'gadgetEnd', () => ({ id: 'patchup', player: true, ship: P }));
+  at(14, 'focus', () => ({ player: true, focus: 'even' }));
+  at(14.6, 'ready', () => ({ what: 'heavy', player: true }));
+  at(15.2, 'ui', () => ({ name: 'alarm' }));
+  at(15.6, 'telegraph', () => ({ kind: 'singularity', ship: B, dur: 1, x: B.x, y: B.y }));
+  at(16, 'shot', () => ({ wid: 'disint', on: true, player: true, ship: P, x: P.x, y: P.y })); at(20, 'shot', () => ({ wid: 'disint', on: false, player: true, ship: P, x: P.x, y: P.y }));
+  at(16, 'gadget', () => ({ id: 'overcharge', player: true, ship: P })); at(19, 'gadgetEnd', () => ({ id: 'overcharge', player: true, ship: P }));
+  at(16.5, 'heavy', () => ({ wid: 'singularity', player: true, ship: P, x: P.x, y: P.y }));
+  rep(17.2, 19.4, 0.5, 'wellSwallow', () => ({ x: well.x, y: well.y, kind: 'shot' }));
+  at(19.6, 'implode', () => ({ x: well.x, y: well.y, r: 260, n: 1, player: true }));
+  at(18, 'bossPhase', () => ({ ship: B, phase: 2 })); at(24, 'bossPhase', () => ({ ship: B, phase: 3 }));
+  at(19, 'status', () => ({ id: 'bubbled', on: true, stage: 1, player: true, ship: P })); at(21, 'status', () => ({ id: 'bubbled', on: true, stage: 3, player: true, ship: P }));
+  at(21.8, 'bubblePop', () => ({ x: P.x, y: P.y, why: 'burst', player: true }));
+  at(20.4, 'telegraph', () => ({ kind: 'dragonfire', ship: B, dur: 0.7, x: B.x, y: B.y }));
+  at(21.05, 'flameOn', () => ({ ship: B, x: B.x, y: B.y }));
+  at(22.2, 'status', () => ({ id: 'burn', on: true, player: true, ship: P }));
+  at(22.6, 'status', () => ({ id: 'stun', on: true, player: true, ship: P })); at(23.6, 'status', () => ({ id: 'stun', on: false, player: true, ship: P }));
+  rep(24.4, 25.9, 0.45, 'hit', () => ({ ship: B, x: B.x, y: B.y, dmg: 9 }));
+  at(26, 'boom', () => ({ ship: B, x: B.x, y: B.y, size: 64 }));
+  at(28.6, 'missionDone', () => ({}));
+  at(29.6, 'repTier', () => ({ faction: 'plush', from: 'NEUTRAL', to: 'FRIENDLY' }));
+  at(28.05, 'ui', () => ({ name: 'hail' })); at(28.05, 'dock', () => ({ planet: 'hopperion', home: true }));
+  at(31.5, 'install', () => ({ line: 'gun', id: 'bubble', mk: 2 }));
+  at(33.5, 'hullBuy', () => ({ id: 'plush2' }));
+  at(35, 'nudge', () => ({ name: 'swap', shine: true }));
+  evs.sort((a, b) => a[0] - b[0]);
+  // fire every event with time in (T0, T1]
+  function fire(T0, T1, send) {
+    for (const [t, type, f] of evs) if (t > T0 && t <= T1) { pose(t); send({ type, ...f(t) }); }
+    pose(T1);
+  }
+  pose(0);
+  return { w, pose, fire, P, evs };
+}
+
+// ---------------------------------------------------------------- the catalogue of 90 §6 against a spy engine
+function spyAudio(errs) {
+  const S = { ctx: {}, mood: 'title', loops: {}, muffle: 0, stings: [],
+    sfxIn(d, n, v, p, pan, a) { if (!RECIPES[n]) errs.push('router asked for a sound sfx.js does not have: ' + n); if (!(v >= 0) || !(p > 0) || !(Math.abs(pan) <= 1)) errs.push(`bad numbers for ${n}: vol ${v} pitch ${p} pan ${pan}`); return true; },
+    sfx(n, v = 1, p = 1, pan = 0, a) { return this.sfxIn(0, n, v, p, pan, a); },
+    sting(n) { if (!STING_NAMES.includes(n)) errs.push('unknown sting ' + n); this.stings.push(n); return true; },
+    setLoop(n, l) { if (!LOOP_NAMES.includes(n)) errs.push('unknown loop ' + n); this.loops[n] = Math.max(this.loops[n] || 0, l); },
+    setThrust(v) { this.loops.thrust = Math.max(this.loops.thrust || 0, v); }, setMuffle(m) { this.muffle = Math.max(this.muffle, m); this.muf = m; },
+    setMood(m, f, h) { const id = m === 'dock' && f ? 'dock_' + f : m; if (!MOOD_NAMES.includes(id)) errs.push('unknown mood ' + id); this.mood = id + (h ? '+home' : ''); },
+    duck() {}, bossPhase() {} };
+  return S;
+}
+const CATALOGUE = {
+  '6.1 General': [['msg'], ['text'], ['ui', { name: 'move' }], ['ui', { name: 'coin' }], ['save'], ['newGame'], ['warp'], ['respawn'], ['playerDead']],
+  '6.2 Shots and impacts': [['shot', { wid: 'plasma', player: true }], ['shot', { wid: 'plasma' }], ['shot', { wid: 'disint', on: true, player: true }], ['shot', { wid: 'bubble', player: true }], ['shot', { wid: 'storm', player: true }], ['shot', { wid: 'scrap', player: true }],
+    ['heavy', { wid: 'singularity', player: true }], ['heavy', { wid: 'swarm', player: true, mk: 1, targets: [2] }], ['heavy', { wid: 'dragonfire', player: true }], ['heavy', { wid: 'kegs', player: true }],
+    ['shield', { player: true, left: 0.4 }], ['shield', { player: true, braced: true }], ['shield', { barrier: true }], ['arcDown', { player: true }], ['arcUp', { player: true }], ['hit', { player: true }], ['hit', {}], ['hit', { wid: 'scrap' }],
+    ['station', { player: true, off: true, st: { id: 'engine' } }], ['boom', { size: 8, small: true }], ['boom', { ship: 'S' }], ['boom', { ship: 'M' }], ['boom', { ship: 'L' }], ['boom', { player: true, ship: 'P' }],
+    ['yield', { ship: 'S' }], ['lastStand', {}], ['spark'], ['focus', { player: true, focus: 'aft' }], ['lockWarn', { on: true }], ['lockWarn', { on: false }]],
+  '6.3 Item moments': [['chain', { n: 3, pts: [0, 0], player: true }], ['chain', { n: 0, pts: [0, 0] }], ['bubblePop', { why: 'hit' }], ['bubbleSoak'], ['rocketPop', { hit: true }], ['rocketPop', { hit: false }], ['decoyHit'], ['wellOpen'], ['wellSwallow'],
+    ['implode', { player: true }], ['flameOn', { player: true }], ['flameOff'], ['kegDrop', { player: true }], ['kegArm'], ['kegFizzle'], ['kegBoom', { chain: 2 }], ['mineBeep'], ['mineBoom', { chain: 1 }], ['smoke', { player: true }], ['trailLit']],
+  '6.4 Statuses, gadgets, maneuvers': [['status', { id: 'bubbled', on: true, stage: 3, player: true }], ['status', { id: 'burn', on: true, player: true }], ['status', { id: 'burn', on: true }], ['status', { id: 'stun', on: true, player: true }],
+    ['status', { id: 'stun', on: false, player: true }], ['status', { id: 'jammed', on: true, player: true }], ['status', { id: 'jammed', on: true, byPlayer: true }],
+    ['gadget', { id: 'overcharge', player: true }], ['gadget', { id: 'patchup', player: true }], ['gadget', { id: 'brace', player: true }], ['gadgetEnd', { id: 'brace', player: true }],
+    ['maneuver', { id: 'blink', player: true }], ['maneuver', { id: 'boing', player: true }], ['maneuver', { id: 'ramspeed', player: true }], ['maneuver', { id: 'afterburn', player: true }], ['maneuverEnd', { id: 'ramspeed', hit: false, player: true }], ['fling'],
+    ['ready', { what: 'gadget', player: true }], ['denied', { reason: 'cooldown', player: true }], ['denied', { reason: 'ordnance', player: true }], ['denied', { reason: 'blocked', player: true }], ['denied', { reason: 'stunned', player: true }],
+    ['telegraph', { kind: 'ram' }], ['telegraph', { kind: 'storm' }], ['telegraph', { kind: 'blink', dur: 0.3 }], ['collision', { player: true }], ['collision', { boing: true, player: true }], ['crash', { player: true, x: 1500, y: -1300 }], ['crash', { player: true, x: -4000, y: 0 }], ['ram', { player: true }], ['bonk', { ship: 'S' }]],
+  '6.5 Ships': [['bossPhase', { phase: 2 }]],
+  '6.6 Missions': [['missionStage', { idx: 1 }], ['missionFail'], ['scanTick', { prog: 0.5 }], ['scanDone'], ['pickup', { skin: 'gold' }], ['pickupSeen'], ['gate', { n: 2, of: 2 }], ['boardTick', { prog: 0.3 }], ['boarded'], ['disabled', { ship: 'S' }],
+    ['alarm'], ['suspicion', { v: 0.5 }], ['flareWarn', { secs: 3 }], ['flare'], ['convoySafe', { ship: 'S' }], ['wave', { n: 1, of: 3 }], ['incoming', { secs: 3 }], ['shieldPop', { ship: 'S' }], ['bonus', { won: true }], ['bonus', { won: false }], ['horn', { n: 1 }]],
+  '6.7 Campaign': [['rep'], ['repTier', { faction: 'men', from: 'NEUTRAL', to: 'FRIENDLY' }], ['repTier', { faction: 'pirates', from: 'NEUTRAL', to: 'WARY' }], ['pledge', { faction: 'plush' }], ['homePort', { planet: 'bambu' }], ['dock', { planet: 'grizzelda', home: false }],
+    ['openCrew'], ['nudge', { name: 'swap' }], ['tip'], ['tipDone'], ['missionDone'], ['install', { line: 'heavy', id: 'kegs', mk: 3 }], ['refit'], ['hullBuy', { id: 'fantasy3' }], ['trophy'], ['fx', { name: 'confetti' }]],
+};
+function catalogue(errs) {
+  const sc = makeScenario(), A = spyAudio(errs), r = new AudioRouter(A);
+  const ships = { S: { id: 11, type: 'fighter', faction: 'pirates', x: 300, y: 0, alive: true }, M: { id: 12, type: 'frigate', faction: 'fantasy', x: 500, y: 0 }, L: { id: 13, type: 'flagship', faction: 'men', x: 700, y: 0 }, P: sc.P };
+  const out = {};
+  for (const [grp, list] of Object.entries(CATALOGUE)) {
+    out[grp] = list.map(([type, p = {}]) => {
+      r.log = [];
+      const ev = { type, x: 200, y: 100, ...p };
+      if (typeof ev.ship === 'string') ev.ship = ships[ev.ship];
+      const n0 = A.stings.length;
+      try { r.event(ev, sc.w); } catch (e) { errs.push(`event ${type} threw: ${e.message}`); }
+      const sounds = [...new Set(r.log.filter((l) => !l.startsWith('sting')).map((l) => l.split(' → ')[1]))];
+      for (const s of A.stings.slice(n0)) sounds.push('sting ' + s);
+      const tag = Object.entries(p).filter(([k]) => k !== 'player' && k !== 'x' && k !== 'y' && k !== 'pts' && k !== 'targets').map(([k, v]) => (typeof v === 'object' ? k : `${k}:${v}`)).join(' ');
+      return { type, tag: (p.player ? 'crew ' : '') + tag, sounds };
+    });
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------- self-test
+function selfTest() {
+  const errs = [], res = {};
+  const cat = catalogue(errs);
+  res.catalogue = cat;
+  const all = Object.values(cat).flat();
+  res.events = all.length; res.sounding = all.filter((e) => e.sounds.length).length;
+  const quietOk = new Set(['msg', 'text', 'save', 'newGame', 'playerDead', 'spark', 'wellOpen', 'flameOff', 'trailLit', 'fling', 'rep', 'openCrew', 'tip', 'trophy', 'suspicion', 'lockWarn', 'heavy', 'shot', 'denied']);
+  for (const e of all) if (!e.sounds.length && !quietOk.has(e.type)) errs.push(`event ${e.type} ${e.tag} made no sound`);
+  // the whole adventure on the spy engine, stepped at 30 fps: moods, loops and the muffle must all show up
+  const sc = makeScenario(), A = spyAudio(errs), r = new AudioRouter(A);
+  const moods = [], seen = new Set();
+  let T = 0;
+  for (let i = 0; i < LEN * 30; i++) {
+    const T1 = (i + 1) / 30;
+    sc.fire(T, T1, (ev) => r.event(ev, sc.w));
+    r.frame(sc.w, 1 / 30, { x: sc.P.x, y: sc.P.y, halfW: 900 });
+    if (moods[moods.length - 1] !== A.mood) moods.push(A.mood);
+    T = T1;
+  }
+  for (const s of A.stings) seen.add(s);
+  res.moodPath = moods.join(' → ');
+  res.loopsPeak = Object.fromEntries(Object.entries(A.loops).map(([k, v]) => [k, +v.toFixed(2)]));
+  res.muffleMax = A.muffle; res.stings = [...seen];
+  for (const m of ['explore', 'combat', 'boss', 'dock_plush+home']) if (!moods.includes(m)) errs.push(`the adventure never reached mood ${m} (${res.moodPath})`);
+  for (const l of [...LOOP_NAMES, 'thrust']) if (!(A.loops[l] > 0.3)) errs.push(`loop ${l} never came on (peak ${A.loops[l] || 0})`);
+  if (A.muffle < 2) errs.push('the bubble never muffled the sound');
+  for (const s of ['bossPhase', 'allyTier', 'homePort']) if (!seen.has(s)) errs.push('the adventure never played sting ' + s);
+  // title mode switches the loops off and plays the title music
+  r.frame(null, 0.016, null, 'title');
+  if (A.mood !== 'title') errs.push('title mode did not pick the title mood');
+  res.errors = errs; res.ok = errs.length === 0;
+  return res;
+}
+
+// ---------------------------------------------------------------- live
+const audio = new GameAudio();
+const router = new AudioRouter(audio);
+router.log = [];
+let sc = makeScenario(), T = Math.max(0, Math.min(LEN - 0.01, +(params.get('t') || 0))), lastNow = performance.now();
+sc.pose(T);
+const pings = [];
+let played = 0, lastPan = 0, frameNow = performance.now();
+const origSfxIn = audio.sfxIn.bind(audio);
+audio.sfxIn = (d, n, v, p, pan, a) => { const ok = origSfxIn(d, n, v, p, pan, a); if (ok) { played++; lastPan = pan; } return ok; };
+const startAudio = () => { if (params.get('mute')) return; audio.start(); };
+startAudio();
+$('hear').onclick = () => { audio.start(); if (audio.ctx && audio.ctx.state === 'suspended') audio.ctx.resume(); };
+$('restart').onclick = () => { sc = makeScenario(); T = 0; router.reset(); sc.pose(0); };
+for (const [t0] of CHAPTERS) { const i = document.createElement('i'); i.style.left = (t0 / LEN) * 100 + '%'; $('tl').append(i); }
+const cur = document.createElement('div'); cur.className = 'cur'; $('tl').append(cur);
+const LOOPS = ['thrust', ...LOOP_NAMES];
+for (const n of LOOPS) $('loops').insertAdjacentHTML('beforeend', `<div class="lp"><div class="row"><b>${n}</b><span id="lv_${n}">0</span></div><div class="bar"><i id="lb_${n}"></i></div></div>`);
+
+function send(ev) {
+  const n = router.log.length;
+  router.event(ev, sc.w);
+  const s = ev.ship && typeof ev.ship === 'object' ? ev.ship : null;
+  const x = ev.x ?? (ev.pts ? ev.pts[0] : s ? s.x : sc.P.x), y = ev.y ?? (ev.pts ? ev.pts[1] : s ? s.y : sc.P.y);
+  const names = router.log.slice(n).map((l) => l.split(' → ')[1]);
+  if (names.length) pings.push({ x, y, t: frameNow, label: [...new Set(names)].join(' + ') });
+}
+
+// ---------------------------------------------------------------- drawing
+const cv = $('world'), g = cv.getContext('2d'), W = cv.width, H = cv.height, K = (W / 2 - 18) / 1900;
+const stars = Array.from({ length: 140 }, (_, i) => [((i * 7919) % 1000) / 1000, ((i * 104729) % 997) / 997, 0.3 + ((i * 31) % 7) / 10]);
+function draw(now) {
+  const w = sc.w, P = sc.P, sx = (x) => W / 2 + (x - P.x) * K, sy = (y) => H / 2 + (y - P.y) * K;
+  g.fillStyle = '#060918'; g.fillRect(0, 0, W, H);
+  for (const [a, b, s] of stars) { g.fillStyle = `rgba(200,220,255,${0.25 * s})`; g.fillRect(((a * W - P.x * K * 0.2) % W + W) % W, ((b * H - P.y * K * 0.2) % H + H) % H, 1.6 * s, 1.6 * s); }
+  g.setLineDash([6, 8]); g.strokeStyle = 'rgba(143,163,199,0.35)'; g.lineWidth = 1.5;
+  g.beginPath(); g.arc(W / 2, H / 2, 1900 * K, 0, Math.PI * 2); g.stroke(); g.setLineDash([]);
+  g.fillStyle = 'rgba(143,163,199,0.55)'; g.font = '600 11px system-ui'; g.fillText('you can hear this far (1,900 u)', W / 2 - 80, H / 2 - 1900 * K - 6 + 18);
+  // planet
+  for (const p of w.planets) { g.fillStyle = '#ffc4e6'; g.beginPath(); g.arc(sx(p.x), sy(p.y), p.radius * K, 0, Math.PI * 2); g.fill(); g.fillStyle = '#16182b'; g.fillText(p.id, sx(p.x) - 26, sy(p.y) + 4); }
+  // beacon
+  for (const b of w.props) if (b.state === 'next') { const k = (now / 1200) % 1; g.strokeStyle = `rgba(255,211,77,${1 - k})`; g.lineWidth = 2; g.beginPath(); g.arc(sx(b.x), sy(b.y), 8 + k * 26, 0, Math.PI * 2); g.stroke(); g.fillStyle = '#ffd34d'; g.beginPath(); g.arc(sx(b.x), sy(b.y), 6, 0, Math.PI * 2); g.fill(); }
+  // wells
+  for (const e of w.wells) {
+    const k = e.t / e.dur;
+    g.strokeStyle = '#b56bff'; g.lineWidth = 2;
+    for (let i = 0; i < 3; i++) { g.beginPath(); g.arc(sx(e.x), sy(e.y), (e.r * K) * (1 - ((now / 900 + i / 3) % 1)) * (1 - 0.6 * k), 0, Math.PI * 2); g.stroke(); }
+    g.fillStyle = '#1a0830'; g.beginPath(); g.arc(sx(e.x), sy(e.y), 7, 0, Math.PI * 2); g.fill();
+  }
+  // flames
+  for (const f of w.flames) {
+    const gr = g.createRadialGradient(sx(f.x), sy(f.y), 4, sx(f.x), sy(f.y), f.len * K);
+    gr.addColorStop(0, 'rgba(255,240,170,0.95)'); gr.addColorStop(0.5, 'rgba(255,140,40,0.7)'); gr.addColorStop(1, 'rgba(255,60,20,0)');
+    g.fillStyle = gr; g.beginPath(); g.moveTo(sx(f.x), sy(f.y)); g.arc(sx(f.x), sy(f.y), f.len * K, f.a - f.half, f.a + f.half); g.closePath(); g.fill();
+  }
+  // beams
+  for (let i = 0; i < w.beams.n; i++) { const b = w.beams[i]; g.strokeStyle = `rgba(120,230,255,${0.6 + 0.4 * Math.sin(now / 40)})`; g.lineWidth = 3 + 3 * b.heat; g.beginPath(); g.moveTo(sx(b.x1), sy(b.y1)); g.lineTo(sx(b.x2), sy(b.y2)); g.stroke(); }
+  // ships
+  for (const s of w.ships) {
+    if (!s.alive) continue;
+    const r = Math.max(11, s.radius * K * 2.4), col = s.isPlayer ? '#ffd34d' : s.skin === 'bee' ? '#ffe066' : FCOL[s.faction] || '#ccc';
+    g.save(); g.translate(sx(s.x), sy(s.y)); g.rotate(s.a);
+    g.fillStyle = col; g.strokeStyle = '#0b1030'; g.lineWidth = 2;
+    g.beginPath(); g.moveTo(r, 0); g.lineTo(-r * 0.7, r * 0.65); g.lineTo(-r * 0.35, 0); g.lineTo(-r * 0.7, -r * 0.65); g.closePath(); g.fill(); g.stroke();
+    g.restore();
+    if (s.boss) { g.fillStyle = '#ffd34d'; g.font = '700 12px system-ui'; g.fillText('flagship · phase ' + s.ai.phaseIdx, sx(s.x) - 50, sy(s.y) - r - 8); }
+    if (s.skin === 'bee') { g.fillStyle = '#ffe066'; g.font = '600 11px system-ui'; g.fillText('bzz', sx(s.x) + 10, sy(s.y) - 8); }
+  }
+  if (P.bubStage) { g.strokeStyle = 'rgba(160,220,255,0.8)'; g.fillStyle = 'rgba(160,220,255,0.12)'; g.lineWidth = 2; g.beginPath(); g.arc(W / 2, H / 2, 16 + 7 * P.bubStage, 0, Math.PI * 2); g.fill(); g.stroke(); }
+  // pings
+  for (let i = pings.length - 1; i >= 0; i--) {
+    const p = pings[i], k = Math.max(0, (now - p.t) / 1400);
+    if (k > 1) { pings.splice(i, 1); continue; }
+    g.strokeStyle = `rgba(255,211,77,${1 - k})`; g.lineWidth = 2; g.beginPath(); g.arc(sx(p.x), sy(p.y), 6 + k * 34, 0, Math.PI * 2); g.stroke();
+    g.font = '700 12px system-ui'; g.lineWidth = 3; g.strokeStyle = `rgba(6,9,24,${1 - k})`; g.fillStyle = `rgba(255,246,200,${1 - k})`;
+    g.strokeText(p.label, sx(p.x) + 10, sy(p.y) - 10 - k * 14); g.fillText(p.label, sx(p.x) + 10, sy(p.y) - 10 - k * 14);
+  }
+  // hp
+  g.fillStyle = 'rgba(234,242,255,0.8)'; g.font = '600 12px system-ui'; g.fillText(`hull ${Math.round(P.hp)}%`, 14, H - 14);
+}
+
+function frame(now) {
+  requestAnimationFrame(frame);
+  const dt = Math.min(0.05, Math.max(0, now - lastNow) / 1000); lastNow = now; frameNow = now;
+  let T1 = T + dt;
+  if (T1 >= LEN) { sc.fire(T, LEN, send); sc = makeScenario(); router.reset(); T = 0; T1 = dt; }
+  sc.fire(T, T1, send); T = T1;
+  router.frame(sc.w, dt, { x: sc.P.x, y: sc.P.y, halfW: 900 });
+  draw(now);
+  // the panels
+  const ch = [...CHAPTERS].reverse().find(([t0]) => T >= t0);
+  $('chapter').innerHTML = `<b>${ch[1]}</b> · ${ch[2]} · ${T.toFixed(1)} s`;
+  cur.style.left = (T / LEN) * 100 + '%';
+  $('mood').textContent = audio.mood;
+  $('moodMeta').innerHTML = `faction motif <b>${audio.mood.startsWith('dock_') ? audio.mood.slice(5) : '—'}</b> · home tune <b>${audio.seq.home ? 'on' : 'off'}</b><br>boss phase <b>${audio.mood === 'boss' ? audio.seq.phase : '—'}</b> · battle timer <b>${Math.max(0, router.combatT).toFixed(1)} s</b>`;
+  for (const n of LOOPS) {
+    const L = n === 'thrust' ? { level: audio.thrustV, pitch: 1 } : audio.loops[n] || { level: 0, pitch: 1 };
+    $('lb_' + n).style.width = Math.min(100, (L.level / (n === 'thrust' ? 1.6 : 1)) * 100) + '%';
+    $('lv_' + n).textContent = L.level > 0.005 ? `${L.level.toFixed(2)} · ×${L.pitch.toFixed(2)}` : 'off';
+  }
+  $('muffle').textContent = ['open', '1,800 Hz', '900 Hz'][audio.muffle] || audio.muffle;
+  $('voices').textContent = `${audio.ctx ? audio.voices() : 0} / 28`;
+  $('count').textContent = played;
+  $('panDot').style.left = (50 + lastPan * 50) + '%';
+  $('log').innerHTML = router.log.slice(-14).reverse().map((l) => { const [e, s] = l.split(' → '); return `<div>${s} <span>← ${e}</span></div>`; }).join('');
+  if (router.log.length > 400) router.log.splice(0, 300);
+}
+
+// ---------------------------------------------------------------- go
+const res = selfTest();
+window.__routerTest = res;
+const groups = $('groups');
+for (const [grp, list] of Object.entries(res.catalogue)) {
+  const el = document.createElement('div'); el.className = 'grp';
+  el.innerHTML = `<h4>${grp}</h4>` + list.map((e) => `<div class="ev${e.sounds.length ? '' : ' quiet'}"><b>${e.type}</b>${e.tag ? ' ' + e.tag : ''} → ${e.sounds.length ? e.sounds.join(', ') : 'silent'}</div>`).join('');
+  groups.append(el);
+}
+$('info').innerHTML = `<b>${res.events}</b> sample events · <b>${res.sounding}</b> make a sound · the adventure's moods: <b>${res.moodPath}</b>`;
+const rep = $('report');
+rep.className = res.ok ? 'ok' : 'bad';
+rep.textContent = res.ok
+  ? `Self-test passed: every event of 90 §6 routes to sounds sfx.js has; the adventure reaches every mood, lights all ${LOOP_NAMES.length + 1} loops, muffles inside the bubble (stage ${res.muffleMax}) and plays the stings ${res.stings.join(', ')}.`
+  : 'Self-test FAILED:\n' + res.errors.join('\n');
+if (!res.ok) console.error('router self-test failed', res.errors);
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

@@ -1,0 +1,233 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<link rel="icon" href="data:,">
+<title>Galaxia Crew: station dock preview</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #05061a; overflow: hidden; }
+  canvas { position: fixed; left: 0; top: 0; width: 100vw; height: 100vh; display: block; }
+  #hud { background: radial-gradient(ellipse at center, rgba(5,6,26,0) 55%, rgba(5,6,26,0.28) 100%); }
+</style>
+</head>
+<body>
+<canvas id="bg"></canvas>
+<canvas id="hud"></canvas>
+<script type="module">
+// Station dock preview (dock.js + hudkit.js), no game needed.
+// URL: ?state=calm|combat|damaged  &p=1|2|3  &devs=pad,kb1,kb2  &own=0,1,2 (seat per helm,weapons,eng)
+//      &hints=0  &stock=1 (fresh Adventurers ship)  &t=<seconds> (freeze the clock)  &check=1 (70 11.3 layout check)
+// window.__dock = { kit, dock, ui, w, ready }; window.__dockCheck = { cases, fails, failures } after check=1;
+// window.__stop = true pauses the preview's own drawing.
+import { HudKit, ICON_NAMES } from '../src/render/hudkit.js';
+import { Dock, DOCK_CHIPS } from '../src/render/dock.js';
+
+const Q = new URLSearchParams(location.search);
+const STATE = Q.get('state') || 'combat';
+const NP = Math.max(1, Math.min(3, +(Q.get('p') || 3)));
+const HINTS = Q.get('hints') !== '0';
+const FREEZE = Q.has('t') ? +Q.get('t') : null;
+
+// ---------------------------------------------------------------- fake sim state (90 3.2 shapes)
+const st = (id, integ = 100, offline = false) => ({ id, lx: 0, ly: 0, integ, offline, hitT: 0, safeUntil: 0, latched: false });
+const stations = (o = {}) => ['helm', 'engine', 'reactor', 'guns', 'heavy'].map((id) => st(id, o[id] ?? 100, (o[id] ?? 100) <= 0));
+const pool = (charge, cooldown, activeT = 0, activeMax = 1, charges = 1) => ({ charge, cooldown, charges, activeT, activeMax });
+
+function makePlayer(state) {
+  const base = {
+    id: 1, type: 'player', isPlayer: true, alive: true, team: 'P', x: 1800, y: -600, a: -0.4, vx: 0, vy: 0, radius: 36,
+    stations: stations(), ctl: { sub: null, repair: null }, eng: { row: 'guns', pick: 'auto' },
+    gun: { on: false, beamOn: false }, heavy: { cd: 0, cdMax: 4, live: [] }, gadget: pool(1, 1), maneuver: pool(1, 1),
+    burnT: 0, bubT: 0, bubN: 0, bubStage: 0, stunT: 0, jamT: 0, bonusPips: 0, radarBonus: 0, powerAge: { guns: 4, engines: 2, shields: 3, radar: 1 },
+  };
+  if (Q.get('stock') === '1') return { ...base, model: 'tricannon', hullId: 'tricannon', cls: 1, K: 1, pips: 6, vmax: 470, vx: 90, vy: -40,
+    hp: 110, maxHp: 110, power: { guns: 2, engines: 2, shields: 1, radar: 1 }, energy: 100, warp: 55, focus: 'even', foreShare: 0.5,
+    tech: { gun: { id: 'plasma', mk: 1 }, heavy: null, defense: null, drive: null } };
+  if (state === 'calm') return { ...base, model: 'men2', hullId: 'men2', cls: 2, K: 2, pips: 7, vmax: 450, vx: 110, vy: -50, radarBonus: 1,
+    hp: 240, maxHp: 240, power: { guns: 2, engines: 2, shields: 2, radar: 1 }, energy: 100, warp: 100, focus: 'even', foreShare: 0.5,
+    tech: { gun: { id: 'disint', mk: 1 }, heavy: null, defense: { id: 'aegis', mk: 1 }, drive: { id: 'blink', mk: 3 } },
+    gadget: pool(18, 18), maneuver: pool(12, 12, 0, 1, 2) };
+  if (state === 'damaged') return { ...base, model: 'rustbucket', hullId: 'rustbucket', cls: 1, K: 1, pips: 6, vmax: 450, vx: -60, vy: 140,
+    hp: 24, maxHp: 130, power: { guns: 3, engines: 0, shields: 2, radar: 1 }, energy: 9, warp: 100, focus: 'aft', foreShare: 0.2,
+    stations: stations({ helm: 55, engine: 0, reactor: 0, guns: 38, heavy: 72 }), burnT: 4.2, burnDps: 3, jamT: 3,
+    ctl: { sub: 'engine', repair: 'engine' }, eng: { row: 'repair', pick: 'engine' },
+    tech: { gun: { id: 'scrap', mk: 2 }, heavy: { id: 'swarm', mk: 1 }, defense: { id: 'nanostitch', mk: 2 }, drive: { id: 'boosters', mk: 1 } },
+    heavy: { cd: 0, cdMax: 6, live: [] }, gadget: pool(9, 20), maneuver: pool(4, 14) };
+  // combat
+  return { ...base, model: 'fantasy2', hullId: 'fantasy2', cls: 2, K: 2, pips: 8, bonusPips: 1, vmax: 440, vx: 230, vy: -180,
+    hp: 171, maxHp: 270, power: { guns: 3, engines: 2, shields: 1, radar: 1 }, energy: 64, warp: 42, focus: 'fore', foreShare: 0.55,
+    stations: stations({ helm: 100, engine: 81, reactor: 100, guns: 52, heavy: 100 }), ctl: { sub: 'weapons', repair: null }, eng: { row: 'shields', pick: 'auto' },
+    tech: { gun: { id: 'storm', mk: 2 }, heavy: { id: 'kegs', mk: 3 }, defense: { id: 'plate', mk: 2 }, drive: { id: 'ram', mk: 1 } },
+    gun: { on: true }, heavy: { cd: 2.4, cdMax: 4, live: [] }, gadget: pool(0, 22, 2.6, 4), maneuver: pool(7, 12), bubT: 2.2, bubN: 1.4, bubStage: 1 };
+}
+function makeLock(state, p) {
+  if (state === 'calm' || Q.get('stock') === '1') return null;
+  if (state === 'damaged') return { id: 77, type: 'turret', name: 'Grumpy Turret', faction: 'pirates', alive: true, x: p.x + 300, y: p.y - 120, a: 2.6,
+    hp: 160, maxHp: 220, armor: 0.3, shCap: 90, shCapBase: 90, shFore: 60, shAft: 0, capFore: 90, capAft: 0, oneArc: true, focus: 'fore',
+    stations: [st('reactor', 45), st('guns', 0, true)], burnT: 0, stunT: 0, jamT: 0, bubT: 0, capture: false };
+  return { id: 42, type: 'frigate', name: 'Professor Snootington', faction: 'men', boss: true, alive: true, x: p.x + 420, y: p.y - 90, a: Math.PI - 0.5,
+    hp: 96, maxHp: 170, armor: 0.12, shCap: 154, shCapBase: 154, shFore: 98, shAft: 0, capFore: 116, capAft: 38, focus: 'fore',
+    stations: [st('helm'), st('engine', 34), st('reactor'), st('guns', 0, true), st('heavy', 90)], burnT: 3.4, stunT: 1.2, jamT: 0, bubT: 0 };
+}
+function makeHint(state) {
+  if (state === 'calm' || Q.get('stock') === '1') return null;
+  if (state === 'damaged') return { holdFire: true, advice: { helm: 'Slip past the guards', weapons: 'HOLD FIRE', eng: 'Keep the noise down' },
+    noise: { now: 3, max: 2 }, focus: 'sun', targets: [], power: [['engines', 2]] };
+  return { advice: { helm: 'Keep it in front of you', weapons: 'Target ENGINE, then STOP', eng: 'RADAR 2+ to see its parts' },
+    part: 'engine', targets: [42], power: [['radar', 2]], focus: 'fore', speedMax: 0 };
+}
+const player = makePlayer(STATE);
+const w = {
+  t: 0, player, lock: makeLock(STATE, player),
+  c: STATE === 'damaged' ? { cells: 0, rations: 0, ordnance: 0 } : STATE === 'calm' ? { cells: 3, rations: 10, ordnance: 8 } : { cells: 2, rations: 6, ordnance: 4 },
+};
+
+// seats: p=1 solo captain; p=2 pilot+gunner and engineer; p=3 one station each (override with own= and devs=)
+const OWN = { 1: [0, 0, 0], 2: [0, 0, 1], 3: [0, 1, 2] }[NP];
+const own = (Q.get('own') || '').split(',').filter(Boolean).map(Number);
+const owner = { helm: own[0] ?? OWN[0], weapons: own[1] ?? OWN[1], eng: own[2] ?? OWN[2] };
+const DEVS = { 1: ['kb1'], 2: ['pad', 'kb1'], 3: ['pad', 'kb1', 'kb2'] }[NP];
+const devs = (Q.get('devs') ? Q.get('devs').split(',') : DEVS).concat([null, null, null]).slice(0, 3);
+
+const ui = {
+  t: 0, hint: makeHint(STATE), owner, devs, hints: HINTS,
+  hold: { cell: STATE === 'combat' ? 0.55 : 0, safeFire: STATE === 'damaged' ? 0.6 : 0, safeHeavy: 0 },
+  warpBlocked: (ww) => (ww.player.warp < 100 ? 'Warp drive charging' : STATE === 'damaged' ? 'Enemies too close' : null),
+  toast: Q.get('toast') ? { text: 'New controller! Press', chip: 'Back' } : null,
+};
+
+// ---------------------------------------------------------------- canvases
+const bg = document.getElementById('bg'), hud = document.getElementById('hud');
+const kit = new HudKit(hud.getContext('2d'));
+const dock = new Dock(kit);
+let W = 0, H = 0, dpr = 1;
+function resize() {
+  W = innerWidth; H = innerHeight; dpr = Math.min(2, devicePixelRatio || 1);
+  for (const cv of [bg, hud]) { cv.width = Math.round(W * dpr); cv.height = Math.round(H * dpr); }
+  kit.resize(W, H, dpr);
+  drawBackdrop();
+}
+
+// A still of open space with the crew's ship in the free view, so the dock is judged in context.
+function drawBackdrop() {
+  const c = bg.getContext('2d'), k = kit.k, Wu = kit.Wu, Hu = kit.Hu;
+  c.setTransform(dpr, 0, 0, dpr, 0, 0);
+  const g = c.createLinearGradient(0, 0, 0, H);
+  g.addColorStop(0, '#0b0f2e'); g.addColorStop(0.6, '#070a22'); g.addColorStop(1, '#05061a');
+  c.fillStyle = g; c.fillRect(0, 0, W, H);
+  let seed = 7;
+  const rnd = () => ((seed = (seed * 16807) % 2147483647) / 2147483647);
+  for (const [x, y, r, col] of [[0.22, 0.35, 0.45, 'rgba(120,70,200,0.22)'], [0.78, 0.25, 0.4, 'rgba(40,120,200,0.18)'], [0.6, 0.7, 0.5, 'rgba(200,80,150,0.10)']]) {
+    const n = c.createRadialGradient(x * W, y * H, 0, x * W, y * H, r * W);
+    n.addColorStop(0, col); n.addColorStop(1, 'rgba(0,0,0,0)'); c.fillStyle = n; c.fillRect(0, 0, W, H);
+  }
+  for (let i = 0; i < 420; i++) {
+    const r = rnd() < 0.9 ? 0.6 + rnd() * 0.8 : 1.4 + rnd() * 1.2;
+    c.globalAlpha = 0.35 + rnd() * 0.65; c.fillStyle = rnd() < 0.15 ? '#ffe9c4' : rnd() < 0.3 ? '#bfe3ff' : '#ffffff';
+    c.beginPath(); c.arc(rnd() * W, rnd() * H, r * Math.max(1, k * 0.8), 0, Math.PI * 2); c.fill();
+  }
+  c.globalAlpha = 1;
+  // a planet top right
+  const px = W * 0.83, py = H * 0.36, pr = 70 * k;
+  const pg = c.createRadialGradient(px - pr * 0.4, py - pr * 0.4, pr * 0.1, px, py, pr);
+  pg.addColorStop(0, '#ffd9f0'); pg.addColorStop(1, '#b45a9a');
+  c.fillStyle = 'rgba(255,170,230,0.18)'; c.beginPath(); c.arc(px, py, pr * 1.18, 0, Math.PI * 2); c.fill();
+  c.fillStyle = pg; c.beginPath(); c.arc(px, py, pr, 0, Math.PI * 2); c.fill();
+  // the crew's ship in the middle of the free view (70 3.3: centre y = 52 + Hf / 2)
+  const sx = W / 2, sy = (52 + (Hu - 202) / 2) * k, sr = 30 * k;
+  c.save(); c.translate(sx, sy); c.rotate(-0.4);
+  c.strokeStyle = 'rgba(90,200,255,0.25)'; c.lineWidth = 2 * k;
+  c.beginPath(); c.arc(0, 0, sr * 1.8, -1.3, 1.3); c.stroke(); c.beginPath(); c.arc(0, 0, sr * 1.8, Math.PI - 1.3, Math.PI + 1.3); c.stroke();
+  c.strokeStyle = '#5ac8ff'; c.lineWidth = 5 * k; c.beginPath(); c.arc(0, 0, sr * 1.8, -0.9, 0.9); c.stroke();
+  c.fillStyle = 'rgba(255,170,80,0.55)'; c.beginPath(); c.ellipse(-sr * 1.25, 0, sr * 0.5, sr * 0.22, 0, 0, Math.PI * 2); c.fill();
+  c.fillStyle = '#9a6a3e'; c.strokeStyle = '#140c06'; c.lineWidth = 2.5 * k;
+  c.beginPath(); c.moveTo(sr * 1.3, 0); c.lineTo(-sr * 0.4, -sr * 0.8); c.lineTo(-sr, -sr * 0.6); c.lineTo(-sr * 0.7, 0); c.lineTo(-sr, sr * 0.6); c.lineTo(-sr * 0.4, sr * 0.8); c.closePath();
+  c.fill(); c.stroke();
+  c.fillStyle = '#6fe36a'; c.beginPath(); c.moveTo(sr * 1.3, 0); c.lineTo(sr * 0.4, -sr * 0.3); c.lineTo(sr * 0.4, sr * 0.3); c.closePath(); c.fill();
+  c.fillStyle = '#9dffb0'; c.beginPath(); c.arc(sr * 0.1, 0, sr * 0.18, 0, Math.PI * 2); c.fill();
+  c.restore();
+}
+
+// ---------------------------------------------------------------- animation of the fake state
+const t0 = performance.now();
+let lastEv = 0;
+function animate(t) {
+  w.t = t; ui.t = t;
+  const p = w.player;
+  if (STATE === 'combat') {
+    p.energy = 40 + 30 * (0.5 + 0.5 * Math.sin(t * 0.9));
+    p.heavy.cd = 4 - ((t * 0.7) % 5.2); if (p.heavy.cd < 0) p.heavy.cd = 0;
+    p.foreShare = 0.5 + 0.3 * Math.min(1, (t % 4) / 3);
+    p.gadget.activeT = Math.max(0, 2.6 - (t % 6) * 0.4);
+    p.maneuver.charge = Math.min(12, 7 + (t % 9));
+    ui.hold.cell = (t * 0.5) % 1;
+    if (t - lastEv > 4) { lastEv = t; dock.event({ type: 'ready', what: 'maneuver', player: true }); }
+  } else if (STATE === 'damaged') {
+    ui.hold.safeFire = (t * 0.8) % 1;
+  }
+}
+
+function frame() {
+  if (!window.__stop) {   // scripted checks set __stop to draw on the canvas themselves
+    const t = FREEZE ?? (performance.now() - t0) / 1000;
+    animate(t);
+    kit.begin();
+    dock.draw(kit, w, ui);
+  }
+  requestAnimationFrame(frame);
+}
+
+// ---------------------------------------------------------------- 70 11.3: nothing leaves its dock panel
+function runCheck() {
+  kit.resize(1280, 720, 1);
+  const fails = [];
+  let cases = 0, zoneBoxes = 0;
+  kit.probe = (x, y, bw, bh) => {
+    const Z = dock.zone;
+    if (!Z) return;
+    zoneBoxes++;
+    if (x < Z.x - 0.5 || y < Z.y - 0.5 || x + bw > Z.x + Z.w + 0.5 || y + bh > Z.y + Z.h + 0.5) {
+      if (fails.length < 40) fails.push(`${cur}: box (${x.toFixed(1)}, ${y.toFixed(1)}, ${bw.toFixed(1)}, ${bh.toFixed(1)}) leaves (${Z.x}, ${Z.y}, ${Z.w}, ${Z.h})`);
+      fails.n = (fails.n || 0) + 1;
+    }
+  };
+  let cur = '';
+  const LINE_ITEMS = { gun: ['plasma', 'disint', 'bubble', 'storm', 'scrap'], heavy: ['singularity', 'swarm', 'dragonfire', 'kegs'],
+    defense: ['aegis', 'nanostitch', 'plate', 'smoke'], drive: ['blink', 'springy', 'ram', 'boosters'] };
+  // the seven combinations as owner maps for seat 0 (the device under test); other stations go to seat 1 (pad)
+  const COMBOS = { CAPTAIN: [0, 0, 0], 'PILOT+GUNNER': [0, 0, 1], HELM: [0, 1, 1], WEAPONS: [1, 0, 1], ENGINEERING: [1, 1, 0], 'HELM+ENG': [0, 1, 0], 'WEAPONS+ENG': [1, 0, 0] };
+  const states = ['calm', 'combat', 'damaged'];
+  const longName = 'Admiral Sir Wobblebottom the Unbelievably Magnificent';
+  for (const dev of ['pad', 'kb1', 'kb2']) for (const [combo, o] of Object.entries(COMBOS)) for (const sname of states) {
+    for (const line of Object.keys(LINE_ITEMS)) for (const id of LINE_ITEMS[line]) for (const mk of [1, 3]) {
+      const p = makePlayer(sname), L = makeLock(sname === 'calm' ? 'combat' : sname, p);
+      p.tech = { gun: { id: 'plasma', mk: 1 }, heavy: { id: 'dragonfire', mk: 3 }, defense: { id: 'aegis', mk: 3 }, drive: { id: 'boosters', mk: 3 } };
+      p.tech[line] = { id, mk };
+      p.burnT = 3; p.pips = 8; p.bonusPips = 2; p.radarBonus = 1;
+      p.heavy.cd = 12.4; p.heavy.cdMax = 14;
+      if (L) { L.name = longName; L.burnT = 12; L.stunT = 9; L.jamT = 15; L.bubT = 3; L.bubStage = 2; }
+      const ww = { t: 0, player: p, lock: L, c: { cells: 12, rations: 0, ordnance: 16 } };
+      const U = { t: 0.3, owner: { helm: o[0], weapons: o[1], eng: o[2] }, devs: [dev, 'pad', null], hints: true,
+        hint: { ...(makeHint('combat') || {}), holdFire: sname === 'damaged', noise: { now: 12, max: 10 }, speedMax: 150, point: { x: p.x, y: p.y }, radius: 500,
+          advice: { helm: 'Fly through every one of the glittery gates!', weapons: 'Mark the guards before they see you', eng: 'Strong shield to the sun, quickly now!' } },
+        hold: { cell: 0.5, safeFire: 0.5, safeHeavy: 0.5 }, warpBlocked: () => 'Cargo too fragile to warp anywhere today' };
+      cur = `${dev} ${combo} ${sname} ${line}=${id} mk${mk}`;
+      kit.begin();
+      dock.draw(kit, ww, U);
+      cases++;
+    }
+  }
+  kit.probe = null;
+  window.__dockCheck = { cases, boxes: zoneBoxes, fails: fails.n || 0, failures: fails, ok: !(fails.n > 0) };
+  console.log('dock check', JSON.stringify({ cases, boxes: zoneBoxes, fails: fails.n || 0 }));
+  resize();
+}
+
+addEventListener('resize', resize);
+resize();
+if (Q.get('check') === '1') runCheck();
+window.__dock = { kit, dock, ui, w, ready: true, icons: ICON_NAMES.length, chips: DOCK_CHIPS };
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

@@ -1,0 +1,82 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Galaxia Crew · dev pages</title>
+<link rel="icon" href="data:,">
+<style>
+  body { margin: 0; padding: 28px 40px 48px; background: #070818; color: #dfe6ff; font: 15px/1.45 "Arial Rounded MT Bold", "Nunito", ui-rounded, "Trebuchet MS", system-ui, sans-serif; }
+  h1 { margin: 0 0 4px; color: #ffd34d; font-size: 28px; }
+  p.sub { margin: 0 0 22px; color: #9aa6d6; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(330px, 1fr)); gap: 18px; }
+  section { background: #0f1230; border: 2px solid #232a5c; border-radius: 14px; padding: 14px 18px 12px; }
+  h2 { margin: 0 0 8px; font-size: 18px; color: #8fd0ff; }
+  ul { margin: 0; padding: 0; list-style: none; }
+  li { margin: 0 0 7px; }
+  a { color: #ffe27a; text-decoration: none; font-weight: 700; }
+  a:hover { text-decoration: underline; }
+  .more a { font-weight: 400; color: #c9b45e; font-size: 13px; margin-right: 8px; }
+  .what { display: block; color: #9aa6d6; font-size: 13px; }
+</style>
+</head>
+<body>
+<h1>Galaxia Crew dev pages</h1>
+<p class="sub">Every preview page in one place. Each one runs on its own, straight from the repo (no build step).</p>
+<div class="grid">
+
+<section>
+  <h2>Ships</h2>
+  <ul>
+    <li><a href="gallery.html?gallery=hulls&amp;stats=1">Gallery: player hulls</a><span class="what">All ten hulls, stock, with draw calls and triangles.</span>
+      <span class="more"><a href="gallery.html?gallery=npc">npc</a><a href="gallery.html?gallery=fleet">fleet</a><a href="gallery.html?gallery=tech&amp;hull=men2">tech</a><a href="gallery.html?gallery=marks">marks</a><a href="gallery.html?gallery=livery">livery</a><a href="gallery.html?gallery=matrix">matrix</a><a href="gallery.html?gallery=one&amp;hull=men3&amp;gun=disint3&amp;heavy=singularity3&amp;defense=aegis3&amp;drive=blink3">one</a><a href="gallery.html?gallery=grey">grey</a></span></li>
+    <li><a href="kit.html?view=play&amp;set=player">Ship kit</a><span class="what">The kit on its own: game camera, close-ups, colour check, icons.</span>
+      <span class="more"><a href="kit.html?view=close&amp;set=player">close</a><a href="kit.html?view=play&amp;set=npc">npc</a><a href="kit.html?view=close&amp;set=outposts">outposts</a><a href="kit.html?view=grey">grey</a><a href="kit.html?view=icons">icons</a></span></li>
+    <li><a href="shipview.html">Ship views</a><span class="what">Pretend sim ships flying, fighting, refitting and blowing up.</span>
+      <span class="more"><a href="shipview.html?ppu=1.6">zoomed</a><a href="shipview.html?scene=lineup">lineup</a><a href="shipview.html?scene=preview&amp;hull=men3&amp;gun=disint3&amp;highlight=gun">preview</a><a href="shipview.html?check=1">checks</a></span></li>
+  </ul>
+</section>
+
+<section>
+  <h2>World and effects</h2>
+  <ul>
+    <li><a href="world.html?view=sheet">Planets and the sun</a><span class="what">Seven fluffy planets, the sun in its shades, the belt.</span>
+      <span class="more"><a href="world.html?view=system">system</a><a href="world.html?view=sun&amp;ppu=0.5&amp;flare=warn">flare</a><a href="world.html?view=belt&amp;ppu=0.5&amp;ship=1&amp;speed=320">belt</a><a href="world.html?view=hopperion&amp;ppu=0.5&amp;ally=plush&amp;home=hopperion&amp;crown=1&amp;ship=1">home port</a><a href="world.html?view=sheet&amp;mood=HOSTILE">grumpy</a></span></li>
+    <li><a href="props.html?view=pickups">Mission props</a><span class="what">Pickups, beacons, weather, rocks and enemy bases.</span>
+      <span class="more"><a href="props.html?view=beacons">beacons</a><a href="props.html?view=weather">weather</a><a href="props.html?view=rocks">rocks</a><a href="props.html?view=structures">structures</a></span></li>
+    <li><a href="fx.html">Effects</a><span class="what">Explosions, shields, statuses and screen shakes on a loop.</span>
+      <span class="more"><a href="fx.html?shapes=1">shapes</a><a href="fx.html?grid=0">grid</a><a href="fx.html?stats=1">stats</a></span></li>
+  </ul>
+</section>
+
+<section>
+  <h2>HUD and faces</h2>
+  <ul>
+    <li><a href="hud.html?scene=fight&amp;players=3">HUD frame</a><span class="what">The whole in-flight HUD over a pretend fight.</span>
+      <span class="more"><a href="hud.html?scene=escort&amp;players=2">escort</a><a href="hud.html?scene=stealth">stealth</a><a href="hud.html?scene=done">done</a><a href="hud.html?scene=fight&amp;fx=1">with effects</a><a href="hud.html?selftest=1">self-test</a></span></li>
+    <li><a href="dock.html?state=combat&amp;p=3">Station dock</a><span class="what">HELM, WEAPONS and ENGINEERING panels in every state.</span>
+      <span class="more"><a href="dock.html?state=calm&amp;p=1">calm</a><a href="dock.html?state=damaged&amp;p=2">damaged</a><a href="dock.html?stock=1">fresh ship</a><a href="dock.html?check=1">layout check</a></span></li>
+    <li><a href="portraits.html?page=leaders">Portraits</a><span class="what">The seven leaders and the whole cast in every mood.</span>
+      <span class="more"><a href="portraits.html?page=cast">cast</a><a href="portraits.html?page=story">story</a><a href="portraits.html?page=hostile">hostile</a><a href="portraits.html?page=sizes">sizes</a></span></li>
+  </ul>
+</section>
+
+<section>
+  <h2>Sound</h2>
+  <ul>
+    <li><a href="audio.html">Sound test</a><span class="what">Every sound and loop, one button each.</span>
+      <span class="more"><a href="audio.html?selftest=1">self-test</a></span></li>
+    <li><a href="music.html">Music box</a><span class="what">Every mood and fanfare, drawn as pictures of sound.</span></li>
+    <li><a href="router.html">Audio router</a><span class="what">A pretend adventure: which sound plays for what.</span></li>
+  </ul>
+</section>
+
+<section>
+  <h2>The game</h2>
+  <ul>
+    <li><a href="../index.html">Play Galaxia Crew</a><span class="what">The real thing.</span></li>
+  </ul>
+</section>
+
+</div>
+</body>
+</html>

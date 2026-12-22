@@ -1,0 +1,502 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<link rel="icon" href="data:,">
+<title>Galaxia Crew · ship views</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #060818; overflow: hidden; }
+  canvas { position: fixed; inset: 0; width: 100vw; height: 100vh; display: block; }
+  #hud { pointer-events: none; }
+</style>
+</head>
+<body>
+<canvas id="gl"></canvas>
+<canvas id="hud"></canvas>
+<script type="module">
+// Preview page for src/render/shipview.js and src/render/preview.js: a handful of fake sim ships (90 3.2 shape) flown by a
+// small script through ShipLayer, the way main.js will drive it: events first, then sync, then render. The script plays
+// the parts of the sim and of the effects layer (60) that the views react to: moving, turning, aiming, firing, heavies,
+// gadgets, maneuvers, telegraphs, statuses, stations knocked out, hits, repairs, deaths (with the staged death scene
+// driven through pose and setFlash), respawns far away (the bake queue), a refit with the install pop, and a pledge
+// (livery and emblem). The top-right inset is ShipPreview cycling hulls, highlights, a ghost and the oath's wipe.
+//
+// URL parameters: ppu=1.0 (zoom, 70 3.0 units), ff=<s> (fast-forward the script before the first frame), freeze=1 (stop the
+// clock after ff), preview=0 (no inset), labels=0, check=1 (run the 50 13.2 checks; results in window.__dev.checks),
+// focus=<ship name> (centre the camera on another ship), scene=fight|lineup.
+import * as THREE from '../vendor/three.module.min.js';
+import { SHARED, setKitView } from '../src/render/shipkit.js';
+import { ShipLayer, ShipCache, ShipView } from '../src/render/shipview.js';
+import { ShipPreview } from '../src/render/preview.js';
+
+const q = new URLSearchParams(location.search);
+const PPU = Number(q.get('ppu') || 1.0);
+const LABELS = q.get('labels') !== '0';
+const SHOW_PREVIEW = q.get('preview') !== '0';
+const SCENE = q.get('scene') || 'fight';
+const TAU = Math.PI * 2;
+const hash = (n) => { const s = Math.sin(n * 127.1) * 43758.5; return s - Math.floor(s); };
+const wrap = (a) => { a %= TAU; return a > Math.PI ? a - TAU : a < -Math.PI ? a + TAU : a; };
+
+const glc = document.getElementById('gl'), hudc = document.getElementById('hud');
+const renderer = new THREE.WebGLRenderer({ canvas: glc, antialias: true });
+renderer.setPixelRatio(Math.min(2, devicePixelRatio || 1));
+renderer.setClearColor('#060818');
+renderer.autoClear = false;
+const ctx = hudc.getContext('2d');
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(46, 1, 20, 40000);
+let W = 0, H = 0, K = 1;
+function resize() {
+  W = innerWidth; H = innerHeight; K = Math.min(W / 1280, H / 720);
+  renderer.setSize(W, H, false);
+  hudc.width = W * (devicePixelRatio || 1); hudc.height = H * (devicePixelRatio || 1);
+  ctx.setTransform(devicePixelRatio || 1, 0, 0, devicePixelRatio || 1, 0, 0);
+  camera.aspect = W / H; camera.updateProjectionMatrix();
+}
+addEventListener('resize', resize); resize();
+
+// a few stars so motion reads (one draw call)
+{
+  const n = 900, pos = new Float32Array(n * 3);
+  for (let i = 0; i < n; i++) { pos[i * 3] = 4000 + (hash(i) - 0.5) * 9000; pos[i * 3 + 1] = -900 - hash(i + 0.5) * 600; pos[i * 3 + 2] = 1200 + (hash(i + 0.25) - 0.5) * 6000; }
+  const g = new THREE.BufferGeometry(); g.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+  const stars = new THREE.Points(g, new THREE.PointsMaterial({ color: '#8fa0d8', size: 1.6, sizeAttenuation: false }));
+  stars.frustumCulled = false; scene.add(stars);
+}
+
+const cache = new ShipCache();
+const layer = new ShipLayer(scene, { cache });
+const preview = new ShipPreview(renderer, cache);
+const C = { x: 4000, y: 1200 };   // the fight's centre; the sun (the warm side) is off to the west at the origin
+
+// ------------------------------------------------------------------ fake sim ships (90 3.2 shape)
+const w = { ships: [], events: [], player: null, t: 0 };
+let nextId = 1;
+const RADIUS = { tricannon: 26, rustbucket: 28, men2: 36, plush2: 36, fantasy2: 36, pirates2: 36, men3: 58, plush3: 58, fantasy3: 58, pirates3: 58,
+  scout: 15, fighter: 20, bulwark: 30, freighter: 38, turret: 22, outpost: 90, gen: 18 };
+const T = (id, mk = 1) => (id ? { id, mk } : null);
+function makeFake(o) {
+  const type = o.type, model = o.model;
+  const s = {
+    id: nextId++, type, model, hullId: model, cls: o.cls ?? 0, faction: o.faction, team: o.team || 'E', name: o.name,
+    livery: o.livery || o.faction, crown: false, isPlayer: !!o.isPlayer, boss: !!o.boss, alive: true, gone: false,
+    x: o.x, y: o.y, vx: 0, vy: 0, a: o.a || 0, radius: o.radius || RADIUS[type] || RADIUS[model] || 30, thrusting: 0.4,
+    hp: 100, maxHp: 100, stations: ['helm', 'engine', 'reactor', 'guns', 'heavy'].map((id) => ({ id, offline: false })),
+    tech: { gun: T(...(o.gun || ['plasma'])), heavy: o.heavy ? T(...o.heavy) : null, defense: o.defense ? T(...o.defense) : null, drive: o.drive ? T(...o.drive) : null },
+    gun: { cd: 0, heat: 0, on: false, beamOn: false }, heavy: { cd: 0, cdMax: 6 },
+    overT: 0, patchT: 0, braceT: 0, ramT: 0, afterT: 0, smokeFreshT: 0,
+    burnT: 0, bubStage: 0, stunT: 0, jamT: 0, invuln: 0, asleep: false, disabled: false, tele: null, spawnA: o.a || 0,
+    ctl: { aim: o.a || 0, brake: 0 }, ai: o.isPlayer ? null : { target: null },
+    // script state (not sim fields)
+    path: o.path, phase: o.phase || 0, fireEvery: o.fireEvery || 0.5, fireT: hash(nextId) * 0.5, barrel: 0, aimAt: o.aimAt || null,
+    heavyEvery: o.heavyEvery || 0, heavyT: 2 + hash(nextId + 3) * 3, gadgetT: 4 + hash(nextId + 5) * 4, maneuverT: 5 + hash(nextId + 7) * 4,
+    dieAt: o.dieAt || 0, respawn: o.respawn || 0, spec: o,
+  };
+  w.ships.push(s);
+  if (s.isPlayer) w.player = s;
+  return s;
+}
+const evlog = [];   // window.__dev.log: [t, type, ship name, id/kind] of every event, for picking screenshot moments
+const emit = (ev) => { w.events.push(ev); if (evlog.length < 400) evlog.push([+w.t.toFixed(2), ev.type, ev.ship ? ev.ship.name : '', ev.id || ev.kind || ev.line || '']); };
+
+// The cast. Paths are in units around C: [rx, ry, angular speed, phase offset] ellipses (ry < rx so they read top-down).
+const CAST = [
+  { name: 'Lancer (crew)', model: 'men2', type: 'player', cls: 2, faction: null, livery: 'adv', isPlayer: true, team: 'P', gun: ['disint', 2], heavy: ['singularity', 1], defense: ['aegis', 2], drive: ['blink', 1], path: [60, 40, 0.25, 0] },
+  { name: 'Snugglecraft', model: 'plush2', type: 'frigate', cls: 2, faction: 'plush', gun: ['bubble', 2], heavy: ['swarm', 2], defense: ['nanostitch', 1], drive: ['springy', 2], path: [330, 200, 0.35, 0.4] },
+  { name: 'Longship', model: 'fantasy2', type: 'frigate', cls: 2, faction: 'fantasy', gun: ['storm', 1], heavy: ['dragonfire', 2], defense: ['plate', 2], drive: ['ram', 2], path: [420, 250, -0.3, 2.2] },
+  { name: 'Marauder', model: 'pirates2', type: 'frigate', cls: 2, faction: 'pirates', gun: ['scrap', 2], heavy: ['kegs', 2], defense: ['smoke', 3], drive: ['boosters', 2], path: [520, 290, 0.22, 4.0], dieAt: 14, respawn: 3 },
+  { name: 'Destiny', model: 'men3', type: 'flagship', cls: 3, faction: 'men', boss: true, gun: ['disint', 1], heavy: ['singularity', 1], defense: ['aegis', 1], drive: ['blink', 1], path: [560, 120, 0.12, 1.2], dieAt: 26, respawn: 4 },
+  { name: 'Fighter M', model: 'fighter_men', type: 'fighter', faction: 'men', gun: ['disint', 1], path: [250, 170, 0.6, 1.0] },
+  { name: 'Fighter P', model: 'fighter_plush', type: 'fighter', faction: 'plush', gun: ['bubble', 1], path: [280, 160, -0.55, 3.1] },
+  { name: 'Fighter F', model: 'fighter_fantasy', type: 'fighter', faction: 'fantasy', gun: ['storm', 1], drive: ['ram', 1], path: [380, 230, 0.5, 5.0] },
+  { name: 'Fighter X', model: 'fighter_pirates', type: 'fighter', faction: 'pirates', gun: ['scrap', 1], path: [200, 260, -0.65, 0.3], dieAt: 9, respawn: 2.5 },
+  { name: 'Scout M', model: 'scout_men', type: 'scout', faction: 'men', path: [170, 110, 0.9, 2.0] },
+  { name: 'Scout P', model: 'scout_plush', type: 'scout', faction: 'plush', path: [460, 300, -0.45, 5.6] },
+  { name: 'Bulwark', model: 'bulwark_fantasy', type: 'bulwark', faction: 'fantasy', path: [600, 330, 0.12, 3.6] },
+  { name: 'Freighter', model: 'freighter_plush', type: 'freighter', faction: 'plush', team: 'P', path: [640, 360, -0.08, 0.8] },
+  { name: 'Turret', model: 'turret', type: 'turret', faction: 'plush', fixed: [-300, -300], a: 0.4 },
+];
+const LINEUP = ['tricannon', 'rustbucket', 'men2', 'plush2', 'fantasy2', 'pirates2', 'men3', 'plush3', 'fantasy3', 'pirates3'];
+
+function spawn(spec, far = false) {
+  let x, y;
+  if (spec.fixed) { x = C.x + spec.fixed[0]; y = C.y + spec.fixed[1]; }
+  else { const [rx, ry, , ph] = spec.path; x = C.x + Math.cos(ph) * rx; y = C.y + Math.sin(ph) * ry; }
+  if (far) { x += 1400; }   // reinforcements arrive 1,400 u out (the bake queue serves them nearest first)
+  return makeFake({ ...spec, x, y, a: spec.a || 0 });
+}
+if (SCENE === 'lineup') {
+  const gap = 2.25, total = LINEUP.reduce((a, m) => a + RADIUS[m] * gap, 0);
+  let x = C.x - total / 2;
+  LINEUP.forEach((m, i) => {
+    const r = RADIUS[m]; x += r * gap / 2;
+    makeFake({ name: m, model: m, type: i === 0 ? 'player' : m.endsWith('3') ? 'flagship' : 'frigate', cls: m.endsWith('3') ? 3 : m.endsWith('2') ? 2 : 1, faction: m.replace(/[23]$/, ''),
+      livery: m === 'tricannon' ? 'adv' : m === 'rustbucket' ? 'pirates' : m.replace(/[23]$/, ''), isPlayer: i === 0, team: i === 0 ? 'P' : 'E',
+      gun: ['plasma'], x, y: C.y + (i % 2 ? 70 : -70), a: -0.6 + (i % 3) * 0.5, path: null, fixed: [0, 0] });
+    x += r * gap / 2;
+  });
+} else if (SCENE !== 'preview') for (const spec of CAST) spawn(spec);
+
+const byName = (n) => w.ships.find((s) => s.name === n);
+const pending = [];   // respawns: { t, spec }
+
+// ------------------------------------------------------------------ the script (sim stand-in)
+function station(s, id) { return s.stations.find((x) => x.id === id); }
+function step(dt) {
+  w.t += dt;
+  const t = w.t;
+  const P = w.player;
+  for (let i = pending.length - 1; i >= 0; i--) if (t >= pending[i].t) { const sp = pending[i].spec; pending.splice(i, 1); spawn(sp, true).arriving = true; }
+  for (const s of w.ships) {
+    const lastX = s.x, lastY = s.y;
+    // movement along the ellipse; arrivals fly back in from 1,400 u out
+    if (s.spec.path && SCENE !== 'lineup') {
+      const [rx, ry, sp] = s.spec.path;
+      s.phase += sp * dt * (s.afterT > 0 ? 2.2 : s.ramT > 0 ? 2.6 : 1) * (s.stunT > 0 || s.bubStage >= 3 ? 0.15 : 1);
+      const ph = s.phase + s.spec.path[3];
+      let tx = C.x + Math.cos(ph) * rx, ty = C.y + Math.sin(ph) * ry;
+      if (s.arriving) { const k = Math.min(1, 120 * dt / Math.max(1, Math.hypot(tx - s.x, ty - s.y))); tx = s.x + (tx - s.x) * Math.max(k, 0.02); ty = s.y + (ty - s.y) * Math.max(k, 0.02); if (Math.hypot(tx - s.x, ty - s.y) < 3) s.arriving = false; }
+      s.x = tx; s.y = ty;
+      const vx = (s.x - lastX) / dt, vy = (s.y - lastY) / dt;
+      if (Math.hypot(vx, vy) > 2) { const want = Math.atan2(vy, vx); s.a += Math.max(-3 * dt, Math.min(3 * dt, wrap(want - s.a))); }
+      s.thrusting = s.ramT > 0 ? 1.6 : Math.min(1.6, 0.35 + 0.45 * (0.5 + 0.5 * Math.sin(t * 0.9 + s.id)));
+    } else s.thrusting = 0;
+    if (s.type === 'turret') s.a = s.spawnA + 0.9 * Math.sin(t * 0.7);   // the sim turns a turret by its heading
+    // aim: the crew aims at the nearest enemy, enemies at the crew
+    let tgt = null;
+    if (s.isPlayer) { let bd = Infinity; for (const o of w.ships) if (o.team === 'E') { const d = Math.hypot(o.x - s.x, o.y - s.y); if (d < bd) { bd = d; tgt = o; } } }
+    else if (s.team === 'E' && P) tgt = P;
+    else if (s.team === 'P') tgt = byName('Fighter X') || null;
+    if (s.ai) s.ai.target = tgt && Math.hypot(tgt.x - s.x, tgt.y - s.y) < 900 ? tgt.id : null;
+    if (tgt) s.ctl.aim = Math.atan2(tgt.y - s.y, tgt.x - s.x);
+    // timers
+    for (const k of ['overT', 'patchT', 'braceT', 'ramT', 'afterT', 'smokeFreshT', 'burnT', 'stunT', 'jamT', 'invuln']) if (s[k] > 0) s[k] = Math.max(0, s[k] - dt);
+    if (s.heavy.cd > 0) s.heavy.cd = Math.max(0, s.heavy.cd - dt);
+    if (s.tele) { s.tele.t += dt; if (s.tele.t >= s.tele.dur) { const k = s.tele.kind; s.tele = null; if (k === 'ram') { s.ramT = 1.0; emit({ type: 'maneuver', ship: s, id: 'ramspeed', dur: 1.0, player: s.isPlayer, x: s.x, y: s.y }); } } }
+    const gid = s.tech.gun.id, hasTgt = s.ai ? s.ai.target != null : !!tgt;
+    // main gun
+    const gunsOk = !station(s, 'guns').offline && s.stunT <= 0 && !s.disabled;
+    if (gid === 'disint') {
+      const on = gunsOk && hasTgt && (Math.sin(t * 1.3 + s.id) > -0.2);
+      if (on !== s.gun.beamOn) { s.gun.beamOn = s.gun.on = on; emit({ type: 'shot', wid: 'disint', mk: s.tech.gun.mk, ship: s, x: s.x, y: s.y, a: s.ctl.aim, player: s.isPlayer, barrel: 0, on }); }
+      s.gun.heat = on ? Math.min(1, s.gun.heat + dt * 0.4) : Math.max(0, s.gun.heat - dt);
+    } else if (gunsOk && hasTgt && s.type !== 'scout' || (s.type === 'scout' && hasTgt)) {
+      s.fireT -= dt;
+      if (s.fireT <= 0) {
+        s.fireT = gid === 'scrap' ? 1.0 : gid === 'bubble' ? 0.8 : gid === 'storm' ? 1.1 : s.fireEvery;
+        const nb = s.model === 'tricannon' ? 3 : (s.spec.cls === 3 ? 4 : s.spec.cls === 2 ? 2 : 1);
+        s.barrel = (s.barrel + 1) % nb;
+        emit({ type: 'shot', wid: gid, mk: s.tech.gun.mk, ship: s, x: s.x, y: s.y, a: s.ctl.aim, player: s.isPlayer, barrel: s.barrel });
+      }
+    }
+    // heavy weapon
+    if (s.tech.heavy && hasTgt && !station(s, 'heavy').offline) {
+      s.heavyT -= dt;
+      if (s.heavyT <= 0 && s.heavy.cd <= 0) {
+        s.heavyT = 5 + hash(s.id + t) * 3; s.heavy.cd = s.heavy.cdMax;
+        const id = s.tech.heavy.id;
+        emit({ type: 'heavy', wid: id, mk: s.tech.heavy.mk, ship: s, x: s.x, y: s.y, a: s.ctl.aim, player: s.isPlayer });
+        if (id === 'dragonfire') { emit({ type: 'flameOn', ship: s, range: 340, half: 0.4, player: s.isPlayer }); s.flameOff = t + 1.6; }
+      }
+    }
+    if (s.flameOff && t >= s.flameOff) { s.flameOff = 0; emit({ type: 'flameOff', ship: s, player: s.isPlayer }); }
+    // gadget and maneuver
+    if (s.tech.defense) {
+      s.gadgetT -= dt;
+      if (s.gadgetT <= 0) {
+        s.gadgetT = 9;
+        const id = s.tech.defense.id, g = { aegis: 'overcharge', nanostitch: 'patchup', plate: 'brace', smoke: 'smokescreen' }[id];
+        const dur = 3;
+        if (id === 'aegis') s.overT = dur; if (id === 'nanostitch') s.patchT = dur; if (id === 'plate') s.braceT = dur; if (id === 'smoke') s.smokeFreshT = dur;
+        emit({ type: 'gadget', ship: s, id: g, dur, player: s.isPlayer }); s.gadgetEnd = t + dur;
+      }
+    }
+    if (s.gadgetEnd && t >= s.gadgetEnd) { s.gadgetEnd = 0; emit({ type: 'gadgetEnd', ship: s, id: '', player: s.isPlayer }); }
+    if (s.tech.drive) {
+      s.maneuverT -= dt;
+      if (s.maneuverT <= 0 && !s.tele) {
+        s.maneuverT = 7;
+        const id = s.tech.drive.id;
+        if (id === 'ram') { s.tele = { kind: 'ram', t: 0, dur: 0.8 }; emit({ type: 'telegraph', ship: s, kind: 'ram', dur: 0.8, x: s.x, y: s.y, a: s.a }); }
+        else if (id === 'blink') { s.invuln = 0.4; emit({ type: 'maneuver', ship: s, id: 'blink', dur: 0.3, player: s.isPlayer, x: s.x, y: s.y }); }
+        else if (id === 'springy') emit({ type: 'maneuver', ship: s, id: 'boing', dur: 0.3, player: s.isPlayer, x: s.x, y: s.y, r: 300 });
+        else if (id === 'boosters') { s.afterT = 2; emit({ type: 'maneuver', ship: s, id: 'afterburn', dur: 2, player: s.isPlayer, x: s.x, y: s.y }); }
+      }
+    }
+    // incoming fire: a hit now and then on the side facing whoever shoots at it
+    if (s.team === 'E' || s.isPlayer) {
+      if (hash(Math.floor(t * 3) * 7.3 + s.id * 13.1) > 0.93 && !s.hitLock) {
+        s.hitLock = true;
+        const from = s.isPlayer ? (byName('Snugglecraft') || s) : P || s, a = Math.atan2(from.y - s.y, from.x - s.x);
+        const hx = s.x + Math.cos(a) * s.radius * 0.8, hy = s.y + Math.sin(a) * s.radius * 0.8;
+        const dmg = s.spec.dieAt ? 9 : s.isPlayer ? 3 : 5;
+        s.hp = Math.max(s.spec.dieAt ? 1 : 22, s.hp - dmg);
+        emit({ type: 'hit', ship: s, x: hx, y: hy, dmg, arc: 'fore', wid: 'plasma', why: 'shot', player: s.isPlayer });
+      }
+      if (hash(Math.floor(t * 3) * 7.3 + s.id * 13.1) <= 0.93) s.hitLock = false;
+    }
+    // the engineer repairs the crew's hull
+    if (s.isPlayer && s.hp < 100) s.hp = Math.min(100, s.hp + 1.2 * dt);
+    // deaths on a schedule (the sim removes a dead ship at once; the scene keeps frigates and flagships for the death scene)
+    s.age = (s.age || 0) + dt;
+    if (s.spec.dieAt && s.age >= s.spec.dieAt) {
+      s.alive = false;
+      emit({ type: 'boom', x: s.x, y: s.y, size: s.radius, ship: s, player: false, small: s.radius < 30, why: 'shot' });
+      if (s.spec.respawn) pending.push({ t: t + s.spec.respawn, spec: s.spec });
+      deathFx(s);
+    }
+  }
+  w.ships = w.ships.filter((s) => s.alive);
+  statusScript(t);
+  stationScript(t);
+  storyScript(t);
+}
+// status rotation: burn, bubbled 1-3, stun, jammed on a few ships
+const ST = ['burn', 'bubbled1', 'bubbled2', 'bubbled3', 'stun', 'jammed', ''];
+function statusScript(t) {
+  const who = ['Snugglecraft', 'Fighter P', 'Fighter M', 'Bulwark', 'Scout P', 'Marauder'];
+  who.forEach((n, i) => {
+    const s = byName(n); if (!s) return;
+    const st = ST[(Math.floor(t / 3.2) + i * 2) % ST.length];
+    if (st !== s.lastStatus) {
+      if (s.lastStatus) emit({ type: 'status', ship: s, id: s.lastStatus.replace(/\d$/, ''), on: false, player: false });
+      if (st) emit({ type: 'status', ship: s, id: st.replace(/\d$/, ''), on: true, dur: 3, stage: Number(st.slice(-1)) || 0, player: false });
+      s.lastStatus = st;
+    }
+    s.burnT = st === 'burn' ? 1 : 0; s.stunT = st === 'stun' ? 1 : 0; s.jamT = st === 'jammed' ? 1 : 0;
+    s.bubStage = st.startsWith('bubbled') ? Number(st.slice(-1)) : 0;
+  });
+}
+// knock stations out now and then: reactor (lights flicker), guns (turrets droop), helm (canopy flickers), engine (cough)
+function stationScript(t) {
+  const plan = [['Lancer (crew)', 'guns', 6, 9], ['Snugglecraft', 'reactor', 4, 10], ['Longship', 'engine', 10, 16], ['Destiny', 'helm', 8, 14], ['Lancer (crew)', 'reactor', 16, 19]];
+  for (const [n, id, a, b] of plan) {
+    const s = byName(n); if (!s) continue;
+    const ph = t % 22, off = ph >= a && ph < b, st = station(s, id);
+    if (off !== st.offline) { st.offline = off; emit({ type: 'station', ship: s, st: id, off, player: s.isPlayer }); }
+  }
+}
+// the crew's story: a refit with the install pop at 8 s, a pledge to the Plushies at 18 s (livery + emblem), a Mk III at 24 s
+let allegiance = null;
+function storyScript(t) {
+  const P = w.player; if (!P) return;
+  if (!P.did8 && t >= 8) { P.did8 = true; P.tech.heavy = { id: 'swarm', mk: 2 }; P.heavy.cd = 0; emit({ type: 'install', line: 'heavy', id: 'swarm', mk: 2 }); }
+  if (!P.did18 && t >= 18) { P.did18 = true; P.livery = 'plush'; allegiance = 'plush'; layer.setAllegiance('plush'); preview.setAllegiance('plush'); emit({ type: 'pledge', faction: 'plush' }); }
+  if (!P.did24 && t >= 24) { P.did24 = true; P.tech.drive = { id: 'springy', mk: 3 }; emit({ type: 'install', line: 'drive', id: 'springy', mk: 3 }); }
+  if (!P.did30 && t >= 30) { P.did30 = true; P.bossCheck = true; const d = byName('Destiny'); if (d) emit({ type: 'bossPhase', ship: d, phase: 2 }); }
+}
+// The effects layer's part of a death scene (60 5.6): M lists a little with three pale pops in 0.3 s; L lists 8 degrees
+// over 1.4 s with seven pops, then a 0.15 s inhale. It only writes pose and setFlash; the layer keeps the view alive.
+const scenes = [];
+function deathFx(s) {
+  const L = s.type === 'flagship' || s.spec.cls === 3, M = !L && (s.type === 'frigate' || s.type === 'bulwark' || s.type === 'freighter');
+  if (L || M) scenes.push({ id: s.id, t: 0, dur: L ? 2.2 : 0.3, pops: L ? 7 : 3, span: L ? 1.4 : 0.3, list: L ? 0.14 : 0.05, done: 0 });
+}
+function runDeathFx(dt) {
+  for (let i = scenes.length - 1; i >= 0; i--) {
+    const d = scenes[i]; d.t += dt;
+    const v = layer.view(d.id);
+    if (!v || d.t > d.dur) { scenes.splice(i, 1); continue; }
+    const k = Math.min(1, d.t / d.span);
+    v.pose.roll = d.list * k; v.pose.pitch = -d.list * 0.4 * k;
+    while (d.done < d.pops && d.t >= (d.done / d.pops) * d.span) { d.done++; v.setFlash(0.6); }
+    if (d.t > d.dur - 0.15) { const s = 1 - (d.t - (d.dur - 0.15)) / 0.15 * 0.3; v.pose.sx = v.pose.sy = v.pose.sz = s; }
+  }
+}
+
+// ------------------------------------------------------------------ camera (70 3.0 pose) and the frame
+const focusName = q.get('focus');
+function aimCamera() {
+  const f = (focusName && byName(focusName)) || w.player || { x: C.x, y: C.y };
+  const fx = SCENE === 'lineup' ? C.x : f.x, fy = SCENE === 'lineup' ? C.y : f.y;
+  const ppx = PPU * K;                                    // CSS px per world unit at the look-at point
+  const D = H / (2 * Math.tan((23 * Math.PI) / 180) * ppx);
+  const h = D / Math.hypot(1, 0.62);
+  camera.position.set(fx, h, fy + 0.62 * h); camera.lookAt(fx, 0, fy); camera.updateMatrixWorld();
+  return { focus: { x: fx, y: fy }, ppu: PPU, pxPerUnit: ppx };
+}
+const PREVIEWS = [
+  { hull: 'men2', tech: { gun: T('disint', 3), heavy: T('singularity', 3), defense: T('aegis', 3), drive: T('blink', 3) }, livery: 'men', highlight: null },
+  { hull: 'plush3', tech: { gun: T('bubble', 2), heavy: T('swarm', 3), defense: T('nanostitch', 2), drive: T('springy', 3) }, livery: 'plush', highlight: 'heavy' },
+  { hull: 'fantasy2', tech: { gun: T('storm', 2), heavy: T('dragonfire', 1), defense: T('plate', 3), drive: T('ram', 3) }, livery: 'fantasy', highlight: 'drive' },
+  { hull: 'pirates3', tech: { gun: T('scrap', 3), heavy: T('kegs', 3), defense: T('smoke', 3), drive: T('boosters', 3) }, livery: 'pirates', highlight: 'defense' },
+  { hull: 'tricannon', tech: {}, livery: 'adv', highlight: null, ghost: { line: 'gun', id: 'bubble', mk: 1 } },
+  { hull: 'rustbucket', tech: { drive: T('boosters', 1) }, livery: 'pirates', wipeTo: 'fantasy' },
+];
+const dev = window.__dev = { frame: 0, t: 0, calls: 0, tris: 0, previewCalls: 0, checks: null, errors: [], log: evlog };
+let last = performance.now();
+let frozen = false;
+
+// scene=preview: ShipPreview alone in the whole window, staged from the URL like the gallery's `one` mode
+// (hull, livery, gun/heavy/defense/drive = id + mark e.g. disint3, highlight, ghost=line:id+mark, wipeTo, accent, t)
+const PV = SCENE === 'preview' ? (() => {
+  const it = (v) => { const m = /^([a-z]+?)([123])?$/.exec(v || ''); return m ? { id: m[1], mk: Number(m[2] || 1) } : null; };
+  const tech = { gun: it(q.get('gun')), heavy: it(q.get('heavy')), defense: it(q.get('defense')), drive: it(q.get('drive')) };
+  const g = q.get('ghost'), gi = g ? it(g.split(':')[1]) : null;
+  return { hull: q.get('hull') || 'men2', livery: q.get('livery') || 'men', tech, highlight: q.get('highlight'), ghost: gi ? { line: g.split(':')[0], ...gi } : null,
+    wipeTo: q.get('wipeTo'), accent: q.get('accent'), emblem: q.has('emblem') ? q.get('emblem') === '1' : undefined };
+})() : null;
+function tick(dt, render = true) {
+  if (PV) {
+    w.t += frozen ? 0 : dt; SHARED.uTime.value = w.t;
+    if (!render) return;
+    renderer.setScissorTest(false); renderer.clear();
+    const r = (q.get('rect') || '').split(',').map(Number);   // rect=x,y,w,h in 1280 x 720 layout units (70 4.5: 448,76,804,290)
+    const rect = r.length === 4 ? { x: r[0] * K, y: r[1] * K, w: r[2] * K, h: r[3] * K } : { x: 0, y: 0, w: W, h: H };
+    preview.render(rect, { ...PV, t: q.has('t') ? Number(q.get('t')) : w.t });
+    dev.previewCalls = preview.calls; ctx.clearRect(0, 0, W, H);
+    if (r.length === 4) { ctx.strokeStyle = '#39415e'; ctx.lineWidth = 2 * K; ctx.strokeRect(rect.x - K, rect.y - K, rect.w + 2 * K, rect.h + 2 * K); }
+    return;
+  }
+  if (!frozen) step(dt);
+  const fdt = frozen ? 0 : dt;
+  for (const ev of w.events) layer.event(ev);
+  w.events.length = 0;
+  runDeathFx(fdt);
+  const cam = aimCamera();
+  SHARED.uTime.value += fdt;
+  layer.sync(w, fdt, fdt, cam);
+  if (!render) return;
+  setKitView(camera, renderer, cam.pxPerUnit);
+  renderer.setScissorTest(false);
+  renderer.clear();
+  renderer.render(scene, camera);
+  dev.calls = renderer.info.render.calls; dev.tris = renderer.info.render.triangles;
+  if (SHOW_PREVIEW) {
+    const pw = Math.round(360 * K), ph = Math.round(230 * K), rect = { x: W - pw - 16, y: 16, w: pw, h: ph };
+    const k = Math.floor(w.t / 6) % PREVIEWS.length, o = PREVIEWS[k];
+    preview.render(rect, { ...o, t: w.t });
+    dev.previewCalls = preview.calls;
+    dev.preview = { hull: o.hull, rect };
+  }
+  hud(cam);
+}
+function frame(now) {
+  const dt = Math.max(0, Math.min(0.05, (now - last) / 1000)); last = now;
+  try { tick(dt); } catch (err) { dev.errors.push(String(err && err.stack || err)); throw err; }
+  dev.frame++; dev.t = w.t;
+  Object.assign(dev, layer.stats());
+  requestAnimationFrame(frame);
+}
+
+// labels and a stats line (plain canvas text; the HUD kit is another team's)
+const _p = new THREE.Vector3();
+function hud(cam) {
+  ctx.clearRect(0, 0, W, H);
+  if (!LABELS) return;
+  ctx.font = `${Math.round(11 * Math.max(1, K))}px system-ui, sans-serif`; ctx.textAlign = 'center';
+  const boxes = [], lh = 14 * Math.max(1, K);   // labels drawn this frame: a label that would touch one steps down a line
+  for (const v of layer.list) {
+    if (!v.root.visible) continue;
+    _p.set(v.p.x, 0, v.p.y).project(camera);
+    const x = (_p.x * 0.5 + 0.5) * W;
+    let y = (-_p.y * 0.5 + 0.5) * H + v.p.radius * cam.pxPerUnit * 0.9 + 12;
+    const pr = dev.preview && dev.preview.rect;
+    if (pr && x > pr.x - 60 && x < pr.x + pr.w + 60 && y > pr.y - 10 && y < pr.y + pr.h + 14) continue;
+    const s = v.p, st = s.burnT > 0 ? 'burning' : s.bubStage ? 'bubbled ' + s.bubStage : s.stunT > 0 ? 'stunned' : s.jamT > 0 ? 'jammed' : v.dyingLeft > 0 ? 'going down!' : '';
+    const off = ['offHelm', 'offEngine', 'offReactor', 'offGuns'].filter((k) => s[k]).map((k) => k.slice(3).toUpperCase()).join(' ');
+    const text = s.modelId + (st ? ' · ' + st : '') + (off ? ' · ' + off + ' DOWN' : ''), hw = ctx.measureText(text).width / 2 + 4;
+    for (let k = 0; k < 4 && boxes.some((b) => Math.abs(b[0] - x) < b[1] + hw && Math.abs(b[2] - y) < lh); k++) y += lh;
+    boxes.push([x, hw, y]);
+    ctx.fillStyle = 'rgba(220,230,255,0.75)';
+    ctx.fillText(text, x, y);
+  }
+  ctx.textAlign = 'left'; ctx.fillStyle = 'rgba(200,215,255,0.85)';
+  const st = layer.stats();
+  ctx.fillText(`t ${w.t.toFixed(1)} s · ${st.views} views · ${dev.calls} draw calls · ${(dev.tris / 1000).toFixed(1)}k triangles · cache ${st.entries} (${st.queued} queued, ${st.bakes} bakes, last ${st.lastBakeMs.toFixed(1)} ms) · preview ${dev.previewCalls} calls`, 12, H - 14);
+}
+
+// ------------------------------------------------------------------ checks (50 13.2 items 1, 14; 9.1 death scenes; anchors)
+function runChecks() {
+  const out = [];
+  const ok = (name, pass, detail = '') => out.push({ name, pass: !!pass, detail });
+  const sc = new THREE.Scene(), c2 = new ShipCache(), L2 = new ShipLayer(sc, { cache: c2 });
+  const fakeW = { ships: [], events: [] };
+  let cid = 1000;
+  const mk = (model, type, x, y, tech) => ({ id: cid++, type, model, faction: model.split('_')[1] || model.replace(/[23]$/, ''), team: 'E', alive: true,
+    x, y, a: 0, radius: RADIUS[type] || 30, hp: 100, maxHp: 100, stations: [], tech: tech || { gun: { id: 'plasma', mk: 1 } }, ctl: { aim: 0 }, ai: { target: null } });
+  const cam2 = { focus: { x: 0, y: 0 } };
+  const settle = () => { L2.sync(fakeW, 1 / 60, 1 / 60, cam2); for (let i = 0; i < 40 && c2.queue.length; i++) L2.sync(fakeW, 1 / 60, 1 / 60, cam2); L2.sync(fakeW, 1 / 60, 1 / 60, cam2); };
+  const calls = () => { camera.position.set(0, 3000, 1860); camera.lookAt(0, 0, 0); camera.updateMatrixWorld(); renderer.render(sc, camera); return renderer.info.render.calls; };
+  // 1. two draw calls per ship, whatever is fitted
+  fakeW.ships.push(mk('scout_men', 'scout', -200, 0), mk('fighter_plush', 'fighter', 0, 0), mk('men2', 'frigate', 200, 0));
+  settle(); const c0 = calls();
+  fakeW.ships.push(mk('pirates3', 'flagship', 0, 200, { gun: { id: 'scrap', mk: 3 }, heavy: { id: 'kegs', mk: 3 }, defense: { id: 'smoke', mk: 3 }, drive: { id: 'ram', mk: 3 } }));
+  settle(); const c1 = calls();
+  ok('two draw calls per ship (Mk III kit added)', c1 - c0 === 2 && c0 === 6, `${c0} -> ${c1} (visible ${L2.list.filter((v) => v.root.visible).length})`);
+  // 14. six new keys in one tick, 1,400 u out: one bake per frame, all drawn within six frames
+  const before = c2.bakes;
+  const six = ['scout_plush', 'scout_fantasy', 'scout_pirates', 'fighter_men', 'fighter_fantasy', 'bulwark_men'];
+  six.forEach((m, i) => fakeW.ships.push(mk(m, m.split('_')[0], 1400 + i * 40, 0)));
+  let maxPer = 0;
+  for (let f = 0; f < 6; f++) { const b0 = c2.bakes; L2.sync(fakeW, 1 / 60, 1 / 60, cam2); maxPer = Math.max(maxPer, c2.bakes - b0); }
+  const drawn = fakeW.ships.slice(-6).every((s) => L2.view(s.id) && L2.view(s.id).ready);
+  ok('bake queue: one bake per frame, six new keys drawn within six frames', maxPer <= 1 && drawn && c2.bakes - before === 6, `max ${maxPer}/frame, ${c2.bakes - before} bakes, all drawn ${drawn}`);
+  // 9.1 death scene: a flagship's view outlives its ship for 2.2 s, a scout's goes at once
+  const fl = fakeW.ships[3], sc6 = fakeW.ships[4];
+  L2.event({ type: 'boom', ship: fl, x: fl.x, y: fl.y }); L2.event({ type: 'boom', ship: sc6, x: sc6.x, y: sc6.y });
+  fakeW.ships = fakeW.ships.filter((s) => s !== fl && s !== sc6);
+  L2.sync(fakeW, 1 / 60, 1 / 60, cam2);
+  const held = !!L2.view(fl.id), gone = !L2.view(sc6.id);
+  for (let i = 0; i < 140; i++) L2.sync(fakeW, 1 / 60, 1 / 60, cam2);
+  ok('death scene: flagship held, scout dropped, flagship gone after 2.2 s', held && gone && !L2.view(fl.id), `held ${held}, scout gone ${gone}, after ${!L2.view(fl.id)}`);
+  // anchors: every name on every live view is finite
+  let bad = 0;
+  for (const v of L2.list) for (const n of ['gun', 'muzzle', 'heavy', 'stern', 'defense', 'flank', 'drive', 'prow', 'engine', 'smoke', 'station:helm', 'station:engine', 'station:reactor', 'station:guns', 'station:heavy', 'station:nope']) {
+    const p = v.anchorWorld(n, 1, {}); if (![p.x, p.y, p.z].every(Number.isFinite)) bad++;
+  }
+  ok('anchorWorld finite for every anchor name', bad === 0, `${bad} bad`);
+  // events naming ships nobody has (removed, or never drawn) are tolerated
+  let threw = false;
+  try { for (const type of ['shot', 'hit', 'heavy', 'gadget', 'maneuver', 'telegraph', 'install', 'bossPhase', 'lastStand', 'boom']) L2.event({ type, ship: { id: 99999 }, x: 0, y: 0 }); } catch { threw = true; }
+  ok('events for unknown ships are ignored', !threw);
+  // behaviour (50 9.2 to 9.5): one view driven straight through update()
+  const run = (v, s, secs, fn) => { for (let i = 0; i < Math.round(secs * 60); i++) { if (fn) fn(i / 60); v.update(s, 1 / 60, 1 / 60, i / 60); } };
+  const crew = { ...mk('men2', 'player', 0, 0, { gun: { id: 'plasma', mk: 1 }, heavy: { id: 'swarm', mk: 1 } }), isPlayer: true, ai: null, thrusting: 1, heavy: { cd: 0, cdMax: 6 },
+    stations: ['helm', 'engine', 'reactor', 'guns', 'heavy'].map((id) => ({ id, offline: false })) };
+  crew.ctl.aim = 1.2;
+  const v1 = new ShipView(c2, crew, { bakeNow: true });
+  run(v1, crew, 0.5);
+  ok('turrets track the aim (crew ship)', Math.abs(v1.yaw[0] - 1.2) < 0.02 && Math.abs(v1.yaw[1] - 1.2) < 0.02, `yaw ${v1.yaw[0].toFixed(3)}`);
+  ok('engine channel follows thrust', Math.abs(v1.mats.fx[3] - 1) < 0.01, `engine ${v1.mats.fx[3].toFixed(2)}`);
+  ok('swarm lid open when ready', Math.abs(v1.lid - 1.25) < 0.01, `lid ${v1.lid.toFixed(2)}`);
+  crew.heavy.cd = 5; run(v1, crew, 0.4);
+  ok('swarm lid shut while reloading', v1.lid < 0.01 && v1.mats.fx[5] < 0.4, `lid ${v1.lid.toFixed(2)}, heavy ch ${v1.mats.fx[5].toFixed(2)}`);
+  crew.stations[3].offline = true; run(v1, crew, 1);
+  ok('guns offline: turrets droop within 0.65 rad, gun channel 0', Math.abs(v1.yaw[0]) <= 0.65 && v1.mats.fx[4] === 0, `yaw ${v1.yaw[0].toFixed(2)}`);
+  crew.stations[3].offline = false; crew.stations[1].offline = true; run(v1, crew, 0.5);
+  ok('engine offline: flame out (coughs to 0.4 at most)', v1.mats.fx[3] <= 0.41, `engine ${v1.mats.fx[3].toFixed(2)}`);
+  crew.stations[1].offline = false; crew.burnT = 2; crew.bubStage = 3; crew.stunT = 1; run(v1, crew, 0.4);
+  const U = v1.mats.body.uniforms;
+  ok('statuses: burn, bubbled 3 and stun raise their uniforms and channels', U.uBurn.value > 0.99 && U.uWobble.value > 0.99 && U.uStun.value > 0.99 && v1.mats.fx[9] > 0.99 && v1.mats.fx[11] > 0.99,
+    `burn ${U.uBurn.value.toFixed(2)} wobble ${U.uWobble.value.toFixed(2)} stun ${U.uStun.value.toFixed(2)}`);
+  crew.burnT = 0; crew.bubStage = 0; crew.stunT = 0; crew.hp = 40; run(v1, crew, 0.5);
+  ok('soot eases toward hull loss at 2 per second', Math.abs(U.uDamage.value - 0.6) < 0.01, `damage ${U.uDamage.value.toFixed(2)}`);
+  v1.onEvent({ type: 'hit', ship: crew, x: 30, y: 0 }); run(v1, crew, 1 / 60);
+  const f0 = U.uFlash.value; run(v1, crew, 0.15);
+  ok('hit flash 1, gone in 0.12 s', f0 > 0.8 && U.uFlash.value === 0, `${f0.toFixed(2)} -> ${U.uFlash.value}`);
+  let peak = 0; v1.onEvent({ type: 'install', line: 'gun', id: 'plasma', mk: 1 });
+  run(v1, crew, 0.5, () => { peak = Math.max(peak, v1.pop[0]); });
+  ok('install pop overshoots to about 1.18 and settles', peak > 1.15 && peak < 1.21 && v1.pop[0] === 1, `peak ${peak.toFixed(3)}`);
+  const ai = { ...mk('fighter_men', 'fighter', 0, 0), ai: { target: null } }; ai.ctl.aim = 2;
+  const v2 = new ShipView(c2, ai, { bakeNow: true }); run(v2, ai, 1);
+  ok('AI without a target scans near 0', Math.abs(v2.yaw[0]) <= 0.26, `yaw ${v2.yaw[0].toFixed(2)}`);
+  v1.dispose(); v2.dispose();
+  // the cache sweeps entries nobody has used for 30 s
+  L2.dispose(); const n0 = c2.map.size; c2.sweep(100); c2.sweep(131);
+  ok('sweep disposes unused entries after 30 s', n0 > 0 && c2.map.size === 0, `${n0} -> ${c2.map.size}`);
+  c2.dispose();
+  return out;
+}
+const ff = Number(q.get('ff') || 0);
+if (ff > 0) { const n = Math.round(ff * 30); for (let i = 0; i < n; i++) tick(1 / 30, false); }
+frozen = q.get('freeze') === '1';
+if (q.get('check') === '1') {
+  try { dev.checks = runChecks(); } catch (err) { dev.checks = [{ name: 'checks ran', pass: false, detail: String(err && err.stack || err) }]; }
+  for (const c of dev.checks) console.log(`${c.pass ? 'PASS' : 'FAIL'} ${c.name} ${c.detail}`);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

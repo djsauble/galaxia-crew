@@ -1,0 +1,341 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Galaxia Crew · effects preview</title>
+<link rel="icon" href="data:,">
+<style>
+  html, body { margin: 0; height: 100%; background: #060818; overflow: hidden; font-family: system-ui, sans-serif; }
+  canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
+  #hud { pointer-events: none; background: radial-gradient(ellipse at center, rgba(5,6,26,0) 55%, rgba(5,6,26,0.28) 100%); }
+</style>
+</head>
+<body>
+<canvas id="gl"></canvas>
+<canvas id="hud"></canvas>
+<script type="module">
+// Effects preview (AT5). Stages every effect of fx/world.js, the shield domes and screenfx over a starfield with a few
+// placeholder ships, on a timer. URL: ?id=<fx id> (loop one), ?ids=a,b,c, ?grid=<page> (8 effects per page, looping),
+// ?ppu=0.5|1|1.6, ?stats=1, ?hud=0, ?fxseed=<n>, ?pause=<seconds> (freeze the clock after that long, for screenshots),
+// ?shapes=1 (every FxQuad shape), ?still=1 (ships parked), ?speed=<x> (run the clock faster, up to 8).
+import * as THREE from '../vendor/three.module.min.js';
+import { SHARED, setView, tick, ToonLit, CLEAR } from '../src/render/light.js';
+import { FxLayer, FX_IDS } from '../src/render/fx/index.js';
+import { bakeInked, fxSeed } from '../src/render/fx/pools.js';
+import { screenfx } from '../src/render/screenfx.js';
+
+const Q = new URLSearchParams(location.search);
+// the grid pages zoom out by default so all eight cells (620 u apart) fit a 1280 x 720 view
+const PPU = Number(Q.get('ppu') || (Q.has('grid') ? 0.55 : 1)), STATS = Q.get('stats') === '1', SHOW_HUD = Q.get('hud') !== '0';
+const PAUSE = Q.has('pause') ? Number(Q.get('pause')) : Infinity, SPEED = Math.min(8, Number(Q.get('speed') || 1));
+const errors = [];
+window.addEventListener('error', (e) => errors.push(String(e.message)));
+fxSeed(Number(Q.get('fxseed') || 1337));
+
+// ---------------------------------------------------------------- renderer, camera, starfield
+const glc = document.getElementById('gl'), hudc = document.getElementById('hud');
+const renderer = new THREE.WebGLRenderer({ canvas: glc, antialias: true });
+renderer.outputColorSpace = THREE.SRGBColorSpace; renderer.toneMapping = THREE.NoToneMapping; renderer.setClearColor(CLEAR);
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(46, 16 / 9, 20, 40000);
+const hud = hudc.getContext('2d');
+SHARED.uSunPos.value.set(-6000, 600, -2500);
+let W = 1280, H = 720, dpr = 1;
+function resize() {
+  W = innerWidth; H = innerHeight; dpr = Math.min(2, devicePixelRatio || 1);
+  renderer.setPixelRatio(dpr); renderer.setSize(W, H, false);
+  hudc.width = W * dpr; hudc.height = H * dpr; hud.setTransform(dpr, 0, 0, dpr, 0, 0);
+  camera.aspect = W / H; camera.updateProjectionMatrix();
+  fx.setViewSize(W, H);
+}
+{ // stars: three depths, dim, with a few warm and violet ones; and a soft nebula floor far below
+  const rnd = (() => { let s = 99; return () => ((s = (s * 16807) % 2147483647) / 2147483647); })();
+  for (const [n, y0, sz] of [[1400, -2600, 2.2], [900, -1400, 2.6], [300, -700, 3.2]]) {
+    const pos = new Float32Array(n * 3), col = new Float32Array(n * 3), c = new THREE.Color();
+    for (let i = 0; i < n; i++) {
+      pos[i * 3] = (rnd() * 2 - 1) * 5000; pos[i * 3 + 1] = y0 * (0.8 + rnd() * 0.4); pos[i * 3 + 2] = (rnd() * 2 - 1) * 4000;
+      const t = rnd(); c.setHSL(t < 0.2 ? 0.09 : t < 0.55 ? 0.6 : 0.75, 0.5, 0.45 + rnd() * 0.4); col.set([c.r, c.g, c.b], i * 3);
+    }
+    const g = new THREE.BufferGeometry(); g.setAttribute('position', new THREE.BufferAttribute(pos, 3)); g.setAttribute('color', new THREE.BufferAttribute(col, 3));
+    const p = new THREE.Points(g, new THREE.PointsMaterial({ size: sz, sizeAttenuation: false, vertexColors: true, depthWrite: false, transparent: true, opacity: 0.85 }));
+    p.frustumCulled = false; p.renderOrder = -80; scene.add(p);
+  }
+  const cv = document.createElement('canvas'); cv.width = cv.height = 512;
+  const g = cv.getContext('2d'); g.fillStyle = '#060818'; g.fillRect(0, 0, 512, 512);
+  for (const [x, y, r, c] of [[150, 170, 220, 'rgba(91,42,157,0.35)'], [380, 300, 240, 'rgba(31,111,143,0.3)'], [300, 120, 160, 'rgba(160,44,110,0.22)'], [90, 420, 200, 'rgba(42,63,168,0.3)']]) {
+    const gr = g.createRadialGradient(x, y, 0, x, y, r); gr.addColorStop(0, c); gr.addColorStop(1, 'rgba(0,0,0,0)'); g.fillStyle = gr; g.fillRect(0, 0, 512, 512);
+  }
+  const tex = new THREE.CanvasTexture(cv); tex.colorSpace = THREE.SRGBColorSpace;
+  const floor = new THREE.Mesh(new THREE.PlaneGeometry(16000, 12000), new THREE.MeshBasicMaterial({ map: tex, depthWrite: false }));
+  floor.rotation.x = -Math.PI / 2; floor.position.y = -4200; floor.renderOrder = -90; scene.add(floor);
+}
+
+// ---------------------------------------------------------------- placeholder ships (inked toon primitives)
+function merge(parts) { // [geometry, [x, y, z], [rx, ry, rz], colour]
+  const pos = [], cols = [];
+  for (const [geo, at, rot, hex] of parts) {
+    const g = (geo.index ? geo.toNonIndexed() : geo.clone());
+    if (rot) g.rotateX(rot[0]).rotateY(rot[1]).rotateZ(rot[2]);
+    g.translate(at[0], at[1], at[2]);
+    const p = g.getAttribute('position');
+    for (let i = 0; i < p.count; i++) { pos.push(p.getX(i), p.getY(i), p.getZ(i)); cols.push(hex); }
+  }
+  const g = new THREE.BufferGeometry(); g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  let k = 0;
+  return bakeInked(g, () => cols[k++ % cols.length], true);
+}
+const SHIPS = {
+  tricannon: () => merge([
+    [new THREE.CylinderGeometry(21, 25, 6, 20), [0, 1, 0], null, '#f4f1e6'],
+    [new THREE.CylinderGeometry(25.4, 25.4, 2, 20), [0, -1.5, 0], null, '#ffd34d'],
+    [new THREE.SphereGeometry(9, 14, 8, 0, Math.PI * 2, 0, Math.PI / 2), [4, 4, 0], null, '#7fe9ff'],
+    [new THREE.BoxGeometry(14, 4, 5), [16, 4.6, 0], null, '#4a5270'],
+    [new THREE.CylinderGeometry(1.8, 1.8, 12, 8), [24, 0.6, -15.5], [0, 0, Math.PI / 2], '#4a5270'],
+    [new THREE.CylinderGeometry(1.8, 1.8, 12, 8), [24, 0.6, 15.5], [0, 0, Math.PI / 2], '#4a5270'],
+    [new THREE.BoxGeometry(10, 8, 4), [-20, 5, 9], null, '#3ec6c0'],
+    [new THREE.BoxGeometry(10, 8, 4), [-20, 5, -9], null, '#3ec6c0'],
+    [new THREE.CylinderGeometry(5.6, 6.4, 6, 12), [-27, 0.2, 0], [0, 0, Math.PI / 2], '#4a5270'],
+  ]),
+  men2: () => merge([
+    [new THREE.ConeGeometry(9, 70, 6), [6, 0, 0], [0, 0, -Math.PI / 2], '#eef3fb'],
+    [new THREE.BoxGeometry(26, 3, 66), [-8, 0, 0], null, '#bcc9e0'],
+    [new THREE.BoxGeometry(30, 4, 7), [-10, 1, 31], null, '#4aa8ff'],
+    [new THREE.BoxGeometry(30, 4, 7), [-10, 1, -31], null, '#4aa8ff'],
+    [new THREE.SphereGeometry(6, 12, 8), [12, 4, 0], null, '#59e0ff'],
+    [new THREE.CylinderGeometry(4, 4, 8, 10), [-34, 0, 0], [0, 0, Math.PI / 2], '#4a546e'],
+  ]),
+  fighter_pirates: () => merge([
+    [new THREE.BoxGeometry(30, 7, 14), [0, 0, 0], null, '#8a4d3c'],
+    [new THREE.ConeGeometry(7, 12, 4), [20, 0, 0], [0, 0, -Math.PI / 2], '#d9d2c0'],
+    [new THREE.BoxGeometry(12, 2, 36), [-6, 0, 0], null, '#4f5a63'],
+    [new THREE.BoxGeometry(8, 6, 6), [-2, 6, 0], null, '#ff5a4a'],
+    [new THREE.CylinderGeometry(3.2, 3.6, 8, 8), [-17, 0, 2.6], [0, 0, Math.PI / 2], '#33363f'],
+  ]),
+};
+const mat = new ToonLit({ flat: true, inkMax: 2.5, rim: 0.35 });
+const views = [];
+function makeShip(id, model, o) {
+  const s = Object.assign({ id, model, x: 0, y: 0, a: 0, vx: 0, vy: 0, radius: 26, type: 'fighter', faction: null, cls: 1, alive: true, hp: 100, maxHp: 100,
+    shCap: 64, shFore: 32, shAft: 32, capFore: 32, capAft: 32, foreShare: 0.5, focus: 'even', burnT: 0, stunT: 0, jamT: 0, overT: 0, ramT: 0, afterT: 0,
+    stations: ['helm', 'engine', 'reactor', 'guns', 'heavy'].map((k, i) => ({ id: k, lx: [12, -20, -8, 16, -4][i], ly: [0, 0, 0, 6, -6][i], offline: false })),
+    tech: { gun: { id: 'plasma', mk: 1 }, heavy: null, defense: null, drive: null }, gun: { on: false, heat: 0 }, gadget: { activeMax: 5 } }, o);
+  const m = new THREE.Mesh(SHIPS[model](), mat); const root = new THREE.Group(); root.add(m); scene.add(root);
+  views.push({ s, root, m, k: (s.radius) / ({ tricannon: 26, men2: 36, fighter_pirates: 20 }[model]) });
+  return s;
+}
+
+// ---------------------------------------------------------------- the fake world
+const fx = new FxLayer({ seed: Number(Q.get('fxseed') || 1337), renderer });   // renderer: the GPU's point-size cap (60 6.4)
+scene.add(fx.root);
+const beams = []; beams.n = 0;
+const w = { t: 0, ships: [], planets: [{ x: 1500, y: -900, radius: 210, color: '#f2a65a' }], asteroids: [{ x: -1200, y: 700, radius: 40 }], props: [], sun: null,
+  shots: [], bubbles: [], rockets: [], torps: [], wells: [], kegs: [], flames: [], puffs: [], clouds: [], decoys: [], beams, events: [], byId: new Map() };
+const grid = Q.has('grid'), STILL = Q.get('still') === '1';
+const P = makeShip(1, 'tricannon', { isPlayer: true, type: 'player', team: 'P', x: grid ? 99999 : -60, y: 40, a: -0.15, shFore: 30, shAft: 22, tech: { gun: { id: 'plasma', mk: 1 }, defense: { id: 'aegis', mk: 1 } } });
+const E = makeShip(2, 'men2', { type: 'frigate', team: 'E', faction: 'men', cls: 2, radius: 36, x: 330, y: -60, a: Math.PI - 0.15, shCap: 110, shFore: 80, shAft: 12, capFore: 88, capAft: 22, foreShare: 0.8, focus: 'fore' });
+const F = makeShip(3, 'fighter_pirates', { team: 'E', aimLine: true, range: 420, faction: 'pirates', cls: 0, radius: 20, x: -270, y: -150, a: 0.5, shCap: 30, shFore: 0, shAft: 12, capFore: 15, capAft: 15, hp: 15, maxHp: 60 });
+if (grid) { E.x = F.x = 99999; }
+const ORBITS = [[P, -60, 40, 70, 0.7, 0], [E, 330, -60, 50, -0.5, 1], [F, -270, -150, 60, 0.9, 2]];
+w.player = P; w.ships.push(P, E, F); for (const s of w.ships) w.byId.set(s.id, s);
+F.stations[2].offline = true;
+
+// ---------------------------------------------------------------- the effect timeline
+const at = (s, dx = 0, dy = 0) => ({ x: s.x + dx, y: s.y + dy });
+function plan() {
+  const L = [];
+  const add = (id, o = {}, dur = 1.6) => L.push({ id, o, dur });
+  const st = (fn, dur = 2.2, label) => L.push({ fn, dur, label });
+  add('shield.ripple', { ship: E, amount: 14 }, 0.8); add('shield.ripple', { ship: E, amount: 30, off: 0.6 }, 0.8);
+  add('shield.rippleAft', { ship: P, amount: 18 }, 1.0);
+  st(() => { E.focus = 'aft'; fx.event({ type: 'focus', ship: E, focus: 'aft' }); }, 1.6, 'focus → AFT (domes swap)');
+  st(() => { E.focus = 'fore'; fx.event({ type: 'focus', ship: E, focus: 'fore' }); }, 1.6, 'focus → FORE');
+  st(() => { P.shFore = 0; fx.event({ type: 'arcDown', ship: P, arc: 'fore', player: true }); }, 1.8, 'shield.arcDown (crew)');
+  st(() => { P.shFore = 12; fx.event({ type: 'arcUp', ship: P, arc: 'fore', player: true }); }, 1.4, 'shield.arcUp');
+  st(() => { P.overT = 3.5; P.shFore = 30; P.shAft = 30; }, 3.6, 'OVERCHARGE (aegis lattice, eng glow)');
+  add('shield.barrier', { ship: E }, 1.0);
+  add('hit.hull', { ship: P, dx: 18, dy: 8, dmg: 10, player: true }, 0.9); add('hit.plate', { ship: E, dx: -20 }, 0.9); add('hit.big', { ship: E, dx: 10, dy: 12 }, 1.0);
+  for (const k of ['helm', 'engine', 'reactor', 'guns', 'heavy']) add(`station.${k}`, { ship: E }, 0.8);
+  add('station.online', { ship: E }, 1.0);
+  add('boom.XS', at(E, -150, 120), 0.8);
+  for (const f of ['', '.men', '.plush', '.fantasy', '.pirates']) add('boom.S' + f, at(E, -140, 150), 1.6);
+  for (const f of ['', '.men', '.plush', '.fantasy', '.pirates']) add('boom.M' + f, at(E, -160, 160), 2.0);
+  for (const f of ['.men', '.plush', '.fantasy', '.pirates']) add('boom.L' + f, at(E, -200, 140), 3.0);
+  add('boom.deathM', { ...at(E, -160, 180), a: 2.6, faction: 'fantasy', r: 36 }, 2.2);
+  add('boom.deathL', { ...at(E, -200, 150), a: 2.8, faction: 'pirates', r: 58 }, 4.0);
+  add('boom.disint', { ...at(E, -120, 170), faction: 'plush', r: 20 }, 2.0);
+  add('boom.crew', at(P, 220, 130), 3.0);
+  add('boom.bounty', { ...at(E, -80, 120), target: P }, 1.2);
+  add('collision.light', { ...at(P, 30, -10), ship: P, other: E, player: true }, 1.0);
+  add('collision.hard', { ...at(P, 30, -10), ship: P, other: E, player: true }, 1.4);
+  add('collision.boing', { ...at(P, 30, -10), ship: P, other: E }, 1.0);
+  add('crash.rock', at(F, 40, 30), 1.2); add('crash.planet', { ...at(F, 40, 30), color: '#ffc4e6' }, 1.2);
+  add('spark', at(E, -60, 60), 0.6);
+  add('ram.hit', { ...at(E, -36, 8), a: -0.15, ship: E, player: true, r: 36 }, 1.6);
+  add('bonk', at(F, 20, 0), 0.8);
+  add('warp.depart', { ...at(P, 110, 120), a: 0.3 }, 1.2);
+  add('warp.arrive', { ...at(P, 110, 120), a: 0.3 }, 1.4);
+  add('warp', { ...at(P, 170, 110), a: 0.2, dist: 500 }, 2.0);
+  add('warp.leave', { ...at(F, 0, 0), a: 0.5, r: 20 }, 1.2);
+  add('incoming', { ...at(P, 260, 100), secs: 2 }, 2.4);
+  add('lastStand', { ...at(P), r: 26, player: true }, 1.8);
+  add('damage.critical', { ship: E }, 0.1); st(() => {}, 2.4, 'damage states: frigate under 20%, fighter on fire');
+  add('damage.none', { ship: E }, 0.1);
+  st(() => { P.hp = P.maxHp * 0.22; }, 2.4, 'low hull vignette'); st(() => { P.hp = P.maxHp; P.burnT = 2.4; }, 2.4, 'burn vignette');
+  st(() => { P.burnT = 0; P.sunWarn = true; }, 2.0, 'heat vignette'); st(() => { P.sunWarn = false; P.stunT = 2.2; }, 2.2, 'stun stars');
+  st(() => { P.jamT = 2.0; }, 2.0, 'jammed static'); st(() => { P.bubStage = 2; }, 2.0, 'bubbled');
+  st(() => { P.bubStage = 0; P.afterT = 2.0; }, 2.0, 'AFTERBURN: speed lines, helm glow, punch, long engine ribbons');
+  st(() => { P.afterT = 0; P.ramT = 1.0; }, 1.2, 'RAMMING SPEED: speed lines, helm glow');
+  st(() => { P.ramT = 0; P.braceT = 1.5; }, 1.6, 'BRACE: engineering glow');
+  st(() => { P.braceT = 0; screenfx.panelGlow('weapons', '#ffb347'); screenfx.panelGlow('helm', '#7fb8ff'); }, 1.0, 'panel pulses');
+  const tele = (kind, dur) => st(() => fx.event({ type: 'telegraph', ship: E, kind, dur, x: E.x, y: E.y, a: E.a }), dur + 0.6, `telegraph: ${kind}`);
+  tele('ram', 1.0); tele('beam', 0.4); tele('dragonfire', 0.7); tele('singularity', 1.0); tele('swarm', 0.5); tele('storm', 0.35); tele('boing', 0.5); tele('blink', 0.3); tele('afterburn', 0.4);
+  st(() => { E.burnT = 2.5; }, 2.5, 'status: burn');
+  st(() => { fx.event({ type: 'status', ship: E, id: 'burn', on: false }); E.bubStage = 1; }, 1.4, 'status: bubbled 1');
+  st(() => { E.bubStage = 2; }, 1.4, 'status: bubbled 2');
+  st(() => { E.bubStage = 3; }, 1.2, 'status: TRAPPED');
+  st(() => { E.bubStage = 0; fx.event({ type: 'status', ship: E, id: 'bubbled', on: false }); E.stunT = 1.6; }, 1.8, 'status: stun');
+  st(() => { fx.event({ type: 'status', ship: E, id: 'stun', on: false }); E.jamT = 2; }, 2.0, 'status: jammed');
+  st(() => { E.invuln = 1.5; }, 1.6, 'state: invulnerable');
+  st(() => { E.disabled = true; }, 2.6, 'state: DISABLED (white flag)');
+  st(() => { E.disabled = false; E.asleep = true; }, 2.4, 'state: asleep');
+  st(() => { E.asleep = false; E.glitter = true; }, 2.2, 'state: glitter wash');
+  st(() => { E.glitter = false; fx.event({ type: 'bossPhase', ship: E, phase: 2 }); }, 2.8, 'bossPhase: reeling');
+  return L;
+}
+let PLAN = plan();
+if (Q.get('id') || Q.get('ids')) {
+  const want = (Q.get('ids') || Q.get('id')).split(',');
+  PLAN = PLAN.filter((e) => (e.id ? want.includes(e.id) : want.some((k) => e.label.includes(k))));
+  for (const id of want) if (FX_IDS.includes(id) && !PLAN.some((e) => e.id === id)) PLAN.push({ id, o: { x: 120, y: 100, ship: E, player: true }, dur: 2 });
+}
+// grid: 8 ids per page in a 4 x 2 layout, each looping
+const GRID = [];
+if (grid) {
+  const page = Number(Q.get('grid') || 0), ids = FX_IDS.slice(page * 8, page * 8 + 8);
+  const shipish = /^(shield|station|damage|hit|collision|ram|lastStand|boom\.(disint|bounty))/;
+  ids.forEach((id, i) => {
+    const cx = (i % 4 - 1.5) * 620, cy = (Math.floor(i / 4) - 0.5) * 520 - 100;   // up 100 u: the lower row clears the dock
+    let s = null;
+    if (shipish.test(id)) { s = makeShip(10 + i, i % 2 ? 'men2' : 'tricannon', { x: cx, y: cy, a: 0.3 * (i - 4), type: i % 2 ? 'frigate' : 'fighter', radius: i % 2 ? 36 : 26, faction: i % 2 ? 'men' : null, shFore: 40, shAft: 20, foreShare: 0.6, hp: 50 }); w.ships.push(s); w.byId.set(s.id, s); }
+    GRID.push({ id, x: cx, y: cy, s, t: 0.2 + i * 0.15, every: /L|death|crew|warp|incoming/.test(id) ? 3.6 : 2.4 });
+  });
+}
+
+// ---------------------------------------------------------------- fake gunfire so domes have something to do
+function fire(from, to, team) {
+  const a = Math.atan2(to.y - from.y, to.x - from.x) + (Math.random() - 0.5) * 0.08;
+  fx.event({ type: 'shot', wid: 'plasma', mk: 1, x: from.x + Math.cos(a) * from.radius, y: from.y + Math.sin(a) * from.radius, a, ship: from, player: team === 'P', barrel: 0 });
+  w.shots.push({ x: from.x + Math.cos(from.a) * from.radius, y: from.y + Math.sin(from.a) * from.radius, vx: Math.cos(a) * 760, vy: Math.sin(a) * 760, life: 1.2, team, player: team === 'P', kind: 'bolt', wid: 'plasma', mk: 1, faction: from.faction, target: to });
+}
+function stepShots(dt) {
+  for (let i = w.shots.length - 1; i >= 0; i--) {
+    const b = w.shots[i]; b.x += b.vx * dt; b.y += b.vy * dt; b.life -= dt;
+    const t = b.target, d = Math.hypot(b.x - t.x, b.y - t.y);
+    if (d < t.radius * 1.25) {
+      const rel = Math.atan2(b.y - t.y, b.x - t.x) - t.a, arc = Math.cos(rel) >= 0 ? 'fore' : 'aft', key = arc === 'fore' ? 'shFore' : 'shAft';
+      if (t[key] > 1) { t[key] = Math.max(0, t[key] - 3); fx.event({ type: 'shield', ship: t, arc, x: b.x, y: b.y, amount: 6, player: t === P, left: 0.5 }); }
+      else fx.event({ type: 'hit', ship: t, x: b.x, y: b.y, dmg: 4, player: t === P });
+      w.shots.splice(i, 1);
+    } else if (b.life <= 0) w.shots.splice(i, 1);
+  }
+}
+
+// ---------------------------------------------------------------- frame
+const cam = { focus: { x: 40, y: 20 }, pxPerUnit: PPU }, off = { shake: 0, kickX: 0, kickY: 0, punch: 0 };
+let idx = -1, nextT = 0.4, label = '', clock = 0, last = performance.now(), fireT = 0;
+const dock = { helm: { x: 0, y: 0, w: 0, h: 0 }, weapons: { x: 0, y: 0, w: 0, h: 0 }, eng: { x: 0, y: 0, w: 0, h: 0 } };
+function frame(now) {
+  let dt = Math.max(0, Math.min(0.05, (now - last) / 1000)) * SPEED; last = now;
+  if (clock >= PAUSE) dt = 0;
+  clock += dt; w.t = clock;
+  // timeline
+  if (!grid && PLAN.length && clock >= nextT) {
+    idx = (idx + 1) % PLAN.length;
+    const e = PLAN[idx];
+    if (e.fn) { e.fn(); label = e.label; } else { fx.play(e.id, e.o); label = e.id; }
+    nextT = clock + e.dur;
+  }
+  if (grid) for (const g of GRID) if ((g.t -= dt) <= 0) { g.t = g.every; fx.play(g.id, { x: g.x, y: g.y, a: 0.4, r: g.s ? g.s.radius : 30, ship: g.s, other: g.s, faction: 'men', player: false, target: P, dist: 300 }); }
+  // ship states: timers, regen, gentle drift
+  for (const s of w.ships) {
+    for (const k of ['burnT', 'stunT', 'jamT', 'overT', 'ramT', 'afterT', 'braceT', 'invuln']) if (s[k] > 0) s[k] = Math.max(0, s[k] - dt);
+    s.shFore = Math.min(s.capFore, s.shFore + dt * 4); s.shAft = Math.min(s.capAft, s.shAft + dt * 4);
+    const tgt = s.focus === 'fore' ? 0.8 : s.focus === 'aft' ? 0.2 : 0.5;
+    s.foreShare += Math.sign(tgt - s.foreShare) * Math.min(Math.abs(tgt - s.foreShare), 0.4 * dt);
+    s.capFore = s.shCap * s.foreShare; s.capAft = s.shCap * (1 - s.foreShare);
+    s.shFore = Math.min(s.shFore, s.capFore); s.shAft = Math.min(s.shAft, s.capAft);
+  }
+  if (F.shFore > 0 && clock < 1) F.shFore = 0;
+  if (!grid && !STILL) for (const [s, bx, by, R, wv, ph] of ORBITS) {   // slow circles, nose along the path
+    const an = clock * wv + ph, nx = bx + Math.cos(an) * R, ny = by + Math.sin(an) * R * 0.6;
+    if (dt > 0) { s.vx = (nx - s.x) / dt; s.vy = (ny - s.y) / dt; s.a = Math.atan2(s.vy, s.vx); }
+    s.x = nx; s.y = ny; s.thrusting = 1;
+  }
+  if (!grid) {
+    fireT -= dt;
+    if (fireT <= 0) { fireT = 0.28; fire(P, E, 'P'); if (Math.random() < 0.5) fire(E, P, 'E'); }
+  }
+  stepShots(dt);
+  // camera (70 3.0 pose) with screenfx offsets
+  screenfx.cameraOffsets(off);
+  const h = (H / PPU) * (1 + off.punch), jx = (Math.random() - 0.5) * off.shake, jz = (Math.random() - 0.5) * off.shake;
+  const fxp = (grid ? 0 : cam.focus.x) + off.kickX + jx, fyp = (grid ? 0 : cam.focus.y) + off.kickY + jz;
+  camera.position.set(fxp, h, fyp + 0.62 * h); camera.lookAt(fxp, 0, fyp); camera.updateMatrixWorld();
+  tick(dt); setView(camera, renderer, PPU);
+  for (const v of views) {
+    const s = v.s; v.root.visible = s.alive !== false && s.x < 90000;
+    v.root.position.set(s.x, Math.sin(clock * 2 + s.id) * 1.2, s.y); v.m.rotation.set(0, -s.a, 0); v.m.scale.setScalar(v.k);
+    if (v.root.visible) for (const e of [[-1.05, 0]]) fx.frameQuad('glow', s.x - Math.cos(s.a) * s.radius * 1.05, 2, s.y - Math.sin(s.a) * s.radius * 1.05, s.radius * 0.9, s.radius * 0.9, 0, ENG, 0.8);
+  }
+  if (SHAPES) drawShapes();
+  fx.sync(w, dt, dt, grid || SHAPES ? { focus: { x: 0, y: 0 }, pxPerUnit: PPU } : cam);
+  renderer.render(scene, camera);
+  // HUD: dock mock-up, then screenfx, labels
+  hud.clearRect(0, 0, W, H);
+  const k = H / 720, dw = 360 * k, dh = 110 * k, gap = 24 * k, y0 = H - dh - 18 * k, x0 = (W - (dw * 3 + gap * 2)) / 2;
+  ['helm', 'weapons', 'eng'].forEach((r, i) => { const d = dock[r]; d.x = x0 + i * (dw + gap); d.y = y0; d.w = dw; d.h = dh; });
+  screenfx.draw(hud, SHOW_HUD ? dock : null, { x: 0, y: 0, w: W, h: H });
+  if (SHOW_HUD) {
+    hud.save();
+    for (const [r, c, name] of [['helm', '#5ad1ff', 'HELM'], ['weapons', '#ff7a66', 'WEAPONS'], ['eng', '#ffd34d', 'ENGINEERING']]) {
+      const d = dock[r]; hud.fillStyle = 'rgba(14,18,44,0.82)'; hud.strokeStyle = c; hud.lineWidth = 2 * k;
+      hud.beginPath(); hud.roundRect(d.x, d.y, d.w, d.h, 10 * k); hud.fill(); hud.stroke();
+      hud.fillStyle = c; hud.font = `700 ${14 * k}px system-ui`; hud.fillText(name, d.x + 12 * k, d.y + 22 * k);
+    }
+    hud.font = `800 ${20 * k}px system-ui`; hud.textAlign = 'center'; hud.lineWidth = 4 * k; hud.strokeStyle = '#0a0c20'; hud.fillStyle = '#ffe27a';
+    const t = SHAPES ? 'FxQuad shapes: flat (top), facing the camera (bottom)' : grid ? `effects grid · page ${Q.get('grid') || 0}` : label;
+    hud.strokeText(t, W / 2, 34 * k); hud.fillText(t, W / 2, 34 * k);
+    if (grid) { hud.font = `700 ${13 * k}px system-ui`; hud.fillStyle = '#cfe8ff'; for (const g of GRID) { const p = new THREE.Vector3(g.x, 0, g.y + 150).project(camera); const sx = (p.x * 0.5 + 0.5) * W, sy = (-p.y * 0.5 + 0.5) * H; hud.strokeText(g.id, sx, sy); hud.fillText(g.id, sx, sy); } }
+    hud.restore();
+  }
+  if (STATS) {
+    hud.save(); hud.font = `12px ui-monospace, monospace`; hud.fillStyle = '#cfe8ff'; let y = 60;
+    const S = fx.stats(); for (const k2 in S) { const [n, c, sk] = S[k2]; hud.fillStyle = sk ? '#ff9a7a' : '#cfe8ff'; hud.fillText(`${k2.padEnd(9)} ${String(n).padStart(5)} / ${c}${sk ? '  skipped ' + sk : ''}`, 12, y); y += 15; }
+    hud.fillStyle = '#cfe8ff'; hud.fillText(`draw calls ${renderer.info.render.calls}  tris ${renderer.info.render.triangles}`, 12, y);
+    hud.restore();
+  }
+  window.__fx.calls = renderer.info.render.calls; window.__fx.label = label; window.__fx.clock = clock;
+  requestAnimationFrame(frame);
+}
+const ENG = new THREE.Color('#8fe3ff');
+// ?shapes=1: every FxQuad shape and a few glyphs, flat (top row) and facing the camera (bottom row), as frame quads
+const SHAPES = Q.get('shapes') === '1';
+const SHAPE_ROWS = [['glow', 0], ['ring', 0.06], ['arc', 0.3], ['streak', 0.4], ['beam', 900], ['wedge', 0.5], ['disc', 0.2], ['hex', 0.08], ['dash', 12], ['chev', 5], ['swirl', 0.6], ['star4', 14], ['glyph', 'heart']];
+const SC = new THREE.Color('#ff9a3d');
+function drawShapes() {
+  SHAPE_ROWS.forEach(([sh, prm], i) => {
+    const x = (i - 6) * 66, long = sh === 'streak' || sh === 'beam' || sh === 'chev';
+    fx.frameQuad(sh, x, 3, -150, long ? 64 : 56, long ? 18 : sh === 'wedge' ? 44 : 56, long ? 0.4 : 0, SC, 1, prm, 1, 2);
+    fx.frameQuad(sh, x, 3, -60, long ? 64 : 56, long ? 18 : sh === 'wedge' ? 44 : 56, 0, SC, 1, prm, 0, 2);
+  });
+  fx.frameQuad('dash', -200, -7, 90, 235, 235, 0, SC, 0.7, 16, 1, 2.5);
+  fx.frameQuad('ring', 100, -7, 90, 235, 235, 0, SC, 0.7, 0.03, 1, 2.5);
+  fx.frameQuad('swirl', 330, -6, 90, 160, 160, 0, SC, 0.6, 0.5, 1, 0);
+}
+if (SHAPES) { P.x = E.x = F.x = 99999; }
+window.__fx = { fx, screen: screenfx, errors, ids: FX_IDS, plan: PLAN.map((e) => e.id || e.label), ready: true };
+resize(); addEventListener('resize', resize);
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

@@ -1,0 +1,213 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<link rel="icon" href="data:,">
+<title>Galaxia Crew · mission props</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #060818; overflow: hidden; font: 600 12px system-ui, sans-serif; }
+  canvas { position: fixed; inset: 0; width: 100vw; height: 100vh; display: block; }
+  #hud { pointer-events: none; }
+  #bar { position: fixed; left: 8px; top: 6px; z-index: 2; color: #cfd9f5; }
+  #bar a { color: #ffd34d; margin-right: 10px; text-decoration: none; }
+  #bar a.on { color: #fff; text-decoration: underline; }
+</style>
+</head>
+<body>
+<canvas id="gl"></canvas>
+<canvas id="hud"></canvas>
+<div id="bar"></div>
+<script type="module">
+// Staging page for src/render/propviews.js (60 §7): every pickup skin, every beacon skin in its three states, drifting
+// rocks, glitter and dark clouds, and an outpost with its shield generators, tethers, barrier ribs and sentry turrets.
+// A small script plays the sim's part: fake w.props / w.ships (90 3.5, 3.2) and the events the layer reacts to
+// (pickup, pickupSeen, gate, scanTick, boom, shieldPop, alarm). Structures and the crew's ship are drawn by ShipLayer, the
+// barrier dome by a ShieldBatch (FxLayer's job in the game), the backdrop by SkyLayer.
+// ?view=pickups|beacons|weather|rocks|structures|all  ?ppu=<zoom>  ?labels=0  ?ff=<s> (fast-forward the script)
+import * as THREE from '../vendor/three.module.min.js';
+import { SHARED, tick, setView, CLEAR } from '../src/render/light.js';
+import { PropLayer, PROP_SKINS } from '../src/render/propviews.js';
+import { ShipLayer, ShipCache } from '../src/render/shipview.js';
+import { ShieldBatch, newShieldState } from '../src/render/fx/shields.js';
+import { SkyLayer } from '../src/render/sky.js';
+
+const q = new URLSearchParams(location.search);
+const VIEW = q.get('view') || 'beacons';
+const LABELS = q.get('labels') !== '0';
+const FF = Number(q.get('ff') || 0);
+const VIEWS = {
+  pickups: { x: 0, y: -2600, ppu: 2.2 }, beacons: { x: -90, y: 0, ppu: 0.44 }, weather: { x: 3400, y: 0, ppu: 0.32 },
+  rocks: { x: -3000, y: -2400, ppu: 0.7 }, structures: { x: 0, y: 2600, ppu: 0.55 }, all: { x: 0, y: 150, ppu: 0.105 },
+};
+const V = { ...(VIEWS[VIEW] || VIEWS.beacons) };
+if (q.get('x') != null) V.x = Number(q.get('x'));
+if (q.get('y') != null) V.y = Number(q.get('y'));
+const PPU = Number(q.get('ppu') || V.ppu);
+document.getElementById('bar').innerHTML = Object.keys(VIEWS).map((k) => `<a href="?view=${k}" class="${k === VIEW ? 'on' : ''}">${k}</a>`).join('');
+
+const glc = document.getElementById('gl'), hudc = document.getElementById('hud'), ctx = hudc.getContext('2d');
+const renderer = new THREE.WebGLRenderer({ canvas: glc, antialias: true });
+renderer.setPixelRatio(Math.min(2, devicePixelRatio || 1));
+renderer.outputColorSpace = THREE.SRGBColorSpace; renderer.toneMapping = THREE.NoToneMapping;
+renderer.setClearColor(CLEAR);
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(46, 1, 20, 40000);
+let W = 0, H = 0, K = 1;
+function resize() {
+  W = innerWidth; H = innerHeight; K = Math.max(0.45, Math.min(W / 1280, H / 720));
+  renderer.setSize(W, H, false);
+  const d = devicePixelRatio || 1; hudc.width = W * d; hudc.height = H * d; ctx.setTransform(d, 0, 0, d, 0, 0);
+  camera.aspect = W / H; camera.updateProjectionMatrix();
+}
+addEventListener('resize', resize); resize();
+
+// ------------------------------------------------------------------ the fake world (90 3.1 fields the layers read)
+let nextId = 1;
+const w = { t: 0, props: [], ships: [], byId: new Map(), events: [], player: null, c: { mission: { giver: 'fantasy' } } };
+const labels = [];
+// fine = an item label (hidden in the zoomed-out `all` view); allOnly = a group label shown only there
+const label = (text, x, y, h = 0, fine = false, allOnly = false) => labels.push({ text, x, y, h, fine, allOnly });
+const prop = (o) => { const p = { id: nextId++, vx: 0, vy: 0, anchor: null, ox: 0, oy: 0, missionId: 1, stage: 0, tag: null, tags: [], ...o }; w.props.push(p); return p; };
+const emit = (ev) => w.events.push(ev);
+function ship(o) {
+  const s = {
+    id: nextId++, type: o.type, model: o.model, hullId: o.model, cls: o.cls ?? 0, faction: o.faction ?? null, team: o.team || 'E', name: o.name || o.model,
+    livery: o.livery || o.faction || 'adv', crown: false, isPlayer: !!o.isPlayer, boss: false, alive: true, gone: false,
+    x: o.x, y: o.y, vx: 0, vy: 0, a: o.a || 0, spawnA: o.a || 0, radius: o.radius, thrusting: o.isPlayer ? 0.6 : 0,
+    hp: 100, maxHp: 100, shCap: o.shCap || 0, shFore: 0, shAft: 0, capFore: 0, capAft: 0, foreShare: 0.5, barrier: !!o.barrier,
+    stations: (o.type === 'gen' ? [] : ['reactor', 'guns']).map((id) => ({ id, offline: false })),
+    tech: { gun: { id: 'plasma', mk: 1 }, heavy: null, defense: null, drive: null }, gun: { cd: 0, heat: 0, on: false, beamOn: false }, heavy: { cd: 0, cdMax: 6 },
+    overT: 0, patchT: 0, braceT: 0, ramT: 0, afterT: 0, smokeFreshT: 0, burnT: 0, bubStage: 0, stunT: 0, jamT: 0, invuln: 0, asleep: false, disabled: false, tele: null,
+    ctl: { aim: o.a || 0, brake: 0 }, ai: o.isPlayer ? null : { target: null }, missionId: 1, host: o.host ?? null, gens0: o.gens0 || 0, sentry: o.sentry || null,
+  };
+  w.ships.push(s); w.byId.set(s.id, s);
+  if (s.isPlayer) w.player = s;
+  return s;
+}
+
+// pickups: the six skins in a row, one runaway, one hidden that pops into view, and the crew's ship scooping one up
+const PK = { x: 0, y: -2600 };
+PROP_SKINS.pickup.forEach((skin, i) => { const p = prop({ kind: 'pickup', skin, x: PK.x - 225 + i * 90, y: PK.y - 70, r: 45 }); label(skin, p.x, p.y + 30, 0, true); });
+const runner = prop({ kind: 'pickup', skin: 'fluff', x: PK.x - 200, y: PK.y + 40, r: 45, runaway: true, runT: 0, restT: 0 }); label('runaway', runner.x + 60, runner.y + 40, 0, true);
+const hidden = prop({ kind: 'pickup', skin: 'egg', x: PK.x + 220, y: PK.y + 40, r: 45, hidden: 2, seen: false }); label('hidden, then seen', hidden.x, hidden.y + 40, 0, true);
+const scoop = prop({ kind: 'pickup', skin: 'gold', x: PK.x + 40, y: PK.y + 40, r: 45 }); label('collected', scoop.x, scoop.y + 40, 0, true);
+label('pickups', PK.x, PK.y + 330, 0, false, true);
+const crew = ship({ type: 'player', model: 'tricannon', cls: 1, isPlayer: true, team: 'P', x: PK.x - 60, y: PK.y + 120, a: 0, radius: 26, livery: 'adv' });
+
+// beacons: every skin, one row per state (idle, next, done); the last row flips between next and done
+const BK = { x: 0, y: 0 }, STATES = ['idle', 'next', 'done'];
+const beacons = [];
+PROP_SKINS.beacon.forEach((skin, i) => STATES.forEach((state, j) => {
+  const p = prop({ kind: 'beacon', skin, state, x: BK.x - 1050 + i * 300, y: BK.y - 330 + j * 330, r: 120, n: i + 1, label: skin });
+  beacons.push(p);
+  if (j === 0) label(skin, p.x, p.y - 150, 0, true);
+}));
+STATES.forEach((s, j) => label(s === 'done' ? 'done (flips)' : s, BK.x - 1230, BK.y - 330 + j * 330, 0, true));
+label('beacons', BK.x, BK.y + 560, 0, false, true);
+
+// weather: a glitter cloud and a dark cloud with a lit hole
+const WX = { x: 3400, y: 0 };
+const glitter = prop({ kind: 'zone', skin: 'glitter', x: WX.x - 700, y: WX.y, r: 650, litR: 0, t: 0, dur: 0 }); label('glitter', glitter.x, glitter.y + 700);
+const dark = prop({ kind: 'zone', skin: 'dark', x: WX.x + 700, y: WX.y, r: 650, litR: 220, t: 0, dur: 0 }); label('dark (lit hole)', dark.x, dark.y + 700);
+ship({ type: 'scout', model: 'scout_plush', faction: 'plush', x: WX.x - 650, y: WX.y + 80, a: 1, radius: 15 });
+ship({ type: 'fighter', model: 'fighter_pirates', faction: 'pirates', x: WX.x + 720, y: WX.y - 40, a: 2.4, radius: 20 });
+
+// rocks drifting inside a circle, with their dust
+const RK = { x: -3000, y: -2400 }, rocks = [];
+for (let i = 0; i < 7; i++) { const a = i * 0.9, sp = 40 + (i % 4) * 16; rocks.push(prop({ kind: 'rock', x: RK.x + Math.cos(a * 2) * 300, y: RK.y + Math.sin(a * 3) * 200, vx: Math.cos(a) * sp, vy: Math.sin(a) * sp, r: 18 + (i * 7) % 23, circleR: 520 })); }
+label('rocks', RK.x, RK.y + 560);
+
+// structures: a hostile outpost with three generators and two turrets (one a sentry), and a friendly Owl Lighthouse
+const ST = { x: 0, y: 2600 };
+const hub = ship({ type: 'outpost', model: 'outpost', faction: 'men', x: ST.x - 500, y: ST.y, radius: 90, barrier: true, gens0: 3 });
+const gens = [0, 1, 2].map((i) => { const a = -0.4 + i * 2.1; return ship({ type: 'gen', model: 'shieldgen', faction: 'men', x: hub.x + Math.cos(a) * 220, y: hub.y + Math.sin(a) * 220, radius: 18, host: hub.id }); });
+const sentry = ship({ type: 'turret', model: 'turret', faction: 'men', x: hub.x + 300, y: hub.y + 160, a: 0.4, radius: 22, team: 'N', sentry: { sensorR: 400 } });
+ship({ type: 'turret', model: 'turret', faction: 'men', x: hub.x - 300, y: hub.y - 140, a: 3.6, radius: 22 });
+const owl = ship({ type: 'outpost', model: 'outpost', faction: 'fantasy', team: 'P', x: ST.x + 600, y: ST.y, radius: 90 });
+label('outpost: generators, tethers, ribs', hub.x, hub.y + 330); label('friendly lighthouse', owl.x, owl.y + 200); label('sentry', sentry.x, sentry.y + 60, 0, true);
+
+// ------------------------------------------------------------------ layers
+let sky = null, ships = null, shields = null;
+try { sky = new SkyLayer(scene); } catch (e) { console.warn('sky', e); }
+try { ships = new ShipLayer(scene, { cache: new ShipCache() }); ships.build(w); } catch (e) { console.warn('ships', e); ships = null; }
+try { shields = new ShieldBatch(); scene.add(shields.mesh); } catch (e) { shields = null; }
+const shieldState = new Map();
+const props = new PropLayer(scene, { rockMeshes: true });   // no BodyLayer here, so the layer draws the rocks too
+props.build(w);
+
+// ------------------------------------------------------------------ the script
+const DT = 1 / 60;
+let T = 0, beat = { gen1: false, gen2: false, alarm: false, seen: false, scoop: 0, gate: 0, scan: 0 };
+function script(dt) {
+  T += dt; w.t = T;
+  // pickups
+  crew.x = PK.x - 60 + Math.sin(T * 0.5) * 120; crew.a = Math.cos(T * 0.5) > 0 ? 0 : Math.PI; crew.vx = Math.cos(T * 0.5) * 75;
+  runner.runT = T % 6 < 1.5 ? 1 : 0; runner.restT = T % 6 >= 1.5 && T % 6 < 4 ? 1 : 0;
+  runner.vx = runner.runT ? 160 : 0; runner.x = PK.x - 200 + (runner.runT ? ((T % 6) / 1.5) * 120 : (T % 6 < 4 ? 120 : 120 - ((T % 6) - 4) * 60));
+  if (!beat.seen && T > 2) { beat.seen = true; hidden.seen = true; emit({ type: 'pickupSeen', x: hidden.x, y: hidden.y }); }
+  if (T > 6 && T % 6 < 0.05 && hidden.seen) { hidden.seen = false; beat.seen = false; T += 0.05; }
+  if (T - beat.scoop > 3) {
+    beat.scoop = T;
+    if (w.props.includes(scoop)) { emit({ type: 'pickup', skin: scoop.skin, x: scoop.x, y: scoop.y }); w.props.splice(w.props.indexOf(scoop), 1); }
+    else w.props.push(scoop);
+  }
+  // beacons: the last row flips between next and done; gates get passed; the post gets scanned
+  for (let i = 0; i < beacons.length; i++) if (i % 3 === 2) beacons[i].state = T % 6 < 3 ? 'next' : 'done';
+  if (T - beat.gate > 2) { beat.gate = T; const g = beacons.find((p) => p.skin === 'gate' && p.state === 'next'); emit({ type: 'gate', n: 1, of: 3, x: g.x, y: g.y }); }
+  if (Math.floor(T * 5) !== beat.scan && T % 4 < 1.5) { beat.scan = Math.floor(T * 5); const p = beacons.find((b) => b.skin === 'post' && b.state === 'next'); emit({ type: 'scanTick', x: p.x, y: p.y, prog: (T % 4) / 1.5 }); }
+  // rocks drift inside their circle
+  for (const r of rocks) { r.x += r.vx * dt; r.y += r.vy * dt; if (Math.hypot(r.x - RK.x, r.y - RK.y) > 520) { r.x = RK.x - (r.x - RK.x) * 0.95; r.y = RK.y - (r.y - RK.y) * 0.95; } }
+  // weather clouds have an age
+  glitter.t = dark.t = T;
+  // structures: one generator dies at 4 s, the rest at 8 s (shieldPop), the sentry raises the alarm at 6 s; it all resets at 12 s
+  sentry.a = 0.4 + Math.sin(T * 0.4) * 0.5;
+  const k = T % 12;
+  if (k > 4 && !beat.gen1) { beat.gen1 = true; kill(gens[0]); }
+  if (k > 6 && !beat.alarm) { beat.alarm = true; sentry.team = 'E'; emit({ type: 'alarm' }); }
+  if (k > 8 && !beat.gen2) { beat.gen2 = true; kill(gens[1]); kill(gens[2]); hub.barrier = false; emit({ type: 'shieldPop', ship: hub }); }
+  if (k < 1 && beat.gen2) { beat.gen1 = beat.gen2 = beat.alarm = false; hub.barrier = true; sentry.team = 'N'; for (const g of gens) if (!w.ships.includes(g)) { g.alive = true; w.ships.push(g); w.byId.set(g.id, g); } }
+}
+function kill(s) {
+  if (!s.alive) return;
+  s.alive = false; emit({ type: 'boom', x: s.x, y: s.y, size: 'S', ship: s, player: false });
+  w.ships.splice(w.ships.indexOf(s), 1); w.byId.delete(s.id);
+}
+for (let t = 0; t < FF; t += DT) { script(DT); w.events.length = 0; }
+
+// ------------------------------------------------------------------ frame
+const v3 = new THREE.Vector3();
+let last = performance.now(), frames = 0;
+function frame(now) {
+  const dt = Math.max(0, Math.min(0.05, (now - last) / 1000)); last = now;
+  script(dt);
+  for (const ev of w.events) { props.event(ev); if (ships) try { ships.event(ev); } catch (e) { /* staging only */ } }
+  w.events.length = 0;
+  // the one camera (70 3.0): (fx, h, fy + 0.62 h) looking at (fx, 0, fy), h from the zoom
+  const pxu = PPU * K, D = (H / 2) / (pxu * Math.tan((23 * Math.PI) / 180)), h = D / Math.hypot(1, 0.62);
+  camera.position.set(V.x, h, V.y + 0.62 * h); camera.lookAt(V.x, 0, V.y); camera.updateMatrixWorld();
+  tick(dt); setView(camera, renderer, pxu);
+  const cam = { focus: { x: V.x, y: V.y }, pxPerUnit: pxu };
+  if (sky) sky.sync(w, dt, dt, cam);
+  if (ships) try { ships.sync(w, dt, dt, cam); } catch (e) { console.warn(e); ships = null; }
+  if (shields) {
+    shields.begin();
+    for (const s of w.ships) if (s.barrier || s.shCap > 0) { let st = shieldState.get(s.id); if (!st) shieldState.set(s.id, st = newShieldState()); shields.add(st, s, dt, s.barrier && !(s.shCap > 0) ? w.ships.filter((g) => g.type === 'gen' && g.host === s.id && g.alive !== false).length : -1); }
+    shields.end();
+  }
+  props.sync(w, dt, dt, cam);
+  renderer.render(scene, camera);
+  ctx.clearRect(0, 0, W, H);
+  if (LABELS) {
+    ctx.font = '600 12px system-ui, sans-serif'; ctx.textAlign = 'center'; ctx.lineWidth = 3; ctx.strokeStyle = 'rgba(6,8,24,0.85)'; ctx.fillStyle = '#e8eeff';
+    for (const l of labels) { if (VIEW === 'all' ? l.fine : l.allOnly) continue; v3.set(l.x, l.h, l.y).project(camera); if (v3.z > 1) continue; const x = (v3.x * 0.5 + 0.5) * W, y = (-v3.y * 0.5 + 0.5) * H; ctx.strokeText(l.text, x, y); ctx.fillText(l.text, x, y); }
+    const st = props.stats(), info = renderer.info.render;
+    ctx.textAlign = 'left'; ctx.fillStyle = '#9fb0d8'; ctx.fillText(`t ${T.toFixed(1)}  props ${w.props.length}  prop draws ${st.draws}  instances ${st.instances}  quads ${st.quads}  frame draw calls ${info.calls}`, 10, H - 12);
+  }
+  frames++; window.__frames = frames; window.__stats = props.stats();
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+window.__props = { w, props };
+</script>
+</body>
+</html>

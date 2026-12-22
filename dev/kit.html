@@ -1,0 +1,260 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Galaxia Crew · ship kit</title>
+<link rel="icon" href="data:,">
+<style>
+  html, body { margin: 0; height: 100%; background: #060818; overflow: hidden; font-family: system-ui, sans-serif; }
+  canvas { position: fixed; inset: 0; width: 100vw; height: 100vh; display: block; }
+  #hud { pointer-events: none; }
+</style>
+</head>
+<body>
+<canvas id="gl"></canvas>
+<canvas id="hud"></canvas>
+<script type="module">
+// Ship kit preview (art track AT1): every player hull and NPC hull from src/render/hulls.js + npchulls.js, baked with
+// shipkit.js and drawn with its two materials, driven by a small local animator (turret sweep, engines, pulse, spin).
+// It does not use shipview.js, so it checks the kit on its own.
+// URL parameters:
+//   view=play|close|grey|icons   play: the game camera (fov 46, the pose of 70 3.0) at ppu, one line-up;
+//                                close: a contact sheet, one close-up viewport per ship (preview framing of 50 §10);
+//                                grey: the colour check (a #808080 Bake box read back); icons: emblems and tech icons
+//   set=player|npc|craft|structures|all   what to show (default player; all reads best at ppu=0.5)
+//   ppu=1.0  lod=play|close  ids=men2,plush3  livery=<id>  emblem=0|1  crown=1  anchors=1  sil=1  labels=0  stats=1
+//   tech=gun:disint3,heavy:swarm2,defense:aegis1,drive:ram3   (player hulls; npcs take the gun)   dmg=0..1
+//   status=burn,bubbled,stun,jammed (one per ship, cycling)   thrust=0..1.6  t=<seconds> (freeze)  spin=1  yaw=<rad>  bg=<hex>
+// window.__kit = { ready, ships: [{ id, livery, lod, tris, glowTris, ms, missing }], calls, tris, grey }
+import * as THREE from '../vendor/three.module.min.js';
+import { Bake, makeShipMaterials, setTint, SHARED, setKitView, NODE, FX, hashSeed, disposeBaked } from '../src/render/shipkit.js';
+import { buildShip, PLAYER_HULLS, NPC_MODELS, HULL_RECIPES } from '../src/render/hulls.js';
+import { EMBLEMS, TECH_ICONS } from '../src/render/shipdata.js';
+import { ANCHORS } from '../src/sim/anchors.js';
+
+const q = new URLSearchParams(location.search);
+const num = (k, d) => (q.has(k) && Number.isFinite(Number(q.get(k))) ? Number(q.get(k)) : d);
+const on = (k) => q.has(k) && q.get(k) !== '0';
+const view = q.get('view') || 'play';
+const W = innerWidth, H = innerHeight, k = Math.min(W / 1280, H / 720);
+const gl = document.getElementById('gl'), hud = document.getElementById('hud');
+hud.width = W; hud.height = H;
+const ctx = hud.getContext('2d');
+const renderer = new THREE.WebGLRenderer({ canvas: gl, antialias: true });
+renderer.setPixelRatio(1); renderer.setSize(W, H, false);
+renderer.outputColorSpace = THREE.SRGBColorSpace; renderer.toneMapping = THREE.NoToneMapping;
+const BG = q.get('bg') || (on('sil') ? '#ffffff' : '#060818');
+renderer.setClearColor(BG);
+const scene = new THREE.Scene();
+window.__kit = { ready: false, ships: [], calls: 0, tris: 0, grey: null, view };
+
+const NAMES = { tricannon: 'Tri-Cannon', rustbucket: 'Rustbucket', men2: 'Lancer', plush2: 'Snugglecraft', fantasy2: 'Longship', pirates2: 'Marauder',
+  men3: 'Destiny', plush3: 'Big Hug', fantasy3: 'Mountain King', pirates3: 'Kraken', turret: 'Turret', shieldgen: 'Shield generator', outpost: 'Outpost' };
+const FNAME = { men: 'Men', plush: 'Plushies', fantasy: 'Fantasy', pirates: 'Pirates', adv: 'Adventurers' };
+const TYPE = { scout: 'Scout', fighter: 'Fighter', bulwark: 'Bulwark', freighter: 'Freighter' };
+function label(id, livery) {
+  const A = ANCHORS[id];
+  if (NAMES[id] && A && A.cls) return `${NAMES[id]} · class ${A.cls}`;
+  const [t, f] = id.split('_');
+  return TYPE[t] ? `${TYPE[t]} · ${FNAME[f]}` : `${NAMES[id] || id} · ${FNAME[livery] || livery}`;
+}
+const techQ = q.get('tech') ? Object.fromEntries(q.get('tech').split(',').map((kv) => { const [l, v] = kv.split(':'); const m = /^([a-z]+?)([123])?$/.exec(v || ''); return [l, m ? { id: m[1], mk: Number(m[2] || 1) } : null]; })) : {};
+
+// ---------------------------------------------------------------- the line-up (rows of model ids)
+const STRUCTS = ['turret', 'turret', 'turret', 'turret', 'shieldgen', 'outpost'];
+function lineup() {
+  if (q.get('ids')) return [q.get('ids').split(',')];
+  const set = q.get('set') || 'player';
+  const P = [PLAYER_HULLS.slice(0, 6), PLAYER_HULLS.slice(6)];
+  const C = [0, 4, 8, 12].map((i) => NPC_MODELS.slice(i, i + 4));
+  if (set === 'npc') return [...C, STRUCTS];
+  if (set === 'craft') return C;
+  if (set === 'structures') return [STRUCTS.slice(0, 4), ['outpost', 'outpost'], ['outpost', 'outpost']];
+  if (set === 'outposts') return [['outpost', 'outpost', 'outpost', 'outpost']];
+  if (set === 'all') return [...P, ...C, STRUCTS];
+  return P;
+}
+const FACTION_CYCLE = ['men', 'plush', 'fantasy', 'pirates'];
+const rho = (id) => { const A = ANCHORS[id]; return A ? Math.max(A.dome[0], A.dome[2]) * 1.08 : 24; };
+const ships = [], seen = {};
+const lod = q.get('lod') || (view === 'close' ? 'close' : 'play');
+const stList = (q.get('status') || '').split(',').filter(Boolean);
+function addShip(id, x, z, i) {
+  const A = ANCHORS[id], R = HULL_RECIPES[id];
+  const n = (seen[id] = (seen[id] || 0) + 1) - 1;
+  const npcFaction = id.includes('_') ? id.split('_')[1] : null;
+  const livery = q.get('livery') || (R && R.builder === 'faction' ? FACTION_CYCLE[n % 4] : npcFaction || (R ? R.builder : 'men'));
+  const isPlayer = PLAYER_HULLS.includes(id);
+  const tech = isPlayer ? techQ : techQ.gun ? { gun: techQ.gun } : {};
+  const emblem = q.has('emblem') ? on('emblem') : livery !== 'adv';
+  const baked = buildShip(id, { livery, lod, tech, emblem, crown: on('crown') && isPlayer, gizmos: on('anchors') });
+  const mats = makeShipMaterials(A ? A.R0 : 20, hashSeed(id + n));
+  const g = new THREE.Group(), model = new THREE.Group();
+  const body = new THREE.Mesh(baked.body, mats.body), glow = new THREE.Mesh(baked.glow, mats.glow);
+  glow.renderOrder = 20; model.add(body, glow); g.add(model); g.position.set(x, 0, z);
+  const yaw = num('yaw', view === 'close' ? -0.55 : id === 'outpost' || id === 'shieldgen' ? 0.3 : -0.45);
+  model.rotation.set(0, yaw, 0, 'YXZ');
+  scene.add(g);
+  if (on('sil')) { setTint(mats, '#000000', 1); mats.glow.uniforms.uGlowAmt.value = 0; }
+  const s = { id, livery, g, model, mats, baked, A, yaw, phase: i * 1.7, st: stList.length ? stList[i % stList.length] : '', label: label(id, livery), rho: rho(id) };
+  ships.push(s);
+  window.__kit.ships.push({ id, livery, lod: baked.lod, tris: baked.tris, glowTris: baked.glowTris, ms: +baked.ms.toFixed(1), missing: baked.missing });
+}
+
+// play: one line-up under the game camera. Cells leave room for the label under small ships.
+const ppu = num('ppu', 1.0), pxPerUnit = ppu * k;
+let cam;
+function playLayout(rows) {
+  const gap = 16, lab = 22 / ppu, cellR = (id) => Math.max(rho(id), 64 / ppu);
+  const heights = rows.map((r) => Math.max(...r.map(rho)));
+  let z = -(heights.reduce((a, h) => a + 2 * h + gap + lab, 0) - gap) / 2, i = 0;
+  rows.forEach((row, ri) => {
+    const w = row.reduce((a, id) => a + 2 * cellR(id) + gap, 0) - gap;
+    let x = -w / 2;
+    z += heights[ri];
+    for (const id of row) { const r = cellR(id); addShip(id, x + r, z, i++); x += 2 * r + gap; }
+    z += heights[ri] + gap + lab;
+  });
+  cam = new THREE.PerspectiveCamera(46, W / H, 20, 40000); // 70 3.0: (x, h, z + 0.62 h) looking at (x, 0, z), 1 u = 1 px at 720p
+  const h = 720 / ppu / (2 * 1.1766 * Math.tan((23 * Math.PI) / 180));
+  cam.position.set(0, h, 0.62 * h); cam.lookAt(0, 0, 0);
+}
+// close: a contact sheet, each ship alone in its viewport, framed like the preview stage (fov 30, pitched 30 degrees down)
+const cells = [];
+function closeLayout(rows) {
+  const ids = rows.flat(), n = ids.length;
+  let cols = 1; // the column count that gives the biggest cells (cells a bit wider than tall suit ships)
+  for (let c = 1, best = 0; c <= n; c++) { const sz = Math.min(W / c, ((H - 28) / Math.ceil(n / c)) * 1.45); if (sz > best + 0.5) { best = sz; cols = c; } }
+  const nr = Math.ceil(n / cols);
+  const cw = W / cols, ch = (H - 28) / nr;
+  ids.forEach((id, i) => {
+    addShip(id, i * 1500, 0, i);
+    const s = ships[i], A = s.A || { dome: [24, 10, 24] }, r = Math.max(A.dome[0], A.dome[2]), dy = A.dome[1], t15 = Math.tan((15 * Math.PI) / 180);
+    const c = new THREE.PerspectiveCamera(30, cw / (ch - 18), 5, 40000);
+    const pit = (num('el', 46) * Math.PI) / 180, d = Math.max((r * Math.sin(pit) + dy * Math.cos(pit)) / (0.9 * t15), r / (0.92 * t15 * c.aspect)) / num('zoom', 1);
+    c.position.set(i * 1500, 0.1 * dy + Math.sin(pit) * d, Math.cos(pit) * d); c.lookAt(i * 1500, 0.1 * dy, 0);
+    cells.push({ s, c, x: (i % cols) * cw, y: 28 + Math.floor(i / cols) * ch, w: cw, h: ch - 18 });
+  });
+}
+
+// ---------------------------------------------------------------- per-frame animator (no allocation)
+const _R = new THREE.Matrix4(), _B = new THREE.Matrix4();
+function turret(m4, p, yaw) { m4.makeTranslation(p[0], p[1], p[2]).multiply(_R.makeRotationY(-yaw)).multiply(_B.makeTranslation(-p[0], -p[1], -p[2])); }
+const freeze = q.has('t') ? num('t', 0) : null;
+let t = 0;
+function animate(dt) {
+  t = freeze ?? t + dt;
+  SHARED.uTime.value = t;
+  for (const s of ships) {
+    const { mats, A } = s, fx = mats.fx, U = mats.body.uniforms, N = mats.nodes;
+    if (A) for (let i = 0; i < A.guns.length; i++) turret(N[NODE.gun0 + i], A.guns[i], Math.sin(t * 0.7 + s.phase + i) * 0.9);
+    N[NODE.spin].makeRotationY(5 * t);
+    fx[FX.engine] = num('thrust', 0.85); fx[FX.gun] = 0.35 + 0.35 * Math.sin(t * 7 + s.phase);
+    fx[FX.heavy] = 1; fx[FX.defense] = 0.6; fx[FX.drive] = 0.5; fx[FX.wedge] = num('wedge', 0);
+    fx[FX.pulse] = 0.75 + 0.25 * Math.sin(2.4 * t + s.phase);
+    U.uDamage.value = num('dmg', 0);
+    fx[FX.burn] = U.uBurn.value = s.st === 'burn' ? 1 : 0;
+    fx[FX.bubbled] = U.uWobble.value = s.st === 'bubbled' ? 1 : 0;
+    fx[FX.stun] = U.uStun.value = s.st === 'stun' ? 1 : 0;
+    fx[FX.jam] = U.uJam.value = s.st === 'jammed' ? 1 : 0;
+    if (on('spin')) s.model.rotation.y = s.yaw + t * 0.4;
+    if (on('sil')) fx.fill(0);
+  }
+}
+
+// ---------------------------------------------------------------- labels and stats (2D overlay)
+const _p = new THREE.Vector3();
+const showLabels = !q.has('labels') || on('labels');
+function text(str, x, y) {
+  ctx.lineWidth = 3; ctx.strokeStyle = on('sil') ? '#ffffff' : '#060818'; ctx.strokeText(str, x, y);
+  ctx.fillStyle = on('sil') ? '#141228' : '#cfd8ff'; ctx.fillText(str, x, y);
+}
+const shipLine = (s) => (on('stats') ? `${s.label} · ${(s.baked.tris + s.baked.glowTris).toLocaleString()} tris · ${s.baked.ms.toFixed(1)} ms` : s.label);
+function drawHud() {
+  ctx.clearRect(0, 0, W, H);
+  ctx.font = Math.round(11 * Math.max(1, k)) + 'px system-ui, sans-serif'; ctx.textAlign = 'center'; ctx.lineJoin = 'round';
+  if (showLabels && view === 'play') for (const s of ships) {
+    _p.set(s.g.position.x, 0, s.g.position.z + s.rho * 0.95).project(cam);
+    text(shipLine(s), (_p.x * 0.5 + 0.5) * W, (-_p.y * 0.5 + 0.5) * H + 8);
+  }
+  if (showLabels && view === 'close') for (const c of cells) text(shipLine(c.s), c.x + c.w / 2, c.y + c.h + 12);
+  ctx.textAlign = 'left';
+  const head = on('sil') ? 'Squint test! Whose ship is whose?'
+    : `${view === 'play' ? `game camera · ppu ${ppu}` : 'close-ups'} · lod ${lod} · ${window.__kit.calls} draw calls · ${window.__kit.tris.toLocaleString()} triangles`;
+  ctx.fillStyle = on('sil') ? '#141228' : '#8f9bd8'; ctx.fillText(head, 12, 18);
+}
+
+// ---------------------------------------------------------------- grey check and icon sheet
+function greyCheck() {
+  const b = new Bake('close', {});
+  b.box(0, 0, 0, 60, 10, 60, '#808080', { ao: 0.2 });
+  const baked = b.finish(), mats = makeShipMaterials(20, 0);
+  const mesh = new THREE.Mesh(baked.body, mats.body);
+  mesh.position.set(-3000, 0, 2000); scene.add(mesh); // away from the sun at the origin, so the top face has no warm side
+  cam = new THREE.PerspectiveCamera(30, W / H, 5, 40000); cam.up.set(0, 0, -1);
+  cam.position.set(-3000, 400, 2000); cam.lookAt(-3000, 0, 2000);
+  setKitView(cam, renderer, 1, 1.4);
+  renderer.render(scene, cam);
+  const px = new Uint8Array(4), g2 = renderer.getContext();
+  g2.readPixels(Math.floor(W / 2), Math.floor(H / 2), 1, 1, g2.RGBA, g2.UNSIGNED_BYTE, px);
+  const v = [px[0], px[1], px[2]], ok = v.every((c) => Math.abs(c - 128) <= 2);
+  window.__kit.grey = { rgb: v, ok };
+  ctx.font = '16px system-ui'; ctx.fillStyle = ok ? '#bff5c8' : '#ff9a7a';
+  ctx.fillText(ok ? `Grey check: hull ${v[0]}. All friends!` : `Grey check FAILED: hull ${v.join(', ')}`, 16, 28);
+  disposeBaked(baked);
+}
+function drawLayers(c, L) {
+  for (const l of L) {
+    const col = l.colour || l.color; c.beginPath();
+    if (l.kind === 'poly') { l.pts.forEach(([x, y], i) => (i ? c.lineTo(x, y) : c.moveTo(x, y))); c.closePath(); c.fillStyle = col; c.fill(); }
+    else if (l.kind === 'disc') { c.arc(l.at[0], l.at[1], l.r, 0, Math.PI * 2); c.fillStyle = col; c.fill(); }
+    else if (l.kind === 'ring') { c.arc(l.at[0], l.at[1], l.r, 0, Math.PI * 2); c.lineWidth = l.w; c.strokeStyle = col; c.stroke(); }
+    else if (l.kind === 'line') { l.pts.forEach(([x, y], i) => (i ? c.lineTo(x, y) : c.moveTo(x, y))); c.lineWidth = l.w; c.lineCap = c.lineJoin = 'round'; c.strokeStyle = col; c.stroke(); }
+  }
+}
+function iconSheet() {
+  ctx.fillStyle = '#0d1230'; ctx.fillRect(0, 0, W, H);
+  ctx.font = '13px system-ui'; ctx.textAlign = 'center';
+  const tile = (T) => () => { ctx.beginPath(); ctx.roundRect(-50, -50, 100, 100, 18); ctx.fillStyle = T.plate; ctx.fill(); drawLayers(ctx, T.layers); };
+  const put = (x, y, size, fn, name) => { ctx.save(); ctx.translate(x, y); ctx.scale(size / 100, -size / 100); fn(); ctx.restore(); if (name) { ctx.fillStyle = '#cfd8ff'; ctx.fillText(name, x, y + size / 2 + 16); } };
+  Object.keys(EMBLEMS).forEach((id, i) => put(110 + i * 170, 80, 96, () => drawLayers(ctx, EMBLEMS[id]), id));
+  Object.keys(TECH_ICONS).forEach((id, i) => put(80 + (i % 9) * 135, 270 + Math.floor(i / 9) * 160, 96, tile(TECH_ICONS[id]), id));
+  [16, 24].forEach((s, j) => Object.keys(TECH_ICONS).forEach((id, i) => put(40 + i * 34, 620 + j * 40, s, tile(TECH_ICONS[id])))); // still readable at 16u?
+}
+
+// ---------------------------------------------------------------- go
+SHARED.uSunPos.value.set(-6000, 0, -2500); // a sun off to the upper left, so the warm side shows
+if (view === 'grey') { greyCheck(); window.__kit.ready = true; }
+else if (view === 'icons') { iconSheet(); window.__kit.ready = true; }
+else {
+  if (view === 'close') { closeLayout(lineup()); SHARED.uSunAmt.value = 0; } else playLayout(lineup());
+  let last = performance.now();
+  const frame = (now) => {
+    const dt = Math.min(0.05, (now - last) / 1000); last = now;
+    animate(dt);
+    let calls = 0, tris = 0;
+    if (view === 'close') {
+      renderer.setScissorTest(false); renderer.clear(); renderer.setScissorTest(true);
+      for (const c of cells) {
+        const y = H - c.y - c.h;
+        renderer.setViewport(c.x, y, c.w, c.h); renderer.setScissor(c.x, y, c.w, c.h);
+        SHARED.uPxWorld.value = (2 * Math.tan((15 * Math.PI) / 180)) / c.h; SHARED.uInkPx.value = num('ink', 2.0);
+        renderer.render(scene, c.c);
+        calls += renderer.info.render.calls; tris += renderer.info.render.triangles;
+      }
+      renderer.setScissorTest(false); renderer.setViewport(0, 0, W, H);
+    } else {
+      setKitView(cam, renderer, pxPerUnit);
+      renderer.render(scene, cam);
+      calls = renderer.info.render.calls; tris = renderer.info.render.triangles;
+    }
+    window.__kit.calls = calls; window.__kit.tris = tris;
+    drawHud();
+    window.__kit.ready = true;
+    requestAnimationFrame(frame);
+  };
+  requestAnimationFrame(frame);
+}
+</script>
+</body>
+</html>

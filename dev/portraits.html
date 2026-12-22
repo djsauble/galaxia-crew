@@ -1,0 +1,109 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Galaxia Crew · portraits</title>
+<link rel="icon" href="data:,">
+<style>
+  html, body { margin: 0; background: #0b1026; color: #cfd9f5; font: 600 13px system-ui, sans-serif; }
+  #bar { padding: 8px 12px; display: flex; gap: 14px; align-items: center; flex-wrap: wrap; }
+  #bar a { color: #ffd34d; text-decoration: none; }
+  #bar a.on { color: #fff; text-decoration: underline; }
+  canvas { display: block; }
+</style>
+</head>
+<body>
+<div id="bar"></div>
+<canvas id="c"></canvas>
+<script type="module">
+// Portrait sheet (60 §9): every leader, cast member and story character in every mood.
+// ?page=leaders|cast|story|hostile|sizes|all  ?r=36 (head radius)  ?talk=0|1 (default: the 1.2 s window)  ?t=<s> (freeze)  ?emblem=0
+import { drawPortrait, MOODS, LEADER_NAMES, STORY_NAMES, setPortraitEmblem } from '../src/render/portraits.js';
+
+const q = new URLSearchParams(location.search);
+const page = q.get('page') || 'leaders';
+const R = Number(q.get('r') || 36);
+const talkQ = q.get('talk'), talk = talkQ == null ? undefined : talkQ === '1';
+const freeze = q.get('t') != null ? Number(q.get('t')) : null;
+if (q.get('emblem') === '0') setPortraitEmblem(null);   // the built-in stand-in badge instead of hudkit's drawEmblem
+
+const LEAD_F = { whiskeron: 'men', vulpina: 'men', hopperion: 'plush', bambu: 'plush', grizzelda: 'fantasy', quillhaven: 'fantasy', scallywag: 'pirates' };
+const LEAD_V = { whiskeron: 0, vulpina: 2, hopperion: 0, bambu: 1, grizzelda: 1, quillhaven: 0, scallywag: 1 };
+const rows = {
+  leaders: Object.keys(LEADER_NAMES).map((p) => ({ label: `${LEADER_NAMES[p]} (${p})`, sp: { faction: LEAD_F[p], name: LEADER_NAMES[p], v: LEAD_V[p] }, planet: p })),
+  cast: [
+    { label: 'men v0 · Commander Brisk', sp: { faction: 'men', name: 'Commander Brisk', v: 0 }, planet: 'whiskeron' },
+    { label: 'men v1 · Major Tidy', sp: { faction: 'men', name: 'Major Tidy', v: 1 } },
+    { label: 'men v2 · Lt. Ledger', sp: { faction: 'men', name: 'Lt. Ledger', v: 2 } },
+    { label: 'men v1 @vulpina (fox)', sp: { faction: 'men', name: 'Inspector Crisp', v: 1 }, planet: 'vulpina' },
+    { label: 'plush v0 · Sir Buttons', sp: { faction: 'plush', name: 'Sir Buttons', v: 0 } },
+    { label: 'plush v1 · Captain Squish', sp: { faction: 'plush', name: 'Captain Squish', v: 1 } },
+    { label: 'plush v2 · Lady Fuzzlewump', sp: { faction: 'plush', name: 'Lady Fuzzlewump', v: 2 } },
+    { label: 'plush v1 @bambu (panda)', sp: { faction: 'plush', name: 'Corporal Pompom', v: 1 }, planet: 'bambu' },
+    { label: 'plush v1 @hopperion', sp: { faction: 'plush', name: 'Corporal Pompom', v: 1 }, planet: 'hopperion' },
+    { label: 'fantasy v0 · Sister Moonwhistle', sp: { faction: 'fantasy', name: 'Sister Moonwhistle', v: 0 } },
+    { label: 'fantasy v1 · Hilda Hammertoe', sp: { faction: 'fantasy', name: 'Hilda Hammertoe', v: 1 } },
+    { label: 'fantasy v2 · Old Mossbeard', sp: { faction: 'fantasy', name: 'Old Mossbeard', v: 2 } },
+    { label: 'pirates v0 · Captain Grumblebeard', sp: { faction: 'pirates', name: 'Captain Grumblebeard', v: 0 } },
+    { label: 'pirates v1 · Baron von Crumbs', sp: { faction: 'pirates', name: 'Baron von Crumbs', v: 1 } },
+    { label: 'pirates v2 · Admiral Stinkeye', sp: { faction: 'pirates', name: 'Admiral Stinkeye', v: 2 } },
+    { label: 'pirates v0 · Mad Maggie Marmalade', sp: { faction: 'pirates', name: 'Mad Maggie Marmalade', v: 0 } },
+  ],
+  story: STORY_NAMES.map((n) => ({ label: n, sp: { faction: 'men', name: n, v: 0 } })),
+  hostile: ['men', 'plush', 'fantasy', 'pirates'].flatMap((f) => [0, 1, 2].map((v) => ({ label: `${f} v${v} hostile`, sp: { faction: f, name: `Grumpy ${f} ${v}`, v }, hostile: true }))),
+};
+rows.all = [...rows.leaders, ...rows.cast, ...rows.story, ...rows.hostile];
+
+const bar = document.getElementById('bar');
+bar.innerHTML = ['leaders', 'cast', 'story', 'hostile', 'sizes', 'all'].map((p) => `<a href="?page=${p}" class="${p === page ? 'on' : ''}">${p}</a>`).join('') + ` <span>r=${R}</span>`;
+
+const cv = document.getElementById('c'), ctx = cv.getContext('2d');
+const dpr = Math.min(2, window.devicePixelRatio || 1);
+const LW = 240, CW = Math.ceil(R * 2.3 + 12), CH = Math.ceil(R * 2.5 + 30);
+let W, H, cells = [];
+if (page === 'sizes') {
+  const sp = { faction: 'fantasy', name: 'Brunna Ironbelly', v: 1, mood: 'happy' };
+  cells = [
+    { x: 90, y: 110, r: 33, sp, label: 'r 33' }, { x: 240, y: 120, r: 66, sp, label: 'dialog r 66' },
+    { x: 500, y: 170, r: 120, sp: { ...sp, mood: 'angry' }, label: 'briefing r 120' },
+    { x: 860, y: 205, r: 150, sp: { faction: 'pirates', name: 'One-Sock Sally', v: 1, mood: 'smug' }, label: 'pledge r 150, allied', ally: true },
+    { x: 240, y: 340, r: 66, sp: { faction: 'plush', name: 'Captain Squish', v: 1, mood: 'angry' }, label: 'hostile on the comm', hostile: true },
+    { x: 90, y: 330, r: 40, sp: { faction: 'men', name: 'Dr. Vex', v: 0, mood: 'neutral' }, label: 'talking', talk: true },
+    { x: 90, y: 470, r: 40, sp: { faction: 'plush', name: 'General Boop', v: 1, mood: 'neutral' }, label: 'napping (6 s)', talk: false },
+    { x: 240, y: 520, r: 66, sp: { faction: 'men', name: 'Admiral Poise', v: 2, mood: 'proud' }, label: 'proud salute', ally: true },
+    { x: 500, y: 470, r: 80, sp: { faction: 'fantasy', name: 'Elowen Starleaf', v: 0, mood: 'neutral' }, label: 'Elowen r 80' },
+  ];
+  cells.forEach((c, i) => { c.slot = i; });
+  W = 1100; H = 660;
+} else {
+  const list = rows[page] || rows.leaders;
+  list.forEach((row, j) => MOODS.forEach((mood, i) => cells.push({
+    x: LW + i * CW + CW / 2, y: 26 + j * CH + R * 1.25 + 4, r: R, sp: { ...row.sp, mood }, planet: row.planet, hostile: row.hostile,
+    slot: j * 100 + i, label: j === 0 ? mood : null, row: i === 0 ? row.label : null,
+  })));
+  W = LW + MOODS.length * CW + 10; H = 26 + list.length * CH + 10;
+}
+cv.width = W * dpr; cv.height = H * dpr; cv.style.width = W + 'px'; cv.style.height = H + 'px';
+
+let frames = 0;
+const t0 = performance.now();
+function frame(now) {
+  const t = freeze != null ? freeze + frames * 0 : (now - t0) / 1000 + 3;
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.fillStyle = '#0b1026'; ctx.fillRect(0, 0, W, H);
+  ctx.font = '600 11px system-ui, sans-serif'; ctx.textAlign = 'center';
+  for (const c of cells) {
+    drawPortrait(ctx, c.x, c.y, c.r, c.sp, t, { slot: c.slot, planet: c.planet, hostile: c.hostile, ally: c.ally, talk: c.talk ?? talk, sel: Math.floor(t / 2) % 3 });
+    ctx.fillStyle = '#cfd9f5';
+    if (c.label && page !== 'sizes') ctx.fillText(c.label, c.x, 16);
+    if (page === 'sizes') ctx.fillText(c.label, c.x, c.y + c.r * 1.25 + 14);
+    if (c.row) { ctx.textAlign = 'right'; ctx.fillText(c.row, LW - 14, c.y + 4); ctx.textAlign = 'center'; }
+  }
+  frames++;
+  window.__frames = frames;
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

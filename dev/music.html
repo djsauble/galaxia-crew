@@ -1,0 +1,371 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Galaxia Crew · Music box</title>
+<link rel="icon" href="data:,">
+<!--
+  The music box (60 8.7): every mood and sting of src/audio/music.js, rendered through src/audio/engine.js on an
+  OfflineAudioContext and drawn as a picture of the sound (a spectrogram: time left to right, pitch bottom to top,
+  loudness as colour). Vertical ticks are bar lines. Click a strip to hear it live (a click is the gesture WebAudio needs).
+  On load it renders everything and runs the self-test; the result is left in window.__musicTest and failures go to
+  console.error. URL parameters:
+    ?bars=4          bars per mood strip
+    ?only=moods|stings
+-->
+<style>
+  :root { --bg: #070a1a; --ink: #eaf2ff; --dim: #8fa3c7; --gold: #ffd34d; --line: #24305a; }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; background: radial-gradient(1200px 700px at 70% -10%, #1c2557 0%, #0b1030 45%, var(--bg) 100%) fixed; color: var(--ink);
+    font: 600 14px "Arial Rounded MT Bold", "Nunito", "Varela Round", ui-rounded, "Trebuchet MS", system-ui, sans-serif; }
+  header { position: sticky; top: 0; z-index: 5; padding: 12px 22px 10px; background: rgba(7, 10, 26, 0.92); backdrop-filter: blur(6px); border-bottom: 2px solid var(--line); display: flex; gap: 18px; align-items: center; flex-wrap: wrap; }
+  h1 { margin: 0; font-size: 24px; color: var(--gold); text-shadow: 0 2px 0 #7a4b00, 0 0 18px rgba(255, 211, 77, 0.35); }
+  .sub { color: var(--dim); font-size: 13px; flex: 1; min-width: 300px; }
+  .sub b { color: var(--ink); }
+  button { font: inherit; cursor: pointer; border: 0; }
+  .big { padding: 7px 15px; border-radius: 999px; background: linear-gradient(#ffe27a, #ffb347); box-shadow: 0 3px 0 #9a5a00; color: #16182b; }
+  .big.stop { background: linear-gradient(#ffb7a8, #ff7a66); box-shadow: 0 3px 0 #9a2f1f; }
+  #now { color: var(--gold); min-width: 220px; }
+  #scope { width: 220px; height: 36px; border-radius: 10px; background: #0b1030; border: 2px solid var(--line); }
+  main { padding: 4px 22px 50px; }
+  h2 { font-size: 16px; margin: 16px 0 8px; display: flex; gap: 10px; align-items: baseline; }
+  h2 small { color: var(--dim); font-size: 12px; font-weight: 500; }
+  .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px 14px; }
+  .grid.stings { grid-template-columns: repeat(4, 1fr); }
+  .strip { position: relative; background: #0d1331; border: 2px solid var(--line); border-left: 6px solid var(--c, #5ad1ff); border-radius: 12px; padding: 6px 8px 7px; cursor: pointer; transition: border-color 0.15s, box-shadow 0.15s; }
+  .strip:hover { border-color: #3a4a85; }
+  .strip.on { border-color: var(--gold); box-shadow: 0 0 14px rgba(255, 211, 77, 0.45); }
+  .strip .hd { display: flex; justify-content: space-between; gap: 8px; align-items: baseline; margin-bottom: 4px; }
+  .strip .hd b { font-size: 14px; }
+  .strip .hd span { color: var(--dim); font-size: 11px; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .strip canvas { display: block; width: 100%; height: 70px; border-radius: 6px; image-rendering: auto; }
+  .strip.small canvas { height: 56px; }
+  .strip .lv { position: absolute; right: 10px; bottom: 9px; font: 500 10px ui-monospace, Menlo, monospace; color: rgba(234, 242, 255, 0.75); text-shadow: 0 1px 2px #000; }
+  #report { margin: 12px 0 0; padding: 9px 13px; border-radius: 12px; background: #10162f; border: 2px solid var(--line); white-space: pre-wrap; font: 500 12px ui-monospace, Menlo, monospace; color: #cfe3ff; }
+  #report.ok { border-color: #3f9c5a; } #report.bad { border-color: #ff7a66; }
+  .legend { display: flex; align-items: center; gap: 8px; color: var(--dim); font-size: 11px; font-weight: 500; }
+  .legend i { display: inline-block; width: 120px; height: 9px; border-radius: 5px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Music box! Every mood, every fanfare.</h1>
+  <div class="sub" id="info">Rendering…</div>
+  <span class="legend">quiet <i id="ramp"></i> loud</span>
+  <button class="big stop" id="hush">■ Hush</button>
+  <span id="now"></span>
+  <canvas id="scope" width="440" height="72"></canvas>
+</header>
+<main>
+  <pre id="report">Rendering every mood and sting offline…</pre>
+  <h2>Moods <small>music.js MOODS · 4 bars each · the four dock motifs play when you dock at a planet of that faction</small></h2>
+  <div class="grid" id="moods"></div>
+  <h2>Boss phases <small>bossPhase 2 and 3 make the flagship music faster and higher</small></h2>
+  <div class="grid" id="boss"></div>
+  <h2>Stings <small>one-shot fanfares on the effects bus · the explore music underneath dips while they play</small></h2>
+  <div class="grid stings" id="stings"></div>
+  <h2>Under the hood <small>engine.js checks, each rendered offline: pitch, pan, the bubble muffle, ducking, loops that go fully quiet, gaps and the voice cap</small></h2>
+  <div class="grid stings" id="engine"></div>
+</main>
+<script type="module">
+import { GameAudio, ENGINE_LOOPS } from '../src/audio/engine.js';
+import { MOODS, MOOD_NAMES, STING_NAMES } from '../src/audio/music.js';
+
+const $ = (id) => document.getElementById(id);
+const params = new URLSearchParams(location.search);
+const BARS = Math.max(1, Math.min(8, +(params.get('bars') || 4)));
+const SR = 22050;
+const FACS = ['men', 'plush', 'fantasy', 'pirates'];
+const FCOL = { men: '#5ad1ff', plush: '#ff8fd0', fantasy: '#8dffa8', pirates: '#ff7a66' };
+const MOOD_NOTE = {
+  title: 'the title screen', explore: 'flying about', dock: 'docked (no faction)', combat: 'a fight nearby', boss: 'a flagship nearby',
+  dock_men: 'tidy computer room', dock_plush: 'music-box waltz', dock_fantasy: 'tavern in a great hall', dock_pirates: 'sea shanty',
+};
+
+// ---------------------------------------------------------------- spectrogram
+const ramp = [[11, 16, 48], [44, 34, 128], [150, 64, 200], [255, 120, 140], [255, 196, 80], [255, 246, 200]];
+function color(t) {
+  t = t < 0 ? 0 : t > 1 ? 1 : t;
+  const x = t * (ramp.length - 1), i = Math.min(ramp.length - 2, Math.floor(x)), f = x - i, a = ramp[i], b = ramp[i + 1];
+  return [a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f, a[2] + (b[2] - a[2]) * f];
+}
+$('ramp').style.background = `linear-gradient(90deg, ${ramp.map((c) => `rgb(${c})`).join(',')})`;
+function fft(re, im) {
+  const n = re.length;
+  for (let i = 1, j = 0; i < n; i++) {
+    let bit = n >> 1;
+    for (; j & bit; bit >>= 1) j ^= bit;
+    j ^= bit;
+    if (i < j) { let t = re[i]; re[i] = re[j]; re[j] = t; t = im[i]; im[i] = im[j]; im[j] = t; }
+  }
+  for (let len = 2; len <= n; len <<= 1) {
+    const ang = -2 * Math.PI / len, wr = Math.cos(ang), wi = Math.sin(ang), h = len >> 1;
+    for (let i = 0; i < n; i += len) {
+      let cr = 1, ci = 0;
+      for (let j = 0; j < h; j++) {
+        const k = i + j + h, br = re[k] * cr - im[k] * ci, bi = re[k] * ci + im[k] * cr;
+        re[k] = re[i + j] - br; im[k] = im[i + j] - bi; re[i + j] += br; im[i + j] += bi;
+        const nr = cr * wr - ci * wi; ci = cr * wi + ci * wr; cr = nr;
+      }
+    }
+  }
+}
+const N = 1024, HANN = Float32Array.from({ length: N }, (_, i) => 0.5 - 0.5 * Math.cos((2 * Math.PI * i) / (N - 1)));
+function drawSpectrogram(cv, data, ticks) {
+  const W = cv.width, H = cv.height, g = cv.getContext('2d'), img = g.createImageData(W, H);
+  const re = new Float32Array(N), im = new Float32Array(N), fmin = 50, fmax = 9000;
+  const rows = Array.from({ length: H }, (_, y) => Math.round((fmin * Math.pow(fmax / fmin, 1 - y / (H - 1))) / (SR / N)));
+  for (let x = 0; x < W; x++) {
+    const c = Math.floor((x / W) * data.length) - N / 2;
+    for (let i = 0; i < N; i++) { const v = data[c + i]; re[i] = (v === undefined ? 0 : v) * HANN[i]; im[i] = 0; }
+    fft(re, im);
+    for (let y = 0; y < H; y++) {
+      const b = rows[y], m = Math.hypot(re[b], im[b]) + 0.6 * Math.hypot(re[b + 1] || 0, im[b + 1] || 0);
+      const [r, gg, bb] = color((20 * Math.log10(m + 1e-6) + 38) / 58);
+      const o = (y * W + x) * 4; img.data[o] = r; img.data[o + 1] = gg; img.data[o + 2] = bb; img.data[o + 3] = 255;
+    }
+  }
+  g.putImageData(img, 0, 0);
+  g.strokeStyle = 'rgba(255, 255, 255, 0.28)'; g.lineWidth = 1;
+  for (const t of ticks || []) { const x = Math.round(t * W) + 0.5; g.beginPath(); g.moveTo(x, 0); g.lineTo(x, H); g.stroke(); }
+}
+function level(d) {
+  let peak = 0, sum = 0;
+  for (let i = 0; i < d.length; i++) { const v = Math.abs(d[i]); if (v > peak) peak = v; sum += v * v; }
+  return { peak, rms: Math.sqrt(sum / d.length) };
+}
+
+// ---------------------------------------------------------------- offline renders through the real engine
+const barSecs = (m, phase = 1) => (m.steps || 16) * 60 / (m.phases ? m.phases.bpm[phase - 1] : m.bpm) / 4;
+async function renderMood(mood, faction, home, phase = 1) {
+  const m = MOODS[mood], secs = BARS * barSecs(m, phase) + 0.6;
+  const ctx = new OfflineAudioContext(2, Math.ceil(secs * SR), SR), a = new GameAudio();
+  a.start(ctx); a.setMood(mood, faction, home);
+  if (phase > 1) a.bossPhase(phase);
+  a.seq.pump(secs - 0.6);
+  const buf = await ctx.startRendering();
+  return { data: buf.getChannelData(0), secs, bars: BARS, bar: barSecs(m, phase), seq: a.seq };
+}
+async function renderSting(name, arg) {
+  const secs = 3.6, ctx = new OfflineAudioContext(2, Math.ceil(secs * SR), SR), a = new GameAudio();
+  a.start(ctx); a.setMood('explore'); a.seq.pump(secs);
+  let ok = null;
+  ctx.suspend(0.6).then(() => { ok = a.sting(name, arg); ctx.resume(); });
+  const buf = await ctx.startRendering();
+  return { data: buf.getChannelData(0), secs, ok };
+}
+
+// ---------------------------------------------------------------- live playback
+let live = null, liveTimer = 0;
+function wake() {
+  if (!live) { live = new GameAudio(); live.start(); }
+  else live.start();
+  return live;
+}
+function mark(el) { for (const x of document.querySelectorAll('.strip.on')) x.classList.remove('on'); if (el) el.classList.add('on'); }
+function playMood(el, mood, faction, home, phase) {
+  const a = wake();
+  a.setMusicVol(0.6); a.setMood('explore'); a.setMood(mood, faction, home);
+  if (phase > 1) { a.seq.mood = 'combat'; a.setMood('boss'); a.bossPhase(phase); }
+  mark(el); $('now').textContent = `♫ ${mood}${faction ? ' · ' + faction : ''}${home ? ' · home' : ''}${phase > 1 ? ' · phase ' + phase : ''}`;
+}
+function playSting(el, name, arg) {
+  const a = wake();
+  a.setMusicVol(0.6); a.setMood('explore');
+  clearTimeout(liveTimer);
+  liveTimer = setTimeout(() => { a.sting(name, arg); }, 300);
+  mark(el); $('now').textContent = `♪ sting ${name}${arg ? ' · ' + arg : ''}`;
+}
+$('hush').onclick = () => { if (live) live.setMusicVol(0); mark(null); $('now').textContent = 'shh…'; };
+const scope = $('scope'), sc = scope.getContext('2d'), wave = new Float32Array(1024);
+(function drawScope() {
+  requestAnimationFrame(drawScope);
+  const W = scope.width, H = scope.height;
+  sc.clearRect(0, 0, W, H);
+  sc.strokeStyle = 'rgba(143, 163, 199, 0.25)'; sc.beginPath(); sc.moveTo(0, H / 2); sc.lineTo(W, H / 2); sc.stroke();
+  const an = live && live.ctx && live.tap();
+  if (!an) return;
+  an.getFloatTimeDomainData(wave);
+  sc.strokeStyle = '#ffd34d'; sc.lineWidth = 3; sc.beginPath();
+  for (let i = 0; i < wave.length; i += 2) { const x = (i / wave.length) * W, y = H / 2 - Math.max(-1, Math.min(1, wave[i] * 2)) * (H / 2 - 4); i ? sc.lineTo(x, y) : sc.moveTo(x, y); }
+  sc.stroke();
+})();
+
+// ---------------------------------------------------------------- the page
+function strip(parent, title, sub, colour, small, onClick) {
+  const el = document.createElement('div');
+  el.className = 'strip' + (small ? ' small' : '');
+  el.style.setProperty('--c', colour);
+  el.innerHTML = `<div class="hd"><b>${title}</b><span>${sub}</span></div><canvas width="${small ? 300 : 620}" height="${small ? 56 : 70}"></canvas><div class="lv"></div>`;
+  el.onclick = onClick;
+  parent.append(el);
+  return el;
+}
+const chordsOf = (m) => [...new Set(m.chords)].join(' ');
+
+// ---------------------------------------------------------------- engine checks (60 8.1)
+async function renderFx(secs, fn, music = false) {
+  const ctx = new OfflineAudioContext(2, Math.ceil(secs * SR), SR), a = new GameAudio();
+  if (!music) a.musicVol = 0;
+  a.start(ctx);
+  await fn(a, ctx);
+  const buf = await ctx.startRendering();
+  return { L: buf.getChannelData(0), R: buf.getChannelData(1), a, secs };
+}
+const win = (d, t0, t1) => d.subarray(Math.floor(t0 * SR), Math.floor(t1 * SR));
+const rms = (d) => { let s = 0; for (let i = 0; i < d.length; i++) s += d[i] * d[i]; return Math.sqrt(s / Math.max(1, d.length)); };
+function centroid(d) { // brightness of a window, Hz
+  const re = new Float32Array(N), im = new Float32Array(N);
+  let num = 0, den = 0;
+  for (let c = 0; c + N <= d.length; c += N / 2) {
+    for (let i = 0; i < N; i++) { re[i] = d[c + i] * HANN[i]; im[i] = 0; }
+    fft(re, im);
+    for (let b = 1; b < N / 2; b++) { const m = Math.hypot(re[b], im[b]); num += m * b * SR / N; den += m; }
+  }
+  return den ? num / den : 0;
+}
+async function engineChecks(res) {
+  const box = $('engine'), out = res.engine = {};
+  const check = (name, ok, note) => { out[name] = note; if (!ok) res.errors.push(`engine: ${name}: ${note}`); return ok; };
+  const show = (title, sub, r, ticks) => {
+    const el = strip(box, title, sub, '#c9a8ff', true, () => {});
+    drawSpectrogram(el.querySelector('canvas'), r.L, ticks.map((t) => t / r.secs));
+    return el;
+  };
+  // pitch multiplies every frequency
+  {
+    const r = await renderFx(1.1, (a) => { a.sfxIn(0.05, 'arcUp', 1, 1); a.sfxIn(0.6, 'arcUp', 1, 1.5); });
+    const c1 = centroid(win(r.L, 0.05, 0.5)), c2 = centroid(win(r.L, 0.6, 1.05));
+    show('pitch', 'arcUp × 1, then × 1.5', r, [0.6]).querySelector('.lv').textContent = `${Math.round(c1)} → ${Math.round(c2)} Hz`;
+    check('pitch', c2 / c1 > 1.25 && c2 / c1 < 1.8, `brightness ×${(c2 / c1).toFixed(2)}`);
+  }
+  // pan: one StereoPannerNode, left then right
+  {
+    const r = await renderFx(1.1, (a) => { a.sfxIn(0.05, 'hit', 1, 1, -0.7); a.sfxIn(0.6, 'hit', 1, 1, 0.7); });
+    const l1 = rms(win(r.L, 0.05, 0.4)), r1 = rms(win(r.R, 0.05, 0.4)), l2 = rms(win(r.L, 0.6, 0.95)), r2 = rms(win(r.R, 0.6, 0.95));
+    const el = show('pan', 'hit at pan −0.7, then +0.7 (left ear)', r, [0.6]);
+    el.querySelector('.lv').textContent = `L/R ${(l1 / r1).toFixed(1)} then ${(l2 / r2).toFixed(1)}`;
+    check('pan', l1 > r1 * 1.5 && r2 > l2 * 1.5, `L/R ${(l1 / r1).toFixed(2)} then ${(l2 / r2).toFixed(2)}`);
+  }
+  // muffle: inside a bubble everything sounds underwater
+  {
+    const r = await renderFx(1.3, (a, ctx) => {
+      a.sfxIn(0.05, 'arcDown', 1);
+      ctx.suspend(0.5).then(() => { a.setMuffle(2); ctx.resume(); });
+      a.sfxIn(0.7, 'arcDown', 1);
+    });
+    const c1 = centroid(win(r.L, 0.05, 0.45)), c2 = centroid(win(r.L, 0.7, 1.1));
+    show('muffle', 'arcDown, then again in a bubble (stage 2)', r, [0.5]).querySelector('.lv').textContent = `${Math.round(c1)} → ${Math.round(c2)} Hz`;
+    check('muffle', c2 < c1 * 0.5, `brightness ${Math.round(c1)} → ${Math.round(c2)} Hz`);
+  }
+  // duck: the music dips and comes back
+  {
+    const r = await renderFx(3.2, (a) => { a.setMood('combat'); a.seq.pump(3.2); a.duck('music', 0.2, 0.7, 1.2); }, true);
+    const before = rms(win(r.L, 0.3, 1.1)), during = rms(win(r.L, 1.3, 1.85)), after = rms(win(r.L, 2.6, 3.2));
+    show('duck', 'combat music, duck to 0.2 at 1.2 s for 0.7 s', r, [1.2, 1.9]).querySelector('.lv').textContent = `${(during / before).toFixed(2)} of normal`;
+    check('duck', during < before * 0.45 && after > during * 1.8, `before ${before.toFixed(3)} during ${during.toFixed(3)} after ${after.toFixed(3)}`);
+  }
+  // loops: on, retuned, then off with nothing leaking through (v1's beam hum lesson)
+  for (const n of ENGINE_LOOPS) {
+    const r = await renderFx(1.4, (a, ctx) => {
+      if (n === 'thrust') a.setThrust(1.2); else a.setLoop(n, 1, 1);
+      ctx.suspend(0.35).then(() => { a.setLoop(n, n === 'thrust' ? 1.2 : 1, 1.4); ctx.resume(); });
+      ctx.suspend(0.7).then(() => { a.setLoop(n, 0); ctx.resume(); });
+    });
+    const on = rms(win(r.L, 0.1, 0.65)), off = rms(win(r.L, 1.0, 1.4));
+    show('loop ' + n, 'on, pitch ×1.4 at 0.35 s, off at 0.7 s', r, [0.35, 0.7]).querySelector('.lv').textContent = `on ${on.toFixed(3)} · off ${off.toExponential(0)}`;
+    check('loop ' + n, on > 0.003 && off < on * 0.01, `on ${on.toFixed(4)} off ${off.toExponential(1)}`);
+  }
+  // gaps and the voice cap
+  {
+    const ctx = new OfflineAudioContext(2, SR, SR), a = new GameAudio();
+    a.start(ctx);
+    const g1 = a.sfxIn(0, 'plasma'), g2 = a.sfxIn(0.03, 'plasma'), g3 = a.sfxIn(0.08, 'plasma');
+    check('gaps', g1 && !g2 && g3, `plasma at 0, 0.03, 0.08 s → ${g1}, ${g2}, ${g3}`);
+    const busy = ['boom', 'boomL', 'warp', 'flare', 'dead', 'implode', 'smokescreen', 'afterburn', 'overcharge', 'brace', 'boing', 'missionDone', 'horn', 'incoming',
+      'flareWarn', 'torpedo', 'kegBoom', 'ram', 'ramStart', 'stun', 'scrap', 'swarm', 'storm', 'shieldPop', 'arcDown', 'techBuy', 'hullBuy', 'wave', 'detected', 'lastStand'];
+    for (const nm of busy) a.sfxIn(0, nm);
+    const live = a.voices(0.01), low = a.sfxIn(0.01, 'scrapHit'), high = a.sfxIn(0.01, 'stageDone');
+    check('voice cap', live > 28 && !low && high, `${live} live voices: low-priority scrapHit ${low ? 'played' : 'skipped'}, stageDone ${high ? 'played' : 'skipped'}`);
+    const cold = new GameAudio();
+    check('cold engine', cold.sfx('plasma') === false && (cold.setLoop('beam', 1), cold.duck('fx', 0.2, 1), true), 'sfx, setLoop and duck before start() do nothing');
+  }
+}
+const res = { moods: {}, stings: {}, errors: [] };
+const t0 = performance.now();
+const only = params.get('only');
+try {
+  if (only !== 'stings') {
+    for (const mood of MOOD_NAMES) {
+      const m = MOODS[mood], f = mood.startsWith('dock_') ? mood.slice(5) : null;
+      const sub = `${m.phases ? m.phases.bpm.join('/') : m.bpm} bpm · ${m.steps || 16} steps${m.swing ? ' · swing ' + m.swing : ''} · ${chordsOf(m)} · ${MOOD_NOTE[mood] || ''}`;
+      const el = strip($('moods'), mood, sub, FCOL[f] || '#ffd34d', false, () => playMood(el, f ? 'dock' : mood, f, false, 1));
+      const r = await renderMood(mood, f, false);
+      const lv = level(r.data);
+      drawSpectrogram(el.querySelector('canvas'), r.data, Array.from({ length: r.bars }, (_, i) => (i * r.bar) / r.secs));
+      el.querySelector('.lv').textContent = `peak ${lv.peak.toFixed(2)} · rms ${lv.rms.toFixed(3)}`;
+      res.moods[mood] = { peak: +lv.peak.toFixed(3), rms: +lv.rms.toFixed(4), secs: +r.secs.toFixed(2), playedAs: r.seq.cur === m ? mood : 'WRONG' };
+      if (r.seq.cur !== m) res.errors.push(`${mood}: the sequencer played another mood`);
+      if (lv.peak < 0.02) res.errors.push(`${mood} is silent (peak ${lv.peak.toFixed(4)})`);
+      if (lv.peak > 1.05) res.errors.push(`${mood} clips (peak ${lv.peak.toFixed(2)})`);
+      await new Promise((r2) => setTimeout(r2, 0));
+    }
+    // dock at the home port: the title tune on top of a faction motif
+    {
+      const el = strip($('moods'), 'dock_plush + home', 'docked at our home port: the title tune joins in quietly', '#ffd34d', false, () => playMood(el, 'dock', 'plush', true, 1));
+      const h = await (async () => { const ctx = new OfflineAudioContext(2, Math.ceil((8 * barSecs(MOODS.dock_plush) + 0.6) * SR), SR), a = new GameAudio(); a.start(ctx); a.setMood('dock', 'plush', true); a.seq.pump(8 * barSecs(MOODS.dock_plush)); return { data: (await ctx.startRendering()).getChannelData(0), seq: a.seq }; })();
+      drawSpectrogram(el.querySelector('canvas'), h.data.subarray(Math.floor(4 * barSecs(MOODS.dock_plush) * SR)), [0, 0.25, 0.5, 0.75]);
+      const lv = level(h.data);
+      el.querySelector('.lv').textContent = `bars 5 to 8 · peak ${lv.peak.toFixed(2)}`;
+      if (!h.seq.home) res.errors.push('home flag did not stick on the dock mood');
+      res.moods['dock_plush+home'] = { peak: +lv.peak.toFixed(3), home: h.seq.home };
+    }
+    for (const phase of [2, 3]) {
+      const m = MOODS.boss;
+      const el = strip($('boss'), `boss · phase ${phase}`, `${m.phases.bpm[phase - 1]} bpm · +${m.phases.tr[phase - 1]} semitones${phase === 3 ? ' · alarm lead every bar' : ''}`, '#ff7a66', false, () => playMood(el, 'boss', null, false, phase));
+      const r = await renderMood('boss', null, false, phase);
+      const lv = level(r.data);
+      drawSpectrogram(el.querySelector('canvas'), r.data, Array.from({ length: r.bars }, (_, i) => (i * r.bar) / r.secs));
+      el.querySelector('.lv').textContent = `peak ${lv.peak.toFixed(2)} · rms ${lv.rms.toFixed(3)}`;
+      res.moods['boss' + phase] = { peak: +lv.peak.toFixed(3), phase: r.seq.phase, secs: +r.secs.toFixed(2) };
+      if (r.seq.phase !== phase) res.errors.push(`boss phase ${phase} did not stick (${r.seq.phase})`);
+    }
+  }
+  if (only !== 'moods') {
+    for (const name of STING_NAMES) {
+      const args = name === 'bossPhase' ? [2, 3] : FACS;
+      for (const arg of args) {
+        const el = strip($('stings'), `${name}`, `${typeof arg === 'number' ? 'phase ' + arg : arg}`, FCOL[arg] || '#ff7a66', true, () => playSting(el, name, arg));
+        const r = await renderSting(name, arg);
+        const lv = level(r.data.subarray(Math.floor(0.6 * SR)));
+        drawSpectrogram(el.querySelector('canvas'), r.data, [0.6 / r.secs]);
+        el.querySelector('.lv').textContent = `peak ${lv.peak.toFixed(2)}`;
+        res.stings[`${name}:${arg}`] = { ok: r.ok, peak: +lv.peak.toFixed(3) };
+        if (!r.ok) res.errors.push(`sting ${name}(${arg}) did not play`);
+        if (lv.peak < 0.03) res.errors.push(`sting ${name}(${arg}) is silent`);
+        if (lv.peak > 1.05) res.errors.push(`sting ${name}(${arg}) clips (peak ${lv.peak.toFixed(2)})`);
+      }
+    }
+    // a sting must not be skipped or crash when the engine has not started
+    const cold = new GameAudio();
+    if (cold.sting('pledge', 'men') !== false) res.errors.push('sting on a cold engine should return false');
+  }
+  if (only !== 'moods' && only !== 'stings') await engineChecks(res);
+} catch (e) {
+  res.errors.push('threw: ' + (e && e.stack || e));
+}
+res.ms = Math.round(performance.now() - t0);
+res.ok = res.errors.length === 0;
+window.__musicTest = res;
+$('info').innerHTML = `<b>${MOOD_NAMES.length}</b> moods · <b>${STING_NAMES.length}</b> stings · rendered offline through engine.js in <b>${res.ms}</b> ms · click any strip to hear it`;
+const rep = $('report');
+rep.className = res.ok ? 'ok' : 'bad';
+rep.textContent = res.ok
+  ? `Self-test passed: ${MOOD_NAMES.length} moods, 2 boss phases and ${Object.keys(res.stings).length} stings render through engine.js, none silent, none clipping` +
+    (res.engine ? `; engine: ${Object.entries(res.engine).map(([k, v]) => `${k} (${v})`).join(', ')}.` : '.')
+  : 'Self-test FAILED:\n' + res.errors.join('\n');
+if (!res.ok) console.error('music self-test failed', res.errors);
+</script>
+</body>
+</html>

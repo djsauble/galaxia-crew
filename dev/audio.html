@@ -1,0 +1,544 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Galaxia Crew · Sound test</title>
+<link rel="icon" href="data:,">
+<!--
+  The sound test (60 6.11, 8.2 to 8.6): every recipe and loop of src/audio/sfx.js, played through
+  src/audio/engine.js (GameAudio). A click is the user gesture WebAudio needs.
+  URL parameters:
+    ?selftest=1     run the self-test on load (headless): every recipe through stub helpers that check every
+                    argument, then through the engine on a real AudioContext, then every loop on and off.
+                    The result is shown on the page and left in window.__sfxTest; failures go to console.error.
+    ?engine=bench   use the page's own small WebAudio bench instead of engine.js (to compare the two)
+    ?all=1          start "Play all" on load
+-->
+<style>
+  :root { --bg: #070a1a; --ink: #eaf2ff; --dim: #8fa3c7; --gold: #ffd34d; --line: #24305a; }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; background: radial-gradient(1200px 700px at 70% -10%, #1c2557 0%, #0b1030 45%, var(--bg) 100%) fixed; color: var(--ink);
+    font: 600 14px "Arial Rounded MT Bold", "Nunito", "Varela Round", ui-rounded, "Trebuchet MS", system-ui, sans-serif; }
+  header { position: sticky; top: 0; z-index: 5; padding: 14px 22px 12px; background: rgba(7, 10, 26, 0.9); backdrop-filter: blur(6px); border-bottom: 2px solid var(--line); }
+  h1 { margin: 0 0 2px; font-size: 26px; color: var(--gold); text-shadow: 0 2px 0 #7a4b00, 0 0 18px rgba(255, 211, 77, 0.35); letter-spacing: 0.5px; }
+  .sub { color: var(--dim); font-size: 13px; }
+  .sub b { color: var(--ink); }
+  .bar { display: flex; flex-wrap: wrap; gap: 10px 18px; align-items: center; margin-top: 10px; }
+  .ctl { display: flex; align-items: center; gap: 8px; color: var(--dim); }
+  .ctl output { color: var(--ink); min-width: 38px; font-variant-numeric: tabular-nums; }
+  input[type=range] { width: 120px; accent-color: var(--gold); }
+  button { font: inherit; cursor: pointer; border: 0; color: #16182b; }
+  .big { padding: 8px 16px; border-radius: 999px; background: linear-gradient(#ffe27a, #ffb347); box-shadow: 0 3px 0 #9a5a00; font-size: 15px; }
+  .big:active { transform: translateY(2px); box-shadow: 0 1px 0 #9a5a00; }
+  .big.alt { background: linear-gradient(#bfe6ff, #5ad1ff); box-shadow: 0 3px 0 #1f6c95; }
+  .big.stop { background: linear-gradient(#ffb7a8, #ff7a66); box-shadow: 0 3px 0 #9a2f1f; }
+  #now { color: var(--gold); min-width: 240px; flex: 1; }
+  #scope { width: 260px; height: 40px; border-radius: 10px; background: #0b1030; border: 2px solid var(--line); }
+  .moods .chip { --c: #ff8fd0; }
+  main { padding: 6px 22px 60px; }
+  section { margin: 18px 0 6px; }
+  h2 { font-size: 17px; margin: 0 0 8px; display: flex; gap: 10px; align-items: baseline; }
+  h2 small { color: var(--dim); font-size: 12px; }
+  .chips { display: flex; flex-wrap: wrap; gap: 7px; }
+  .chip { display: inline-flex; align-items: stretch; border-radius: 12px; background: #141b3d; border: 2px solid var(--line); overflow: hidden; transition: border-color 0.15s, box-shadow 0.15s; }
+  .chip > button { background: none; color: var(--ink); padding: 6px 11px; display: flex; flex-direction: column; align-items: flex-start; }
+  .chip > button:hover { background: rgba(255, 255, 255, 0.06); }
+  .chip .nm { font-size: 14px; }
+  .chip .gp { font-size: 10px; color: var(--dim); font-weight: 500; }
+  .chip .lo { color: #7ea0ff; }
+  .chip .vars { display: flex; border-left: 2px solid var(--line); }
+  .chip .vars button { background: rgba(255, 255, 255, 0.035); color: #cfe3ff; padding: 0 9px; font-size: 12px; border-left: 1px solid var(--line); }
+  .chip .vars button:first-child { border-left: 0; }
+  .chip .vars button:hover { background: rgba(255, 255, 255, 0.1); }
+  .chip.on, .loop.on { border-color: var(--gold); box-shadow: 0 0 14px rgba(255, 211, 77, 0.45); background: #2a2c55; }
+  .chip .vars button.on { background: var(--gold); color: #16182b; }
+  .g0 .chip { --c: #ff7a66; } .g1 .chip { --c: #ffd34d; } .g2 .chip { --c: #5ad1ff; } .g3 .chip { --c: #ff9d2e; }
+  .g4 .chip { --c: #8dffa8; } .g5 .chip { --c: #c9a8ff; } .g6 .chip { --c: #aab3c5; }
+  .chip { border-left: 5px solid var(--c); }
+  .loops { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 9px; }
+  .loop { background: #141b3d; border: 2px solid var(--line); border-left: 5px solid #b56bff; border-radius: 12px; padding: 8px 11px; display: grid; gap: 5px; }
+  .loop .top { display: flex; justify-content: space-between; align-items: center; }
+  .loop .top b { font-size: 15px; }
+  .loop .top button { padding: 3px 12px; border-radius: 999px; background: #2a3566; color: var(--ink); font-size: 12px; }
+  .loop.on .top button { background: var(--gold); color: #16182b; }
+  .loop .hint { color: var(--dim); font-size: 11px; font-weight: 500; min-height: 14px; }
+  .loop label { display: flex; align-items: center; gap: 6px; color: var(--dim); font-size: 12px; }
+  .loop input[type=range] { flex: 1; width: auto; }
+  #report { margin: 14px 0 0; padding: 10px 14px; border-radius: 12px; background: #10162f; border: 2px solid var(--line); white-space: pre-wrap; font: 500 12px ui-monospace, Menlo, monospace; color: #cfe3ff; display: none; }
+  #report.ok { display: block; border-color: #3f9c5a; }
+  #report.bad { display: block; border-color: #ff7a66; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Sound test! Click a button, make a noise.</h1>
+  <div class="sub" id="info">Loading…</div>
+  <div class="bar">
+    <button class="big" id="all">▶ Play all</button>
+    <button class="big alt" id="test">Self-test</button>
+    <span class="ctl">Volume <input id="vol" type="range" min="0.05" max="1.5" step="0.05" value="1"><output id="volO">1.00</output></span>
+    <span class="ctl">Pitch <input id="pitch" type="range" min="0.5" max="2" step="0.01" value="1"><output id="pitchO">1.00</output></span>
+    <span class="ctl">Pan <input id="pan" type="range" min="-1" max="1" step="0.05" value="0"><output id="panO">0.00</output></span>
+    <label class="ctl"><input id="enemy" type="checkbox"> Enemy version (vol × 0.6, pitch 0.85)</label>
+    <span id="now"></span>
+    <canvas id="scope" width="520" height="80" title="what the speakers get"></canvas>
+  </div>
+</header>
+<main>
+  <pre id="report"></pre>
+  <section>
+    <h2>Loops <small>click to switch on and off · level and pitch glide like in play</small></h2>
+    <div class="loops" id="loops"></div>
+  </section>
+  <div id="groups"></div>
+  <section id="musicSec" hidden>
+    <h2>Music <small>moods and stings from music.js, through the engine · music starts silent</small></h2>
+    <div class="chips moods" id="moods"></div>
+  </section>
+</main>
+<script type="module">
+import { RECIPES, GAPS, LOW_PRIORITY, LOOPS, LOOP_NAMES, SFX_GROUPS, SFX_NAMES, SFX_ARGS, playRecipe } from '../src/audio/sfx.js';
+
+const params = new URLSearchParams(location.search);
+const $ = (id) => document.getElementById(id);
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// ------------------------------------------------------------------ a small WebAudio bench (?engine=bench, or no engine.js yet)
+// The same helper signatures as v1 plus 60 8.1 (vib, hp, _swell, pan, loops from LOOPS data).
+const RAW = {}; // reverb impulse and white noise, made once per sample rate (v1's recipe)
+function rawBuffers(sr) {
+  if (RAW[sr]) return RAW[sr];
+  const len = Math.floor(sr * 2.6), ir = [new Float32Array(len), new Float32Array(len)], noise = new Float32Array(sr * 2);
+  for (const d of ir) for (let i = 0; i < len; i++) d[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / len, 2.6);
+  for (let i = 0; i < noise.length; i++) noise[i] = Math.random() * 2 - 1;
+  return (RAW[sr] = { ir, noise });
+}
+class Bench {
+  constructor(gain = 1.15) { this.ctx = null; this.last = {}; this.loops = {}; this.gain = gain; }
+  start() {
+    if (this.ctx) { if (this.ctx.state === 'suspended') this.ctx.resume(); return; }
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) return;
+    this.build(new AC(), true);
+  }
+  // `comp` false: no compressor (the offline loudness check measures the raw mix)
+  build(ctx, comp, loops = true) {
+    this.ctx = ctx; this.last = {};
+    this.master = ctx.createGain(); this.master.gain.value = this.gain;
+    if (comp) {
+      const c = ctx.createDynamicsCompressor();
+      c.threshold.value = -14; c.ratio.value = 5; c.attack.value = 0.004; c.release.value = 0.2;
+      this.master.connect(c); c.connect(ctx.destination);
+    } else this.master.connect(ctx.destination);
+    this.music = ctx.createGain(); this.music.gain.value = 0.6; this.music.connect(this.master);
+    this.fx = ctx.createGain(); this.fx.gain.value = 0.9; this.fx.connect(this.master);
+    const raw = rawBuffers(ctx.sampleRate), ir = ctx.createBuffer(2, raw.ir[0].length, ctx.sampleRate);
+    ir.copyToChannel(raw.ir[0], 0); ir.copyToChannel(raw.ir[1], 1);
+    this.rev = ctx.createConvolver(); this.rev.buffer = ir;
+    const rg = ctx.createGain(); rg.gain.value = 0.45; this.rev.connect(rg); rg.connect(this.music);
+    this.delay = ctx.createDelay(1.5); this.delay.delayTime.value = 0.36;
+    const fb = ctx.createGain(); fb.gain.value = 0.38;
+    const dl = ctx.createBiquadFilter(); dl.type = 'lowpass'; dl.frequency.value = 2400;
+    this.delay.connect(dl); dl.connect(fb); fb.connect(this.delay); dl.connect(this.music);
+    const nb = ctx.createBuffer(1, raw.noise.length, ctx.sampleRate);
+    nb.copyToChannel(raw.noise, 0);
+    this.noise = nb;
+    if (loops) for (const n of LOOP_NAMES) this.loops[n] = this._loop(LOOPS[n]);
+    return this;
+  }
+  setMuted(v) { if (this.master) this.master.gain.value = v ? 0 : this.gain; }
+  tap() { if (!this.analyser && this.ctx) { this.analyser = this.ctx.createAnalyser(); this.analyser.fftSize = 2048; this.master.connect(this.analyser); } return this.analyser; }
+  _tone(freq, t, dur, type, gain, o = {}, bus = this.fx) {
+    const ctx = this.ctx;
+    const osc = ctx.createOscillator(); osc.type = type; osc.frequency.setValueAtTime(freq, t);
+    if (o.slide) osc.frequency.exponentialRampToValueAtTime(Math.max(20, o.slide), t + dur);
+    if (o.vib) { const l = ctx.createOscillator(), lg = ctx.createGain(); l.frequency.value = o.vib[0]; lg.gain.value = o.vib[1]; l.connect(lg); lg.connect(osc.detune); l.start(t); l.stop(t + dur + 0.05); }
+    const g = ctx.createGain(), a = o.a ?? 0.005;
+    g.gain.value = 0; g.gain.setValueAtTime(0, t); g.gain.linearRampToValueAtTime(gain, t + a); g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    let node = osc;
+    if (o.lp) {
+      const f = ctx.createBiquadFilter(); f.type = 'lowpass'; f.Q.value = 3;
+      f.frequency.setValueAtTime(o.sweep ? o.lp + o.sweep : o.lp, t);
+      if (o.sweep) f.frequency.exponentialRampToValueAtTime(o.lp, t + dur * 0.8);
+      node.connect(f); node = f;
+    }
+    if (o.hp) { const f = ctx.createBiquadFilter(); f.type = 'highpass'; f.frequency.value = o.hp; node.connect(f); node = f; }
+    node.connect(g); g.connect(bus);
+    if (o.send) { const sg = ctx.createGain(); sg.gain.value = o.send; g.connect(sg); sg.connect(this.delay); }
+    if (o.rev) { const sg = ctx.createGain(); sg.gain.value = o.rev; g.connect(sg); sg.connect(this.rev); }
+    osc.start(t); osc.stop(t + dur + 0.05);
+  }
+  _noiseHit(t, dur, gain, type, freq, bus = this.fx, q = 1, sweepTo) {
+    const ctx = this.ctx;
+    const src = ctx.createBufferSource(); src.buffer = this.noise;
+    const f = ctx.createBiquadFilter(); f.type = type; f.frequency.value = freq; f.frequency.setValueAtTime(freq, t); f.Q.value = q;
+    if (sweepTo) f.frequency.exponentialRampToValueAtTime(sweepTo, t + dur);
+    // resting values first: a GainNode starts at 1, and a sub-sample start can leak one full-scale sample (a click)
+    const g = ctx.createGain(); g.gain.value = 0; g.gain.setValueAtTime(gain, t); g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    src.connect(f); f.connect(g); g.connect(bus);
+    src.start(t, Math.random() * 1.5); src.stop(t + dur + 0.02);
+  }
+  _swell(t, dur, gain, type, f0, f1, bus = this.fx) {
+    const ctx = this.ctx;
+    const src = ctx.createBufferSource(); src.buffer = this.noise; src.loop = true;
+    const f = ctx.createBiquadFilter(); f.type = type; f.frequency.value = f0; f.frequency.setValueAtTime(f0, t); f.frequency.exponentialRampToValueAtTime(f1, t + dur);
+    const g = ctx.createGain(); g.gain.value = 0; g.gain.setValueAtTime(0, t); g.gain.linearRampToValueAtTime(gain, t + dur); g.gain.linearRampToValueAtTime(0, t + dur + 0.03);
+    src.connect(f); f.connect(g); g.connect(bus);
+    src.start(t); src.stop(t + dur + 0.05);
+  }
+  sfx(name, vol = 1, pitch = 1, pan = 0, a) {
+    const ctx = this.ctx;
+    if (!ctx || ctx.state !== 'running' || vol <= 0.02 || !RECIPES[name]) return;
+    const now = ctx.currentTime;
+    if (now - (this.last[name] ?? -9) < (GAPS[name] ?? 0.05)) return;
+    this.last[name] = now;
+    let bus = this.fx;
+    if (Math.abs(pan) >= 0.05) { bus = ctx.createStereoPanner(); bus.pan.value = Math.max(-1, Math.min(1, pan)); bus.connect(this.fx); }
+    const T = (f, dur, w, g, o, dt = 0) => this._tone(f, now + dt, dur, w, g, o, bus);
+    const N = (dur, g, ty, f, q, sw, dt = 0) => this._noiseHit(now + dt, dur, g, ty, f, bus, q, sw);
+    const S = (dur, g, ty, f0, f1, dt = 0) => this._swell(now + dt, dur, g, ty, f0, f1, bus);
+    playRecipe(name, T, N, S, a, vol, pitch);
+  }
+  // Loops from LOOPS data: each layer's tremolo is its own gain stage ahead of the on/off gain (no leak when off).
+  _loop(layers) {
+    const ctx = this.ctx, out = ctx.createGain(), tune = [];
+    out.gain.value = 0; out.connect(this.fx);
+    for (const l of layers) {
+      let src;
+      if (l.wave === 'noise') { src = ctx.createBufferSource(); src.buffer = this.noise; src.loop = true; }
+      else {
+        src = ctx.createOscillator(); src.type = l.wave; src.frequency.value = l.f; tune.push([src.frequency, l.f]);
+        if (l.vib) { const v = ctx.createOscillator(), vg = ctx.createGain(); v.frequency.value = l.vib[0]; vg.gain.value = l.vib[1]; v.connect(vg); vg.connect(src.detune); v.start(); }
+      }
+      let node = src;
+      if (l.filter) { const f = ctx.createBiquadFilter(); f.type = l.filter[0]; f.frequency.value = l.filter[1]; f.Q.value = l.filter[2] ?? 1; tune.push([f.frequency, l.filter[1]]); node.connect(f); node = f; }
+      const g = ctx.createGain(); g.gain.value = l.g; node.connect(g); node = g;
+      if (l.trem) {
+        const tg = ctx.createGain(), lfo = ctx.createOscillator(), d = ctx.createGain();
+        lfo.frequency.value = l.trem[0]; d.gain.value = l.trem[1]; lfo.connect(d); d.connect(tg.gain); lfo.start();
+        node.connect(tg); node = tg;
+      }
+      node.connect(out); src.start();
+    }
+    return { out, tune };
+  }
+  setLoop(name, level, pitch = 1) {
+    const L = this.loops[name];
+    if (!L) return;
+    const t = this.ctx.currentTime;
+    L.out.gain.setTargetAtTime(Math.max(0, Math.min(1, level)), t, 0.017);
+    for (const [p, base] of L.tune) p.setTargetAtTime(base * pitch, t, 0.017);
+  }
+}
+
+// ------------------------------------------------------------------ the engine under test
+let audio = null, engineName = 'bench', engineNote = '';
+if (params.get('engine') !== 'bench') {
+  try {
+    const m = await import('../src/audio/engine.js');
+    if (typeof m.GameAudio === 'function') { audio = new m.GameAudio(); engineName = 'engine.js'; }
+    else engineNote = 'engine.js has no GameAudio export yet';
+  } catch (e) { engineNote = 'engine.js did not load (' + e.message + ')'; }
+}
+if (!audio) audio = new Bench();
+const started = () => audio.ctx && audio.ctx.state === 'running';
+let musicOn = false;
+async function wake() {
+  if (!audio.ctx) audio.musicVol = 0; // the sound test starts with the music silent (engine.js reads it in start)
+  audio.start();
+  if (!musicOn) audio.setMusicVol?.(0);
+  if (audio.ctx && audio.ctx.state === 'suspended') { try { await audio.ctx.resume(); } catch { /* needs a gesture */ } }
+}
+addEventListener('pointerdown', wake, { once: true });
+addEventListener('keydown', wake, { once: true });
+// A real browser needs a click first; the headless runs (?selftest, ?all) start right away (autoplay is allowed there).
+
+// ------------------------------------------------------------------ controls
+const ctl = { vol: 1, pitch: 1, pan: 0, enemy: false };
+for (const k of ['vol', 'pitch', 'pan']) {
+  const el = $(k), o = $(k + 'O');
+  el.oninput = () => { ctl[k] = +el.value; o.textContent = (+el.value).toFixed(2); };
+}
+$('enemy').onchange = (e) => { ctl.enemy = e.target.checked; };
+
+const label = (a) => (a ? Object.entries(a).map(([k, v]) => (typeof v === 'number' ? `${k} ${v}` : v)).join(' · ') : '');
+// How long a recipe rings: run it through measuring stubs.
+function lengthOf(name, a) {
+  let end = 0;
+  const T = (f, dur, w, g, o, dt = 0) => { end = Math.max(end, dt + dur); };
+  const N = (dur, g, ty, f, q, sw, dt = 0) => { end = Math.max(end, dt + dur); };
+  const S = (dur, g, ty, f0, f1, dt = 0) => { end = Math.max(end, dt + dur); };
+  playRecipe(name, T, N, S, a);
+  return end;
+}
+
+let flashT = new Map();
+function flash(el) {
+  if (!el) return;
+  el.classList.add('on');
+  clearTimeout(flashT.get(el));
+  flashT.set(el, setTimeout(() => el.classList.remove('on'), 380));
+}
+async function play(name, a, chip, varBtn) {
+  await wake();
+  const v = ctl.vol * (ctl.enemy ? 0.6 : 1), p = ctl.pitch * (ctl.enemy ? 0.85 : 1);
+  if (audio.last) delete audio.last[name]; // a click always plays, whatever the gap
+  audio.sfx(name, v, p, ctl.pan, a);
+  flash(chip); flash(varBtn);
+  $('now').textContent = `♪ ${name}${a ? ' · ' + label(a) : ''}`;
+}
+
+// ------------------------------------------------------------------ the page
+const LOOP_HINT = {
+  beam: 'a player ray is lit · pitch 1 + 0.25 × heat', flame: 'a dragon flame nearby', well: 'a singularity well · pitch 1.0 → 1.5 over its life',
+  burner: 'while afterburn runs', aegis: 'while overcharge runs', sizzle: 'burning, or in the sun\'s heat', buzz: 'a bee nearby (stretch)',
+};
+const loopState = {};
+for (const n of LOOP_NAMES) {
+  const el = document.createElement('div');
+  el.className = 'loop';
+  el.innerHTML = `<div class="top"><b>${n}</b><button>off</button></div><div class="hint">${LOOP_HINT[n] || ''}</div>
+    <label>level <input type="range" min="0" max="1" step="0.01" value="0.8"></label>
+    <label>pitch <input type="range" min="0.5" max="2" step="0.01" value="1"></label>`;
+  const [lv, pt] = el.querySelectorAll('input'), btn = el.querySelector('button');
+  const st = (loopState[n] = { on: false, el });
+  const apply = () => { if (started()) audio.setLoop?.(n, st.on ? +lv.value : 0, +pt.value); };
+  st.set = async (on) => { await wake(); st.on = on; el.classList.toggle('on', on); btn.textContent = on ? 'on' : 'off'; apply(); };
+  btn.onclick = () => st.set(!st.on);
+  lv.oninput = apply; pt.oninput = apply;
+  $('loops').append(el);
+}
+
+const queue = []; // every [name, a, chip, varBtn] in page order, for Play all
+const groupsEl = $('groups');
+const SECTION = ['8.2', '8.3', '8.4', '8.5', '8.6', 'v1 + 70', 'v1'];
+Object.entries(SFX_GROUPS).forEach(([title, names], gi) => {
+  const sec = document.createElement('section');
+  sec.className = 'g' + gi;
+  sec.innerHTML = `<h2>${title} <small>${SECTION[gi] || ''} · ${names.length} sounds</small></h2><div class="chips"></div>`;
+  const box = sec.querySelector('.chips');
+  for (const name of names) {
+    const chip = document.createElement('span');
+    chip.className = 'chip';
+    const main = document.createElement('button');
+    const gap = GAPS[name] ?? 0.05;
+    main.innerHTML = `<span class="nm">${name}</span><span class="gp">gap ${gap}s · ${lengthOf(name).toFixed(2)}s${LOW_PRIORITY.has(name) ? ' · <span class="lo">low</span>' : ''}</span>`;
+    main.title = `audio.sfx('${name}', vol, pitch, pan${SFX_ARGS[name] ? ', a' : ''})`;
+    main.onclick = () => play(name, undefined, chip);
+    chip.append(main);
+    queue.push([name, undefined, chip, null]);
+    const vars = SFX_ARGS[name];
+    if (vars) {
+      const vb = document.createElement('span');
+      vb.className = 'vars';
+      for (const a of vars) {
+        const b = document.createElement('button');
+        b.textContent = label(a);
+        b.title = JSON.stringify(a);
+        b.onclick = () => play(name, a, chip, b);
+        vb.append(b);
+        queue.push([name, a, chip, b]);
+      }
+      chip.append(vb);
+    }
+    box.append(chip);
+  }
+  groupsEl.append(sec);
+});
+const nVar = Object.values(SFX_ARGS).reduce((s, v) => s + v.length, 0);
+$('info').innerHTML = `<b>${SFX_NAMES.length}</b> sounds (+${nVar} variants) and <b>${LOOP_NAMES.length}</b> loops · engine: <b>${engineName}</b>` +
+  (engineNote ? ` <span style="color:#ff9a7a">(${engineNote}; using the page bench)</span>` : '') +
+  ' · the small text under each name is its min gap and length';
+
+// ------------------------------------------------------------------ music (moods and stings live in music.js; the engine forwards them)
+const MUSIC = audio.names && audio.setMood ? audio.names : null;
+if (MUSIC) {
+  $('musicSec').hidden = false;
+  const box = $('moods'), FACS = ['men', 'plush', 'fantasy', 'pirates'];
+  const chipOf = (title, sub, onMain, vars) => {
+    const chip = document.createElement('span'); chip.className = 'chip';
+    const b = document.createElement('button'); b.innerHTML = `<span class="nm">${title}</span><span class="gp">${sub}</span>`;
+    b.onclick = async () => { await wake(); onMain(); flash(chip); };
+    chip.append(b);
+    if (vars) {
+      const vb = document.createElement('span'); vb.className = 'vars';
+      for (const [lab, fn] of vars) { const x = document.createElement('button'); x.textContent = lab; x.onclick = async () => { await wake(); fn(); flash(chip); flash(x); }; vb.append(x); }
+      chip.append(vb);
+    }
+    box.append(chip);
+  };
+  const mood = (m) => { musicOn = true; audio.setMusicVol(0.6); audio.setMood(m); $('now').textContent = `♫ mood ${m}`; };
+  chipOf('silence', 'music off', () => { musicOn = false; audio.setMusicVol(0); $('now').textContent = '♫ quiet'; });
+  for (const m of MUSIC.moods || []) chipOf(m, 'mood', () => mood(m));
+  for (const st of MUSIC.stings || []) {
+    const vars = st === 'bossPhase' ? [2, 3].map((p) => ['phase ' + p, () => audio.sting(st, p)]) : FACS.map((f) => [f, () => audio.sting(st, f)]);
+    chipOf(st, 'sting', () => audio.sting(st, st === 'bossPhase' ? 2 : 'men'), vars);
+  }
+}
+
+// ------------------------------------------------------------------ a little oscilloscope of the master output
+const scope = $('scope'), sc = scope.getContext('2d'), wave = new Float32Array(1024);
+function drawScope() {
+  requestAnimationFrame(drawScope);
+  const an = audio.ctx && audio.tap?.();
+  const W = scope.width, H = scope.height;
+  sc.clearRect(0, 0, W, H);
+  sc.strokeStyle = 'rgba(143, 163, 199, 0.25)'; sc.lineWidth = 1;
+  sc.beginPath(); sc.moveTo(0, H / 2); sc.lineTo(W, H / 2); sc.stroke();
+  if (!an) return;
+  an.getFloatTimeDomainData(wave);
+  sc.strokeStyle = '#ffd34d'; sc.lineWidth = 3; sc.lineJoin = 'round';
+  sc.beginPath();
+  for (let i = 0; i < wave.length; i += 2) { const x = (i / wave.length) * W, y = H / 2 - Math.max(-1, Math.min(1, wave[i] * 2.2)) * (H / 2 - 4); i ? sc.lineTo(x, y) : sc.moveTo(x, y); }
+  sc.stroke();
+}
+drawScope();
+
+// ------------------------------------------------------------------ play all
+let playing = false;
+$('all').onclick = async () => {
+  if (playing) { playing = false; return; }
+  playing = true; $('all').textContent = '■ Stop'; $('all').classList.add('stop');
+  await wake();
+  for (let i = 0; i < queue.length && playing; i++) {
+    const [name, a, chip, b] = queue[i];
+    chip.scrollIntoView({ block: 'nearest' });
+    await play(name, a, chip, b);
+    $('now').textContent = `♪ ${name}${a ? ' · ' + label(a) : ''}  (${i + 1} / ${queue.length})`;
+    await sleep(1000 * Math.min(6, Math.max(0.35, lengthOf(name, a) / (ctl.pitch || 1) + 0.25)));
+  }
+  for (const n of LOOP_NAMES) {
+    if (!playing) break;
+    const st = loopState[n];
+    st.el.scrollIntoView({ block: 'nearest' });
+    $('now').textContent = `↻ loop ${n}`;
+    await st.set(true); await sleep(1800); await st.set(false); await sleep(300);
+  }
+  playing = false; $('all').textContent = '▶ Play all'; $('all').classList.remove('stop'); $('now').textContent = 'All done!';
+};
+
+// ------------------------------------------------------------------ self-test
+// 1. stubs: every recipe × its variants × three vol/pitch pairs, every argument checked
+// 2. engine: every recipe and variant through audio.sfx on the live context (RECIPES wrapped to see each one run)
+// 3. loops: every loop on, retuned, and off again
+const WAVES = new Set(['sine', 'square', 'sawtooth', 'triangle']), FILT = new Set(['lowpass', 'highpass', 'bandpass']);
+const OPTS = new Set(['slide', 'lp', 'hp', 'sweep', 'a', 'send', 'rev', 'vib']);
+const fin = (v) => typeof v === 'number' && Number.isFinite(v);
+function stubCheck(errs) {
+  let calls = 0;
+  for (const name of SFX_NAMES) for (const a of [undefined, null, {}, ...(SFX_ARGS[name] || [])]) for (const [v, p] of [[1, 1], [0.6, 0.85], [1.5, 1.6]]) {
+    const tag = name + (a ? ' ' + JSON.stringify(a) : '') + ` @${v}/${p}`, bad = (m) => errs.push(`${tag}: ${m}`);
+    const hz = (f, w) => { if (!fin(f) || f < 20 || f > 20000) bad(`${w} ${f} Hz`); };
+    const T = (f, dur, w, g, o, dt = 0) => {
+      calls++; hz(f, 'freq'); if (!(dur > 0)) bad('dur ' + dur); if (!WAVES.has(w)) bad('wave ' + w); if (!(g > 0 && g <= 1.5)) bad('gain ' + g); if (!(dt >= 0)) bad('delay ' + dt);
+      o = o || {};
+      for (const k in o) if (!OPTS.has(k)) bad('opt ' + k);
+      if (o.slide != null) hz(o.slide, 'slide'); if (o.lp != null) hz(o.lp, 'lp'); if (o.hp != null) hz(o.hp, 'hp');
+      if (o.sweep != null && !(o.lp > 0)) bad('sweep without lp'); if (o.a != null && !(o.a < dur)) bad('attack >= dur');
+      if (o.vib && !(o.vib.length === 2 && o.vib.every(fin))) bad('vib');
+    };
+    const N = (dur, g, ty, f, q, sw, dt = 0) => { calls++; if (!(dur > 0)) bad('dur'); if (!(g > 0 && g <= 1.5)) bad('gain ' + g); if (!FILT.has(ty)) bad('filter ' + ty); hz(f, 'noise'); if (q != null && !(q > 0)) bad('q'); if (sw != null) hz(sw, 'sweepTo'); if (!(dt >= 0)) bad('delay'); };
+    const S = (dur, g, ty, f0, f1, dt = 0) => { calls++; if (!(dur > 0)) bad('dur'); if (!(g > 0 && g <= 1.5)) bad('gain'); if (!FILT.has(ty)) bad('filter'); hz(f0, 'f0'); hz(f1, 'f1'); if (!(dt >= 0)) bad('delay'); };
+    try { playRecipe(name, T, N, S, a, v, p); } catch (e) { bad('threw ' + e.message); }
+  }
+  return calls;
+}
+// 4. loudness: every recipe and loop rendered offline through the bench (no compressor); peak and RMS of the raw mix
+async function render(len, fn) {
+  const sr = 44100, ctx = new OfflineAudioContext(1, Math.ceil(len * sr), sr), b = new Bench().build(ctx, false, false);
+  fn(b, ctx);
+  const d = (await ctx.startRendering()).getChannelData(0);
+  let peak = 0, sum = 0, n = 0;
+  for (let i = 0; i < d.length; i++) { const v = Math.abs(d[i]); if (v > peak) peak = v; if (v > 0.001) { sum += v * v; n++; } }
+  return { peak, rms: n ? Math.sqrt(sum / n) : 0 };
+}
+async function loudness(errs) {
+  if (typeof OfflineAudioContext !== 'function') return null;
+  const rows = [];
+  for (const name of SFX_NAMES) {
+    const r = await render(Math.min(7, lengthOf(name) + 0.4), (b) => {
+      const t = 0.01, bus = b.fx;
+      playRecipe(name, (f, dur, w, g, o, dt = 0) => b._tone(f, t + dt, dur, w, g, o, bus),
+        (dur, g, ty, f, q, sw, dt = 0) => b._noiseHit(t + dt, dur, g, ty, f, bus, q, sw),
+        (dur, g, ty, f0, f1, dt = 0) => b._swell(t + dt, dur, g, ty, f0, f1, bus));
+    });
+    rows.push({ name, ...r });
+    if (r.peak < 0.01) errs.push(`${name} is silent (peak ${r.peak.toFixed(4)})`);
+  }
+  for (const n of LOOP_NAMES) {
+    const r = await render(1.2, (b) => { b.loops[n] = b._loop(LOOPS[n]); b.setLoop(n, 1); });
+    rows.push({ name: 'loop ' + n, ...r });
+    if (r.peak < 0.005) errs.push(`loop ${n} is silent`);
+  }
+  return rows;
+}
+async function selfTest() {
+  const t0 = performance.now(), errs = [], res = { engine: engineName, engineNote, names: SFX_NAMES.length, variants: nVar, loops: LOOP_NAMES.length };
+  for (const n of Object.keys(RECIPES)) if (!SFX_NAMES.includes(n)) errs.push('recipe missing from SFX_GROUPS: ' + n);
+  for (const n of SFX_NAMES) if (typeof RECIPES[n] !== 'function') errs.push('no recipe for ' + n);
+  res.stubCalls = stubCheck(errs);
+  await wake();
+  res.ctx = audio.ctx ? audio.ctx.state : 'none';
+  if (!started()) errs.push('the AudioContext is not running (' + res.ctx + ')');
+  else {
+    audio.setMuted?.(true);
+    const ran = new Set(), orig = {};
+    for (const n of SFX_NAMES) { // see each recipe run inside the engine, and catch what it throws
+      orig[n] = RECIPES[n];
+      RECIPES[n] = (...args) => { try { const r = orig[n](...args); ran.add(n); return r; } catch (e) { errs.push(`${n} threw in the engine: ${e.message}`); throw e; } };
+    }
+    const runAll = async (list, ms) => {
+      for (const [n, a] of list) {
+        if (audio.last) delete audio.last[n];
+        try { audio.sfx(n, 1, 1, 0.3, a); } catch (e) { if (!errs.some((x) => x.startsWith(n + ' threw'))) errs.push(`sfx('${n}') threw: ${e.message}`); }
+        await sleep(ms);
+      }
+    };
+    const list = SFX_NAMES.flatMap((n) => [[n, undefined], ...(SFX_ARGS[n] || []).map((a) => [n, a])]);
+    await runAll(list, 12);
+    for (let pass = 0; pass < 2; pass++) { // the voice cap may have skipped a few low-priority ones: give them another go
+      const miss = SFX_NAMES.filter((n) => !ran.has(n));
+      if (!miss.length) break;
+      await sleep(1200);
+      await runAll(miss.map((n) => [n, undefined]), 120);
+    }
+    for (const n of SFX_NAMES) RECIPES[n] = orig[n];
+    res.ranInEngine = ran.size;
+    res.notRun = SFX_NAMES.filter((n) => !ran.has(n));
+    if (res.notRun.length) errs.push('never ran inside the engine: ' + res.notRun.join(', '));
+    for (const n of LOOP_NAMES) {
+      try { if (!audio.setLoop) throw new Error('no setLoop'); audio.setLoop(n, 1, 1.3); await sleep(30); audio.setLoop(n, 0.5, 0.8); await sleep(30); audio.setLoop(n, 0, 1); }
+      catch (e) { errs.push(`loop ${n}: ${e.message}`); }
+    }
+    await sleep(200);
+    audio.setMuted?.(false);
+  }
+  const lv = await loudness(errs);
+  if (lv) {
+    const by = (k) => [...lv].sort((x, y) => y[k] - x[k]), f = (r) => `${r.name} ${r.peak.toFixed(2)}/${r.rms.toFixed(3)}`;
+    res.levels = Object.fromEntries(lv.map((r) => [r.name, [+r.peak.toFixed(3), +r.rms.toFixed(4)]]));
+    res.loudest = by('peak').slice(0, 8).map(f);
+    res.quietest = by('peak').slice(-8).map(f);
+  }
+  res.ms = Math.round(performance.now() - t0);
+  res.errors = errs;
+  res.ok = errs.length === 0;
+  window.__sfxTest = res;
+  const rep = $('report');
+  rep.className = res.ok ? 'ok' : 'bad';
+  rep.textContent = (res.ok ? `Self-test passed! ` : `Self-test found ${errs.length} problem(s). `) +
+    `${res.names} sounds + ${res.variants} variants checked with stubs (${res.stubCalls} helper calls), ` +
+    `${res.ranInEngine ?? 0} / ${res.names} ran inside ${res.engine}, ${res.loops} loops switched on and off, ${res.ms} ms.` +
+    (lv ? `\nLoudness (raw mix, peak/rms): loudest ${res.loudest.join(', ')}\n  quietest ${res.quietest.join(', ')}` : '') +
+    (errs.length ? '\n' + errs.slice(0, 40).join('\n') : '');
+  for (const e of errs) console.error('[sfx self-test] ' + e);
+  return res;
+}
+$('test').onclick = () => selfTest();
+window.__sfx = { audio, play, selfTest, queue, Bench, render, lengthOf, playRecipe, RECIPES };
+if (params.get('selftest')) selfTest();
+if (params.get('all')) $('all').click();
+</script>
+</body>
+</html>
