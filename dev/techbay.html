@@ -1,0 +1,508 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<link rel="icon" href="data:,">
+<title>Galaxia Crew · tech bay and shipyard</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #070818; overflow: hidden; }
+  canvas { position: fixed; inset: 0; width: 100vw; height: 100vh; display: block; }
+  #hud { pointer-events: none; }
+  #bar { position: fixed; left: 0; right: 0; bottom: 0; padding: 4px 10px; font: 12px/1.4 system-ui, sans-serif; color: #8ea0cc;
+    background: rgba(5,6,20,0.72); white-space: nowrap; overflow: hidden; }
+  #bar a { color: #ffe27a; margin-right: 9px; text-decoration: none; }
+  #bar a.on { color: #fff; font-weight: 700; text-decoration: underline; }
+</style>
+</head>
+<body>
+<canvas id="gl"></canvas>
+<canvas id="hud"></canvas>
+<div id="bar"></div>
+<script type="module">
+// Preview page for src/ui/techbay.js and src/ui/shipyard.js (70 §4, §5): the two screens over fake campaign nodes built
+// to the exact shapes of 40 5.6 to 5.8 (tech, techConfirm, refit, refitConfirm, yard, yardConfirm), whose acts change a
+// fake campaign and rebuild the node, so the screens can be played: buy, upgrade, strip, buy a hull, fly another one.
+// The 3D window is the real ShipPreview (preview.js) drawn from frame.preview after the screen, as main.js will.
+//
+// URL: scene=lab|upgrade|yardtech|ally|wary|pirate|refit|yard|yardally|yardbig|yardwary   devs=pad,kb1,kb2 (footer chips)
+//      walk=right,ok,...  (menu verbs played one every 0.15 s after load)   t=<s> (freeze the clock)   first=0|1
+//      check=1 (self-check: every scene, every cell, every button; results in window.__tbCheck)
+//      input=real (menu input from the game's src/input.js instead of this page's stand-in)
+// Keys: WASD / arrows move, Space / Enter / F ok, C / Backspace / Esc back, R / . strip (alt), T / , previewed mark
+// (alt2). Pads: stick or D-pad, A ok, B back, Y alt, X alt2, right stick spins the preview. On the stand-in planet
+// menu (after back): ok opens the tech bay, alt the shipyard (or refit).
+// window.__tb = { w, c, frame, scene, press(verb), open(kind), node(), acts, preview }
+import * as THREE from '../vendor/three.module.min.js';
+import { SHARED } from '../src/render/shipkit.js';
+import { ShipCache } from '../src/render/shipview.js';
+import { ShipPreview } from '../src/render/preview.js';
+import { HudKit } from '../src/render/hudkit.js';
+import { FACTIONS, FACTION_IDS, PLANETS, LINES } from '../src/sim/data.js';
+import { TECH, TECH_GRID, techPrice, techGate, ordnanceCap } from '../src/sim/techdata.js';
+import { HULLS } from '../src/sim/hulldata.js';
+import { PLANET_INFO, PRICE_TIER, REFIT, tierOfRep } from '../src/sim/campdata.js';
+import * as TB from '../src/ui/techbay.js';
+import * as SY from '../src/ui/shipyard.js';
+
+const Q = new URLSearchParams(location.search);
+const SCENE = Q.get('scene') || 'lab';
+const FREEZE = Q.has('t') ? Number(Q.get('t')) : null;
+const DEVS = (Q.get('devs') || 'pad').split(',').filter(Boolean);
+const CHECK = Q.get('check') === '1';
+
+// ------------------------------------------------------------------ renderer, preview, canvases
+const glc = document.getElementById('gl'), hudc = document.getElementById('hud');
+const renderer = new THREE.WebGLRenderer({ canvas: glc, antialias: true });
+renderer.setPixelRatio(Math.min(2, devicePixelRatio || 1));
+renderer.setClearColor('#070818'); renderer.autoClear = false;
+const ctx = hudc.getContext('2d');
+let W = 0, H = 0, DPR = 1;
+function resize() {
+  W = innerWidth; H = innerHeight; DPR = Math.min(2, devicePixelRatio || 1);
+  renderer.setSize(W, H, false);
+  hudc.width = Math.round(W * DPR); hudc.height = Math.round(H * DPR);
+}
+addEventListener('resize', resize); resize();
+const cache = new ShipCache();
+const preview = new ShipPreview(renderer, cache);
+
+// ------------------------------------------------------------------ the fake campaign (40 10.2 shape, the parts these nodes read)
+const R = ['', 'I', 'II', 'III'];
+const LINE_LABEL = { gun: 'MAIN GUN', heavy: 'HEAVY WEAPON', defense: 'DEFENSE', drive: 'DRIVE' };
+const LINE_ROLE = { gun: 'weapons', heavy: 'weapons', defense: 'eng', drive: 'helm' };
+const TECH_TEXT = {
+  whiskeron: 'Welcome to the tech bay. Every item was tested in the lab. Most of the lab is still there.',
+  vulpina: 'Dockside fittings: Mk I only. For the fancy marks, see the Institute on Whiskeron.',
+  hopperion: 'The Toy Workshop! Everything is hand-stitched and only a LITTLE bit dangerous.',
+  bambu: 'We do Mk I fittings here. For Mk II and III, hop over to Hopperion. I would go myself but, you know. Naps.',
+  grizzelda: 'The forge fits Mk I. The clever marks come from the Owlery on Quillhaven. Clever is not my department. Hammers are.',
+  quillhaven: 'The Arcanum is open. Please do not read the spellbooks aloud. Especially not the red one.',
+  scallywag: 'Step right up! All genuine pirate tech. Fell off the back of a starship. Several starships.',
+};
+const YARD_TEXT = {
+  vulpina: 'Vulpina Fleet Yards. Every ship comes with a manual. Please read the manual.',
+  bambu: 'The Stuffing Yards. We build them big, soft and surprisingly tough.',
+  grizzelda: 'Ships forged here are built to last a thousand years. Or until an orc borrows one.',
+  scallywag: 'Fine ships, barely stolen. Kick the hull plates if ye like.',
+};
+const T4 = (o = {}) => ({ gun: o.gun || null, heavy: o.heavy || null, defense: o.defense || null, drive: o.drive || null });
+const it = (id, mk, paid) => ({ id, mk, paid });
+const SCENES = {
+  lab: { planet: 'whiskeron', screen: 'tech', first: true, c: { origin: 'adventurers', gold: 120, rep: { men: 12, plush: 10, fantasy: 10, pirates: -40 },
+    hull: 'tricannon', livery: 'adv', ships: { tricannon: { tech: T4(), hp: 1, paid: 0 } } } },
+  upgrade: { planet: 'whiskeron', screen: 'tech', c: { origin: 'adventurers', gold: 400, rep: { men: 36, plush: 14, fantasy: 10, pirates: -20 },
+    hull: 'tricannon', livery: 'adv', ships: { tricannon: { tech: T4({ gun: it('disint', 1, 126), heavy: it('kegs', 1, 130), defense: it('aegis', 2, 171) }), hp: 0.8, paid: 0 } } } },
+  yardtech: { planet: 'vulpina', screen: 'tech', c: { origin: 'adventurers', gold: 520, rep: { men: 40, plush: 20, fantasy: 5, pirates: -20 },
+    hull: 'men2', livery: 'adv', ships: { men2: { tech: T4({ gun: it('disint', 1, 210), heavy: it('swarm', 2, 315), drive: it('blink', 1, 180) }), hp: 1, paid: 585 },
+      tricannon: { tech: T4({ gun: it('storm', 2, 230) }), hp: 0.7, paid: 0 } } } },
+  ally: { planet: 'hopperion', screen: 'tech', c: { origin: 'adventurers', gold: 90, ally: 'plush', rep: { men: 10, plush: 60, fantasy: 20, pirates: -20 },
+    hull: 'plush2', livery: 'plush', ships: { plush2: { tech: T4({ gun: it('bubble', 2, 300), heavy: it('singularity', 1, 195), defense: it('nanostitch', 3, 380), drive: it('springy', 1, 160) }), hp: 1, paid: 520 },
+      tricannon: { tech: T4(), hp: 1, paid: 0 } } } },
+  wary: { planet: 'grizzelda', screen: 'tech', c: { origin: 'pirates', gold: 300, rep: { men: -10, plush: -10, fantasy: -10, pirates: 30 },
+    hull: 'rustbucket', livery: 'pirates', ships: { rustbucket: { tech: T4({ drive: it('boosters', 1, 0) }), hp: 0.55, paid: 0 } } } },
+  pirate: { planet: 'scallywag', screen: 'tech', c: { origin: 'pirates', gold: 250, rep: { men: -10, plush: -10, fantasy: -10, pirates: 30 },
+    hull: 'rustbucket', livery: 'pirates', ships: { rustbucket: { tech: T4({ drive: it('boosters', 1, 0) }), hp: 1, paid: 0 } } } },
+  refit: { planet: 'grizzelda', screen: 'refit', c: { origin: 'adventurers', gold: 140, rep: { men: 5, plush: 10, fantasy: 34, pirates: -20 },
+    hull: 'fantasy2', livery: 'adv', ships: { fantasy2: { tech: T4({ gun: it('storm', 2, 340), heavy: it('dragonfire', 1, 195), drive: it('ram', 1, 0) }), hp: 0.9, paid: 585 } } } },
+  yard: { planet: 'vulpina', screen: 'yard', c: { origin: 'adventurers', gold: 400, rep: { men: 34, plush: 12, fantasy: 10, pirates: -20 },
+    hull: 'tricannon', livery: 'adv', ships: { tricannon: { tech: T4({ gun: it('disint', 2, 216), defense: it('aegis', 1, 108), drive: it('blink', 1, 108) }), hp: 0.8, paid: 0 },
+      rustbucket: { tech: T4({ drive: it('boosters', 1, 0) }), hp: 0.45, paid: 250 } } } },
+  yardally: { planet: 'bambu', screen: 'yard', c: { origin: 'adventurers', gold: 1650, ally: 'plush', rep: { men: 10, plush: 60, fantasy: 20, pirates: -20 },
+    hull: 'plush2', livery: 'plush', ships: { plush2: { tech: T4({ gun: it('bubble', 3, 470), heavy: it('swarm', 2, 300), defense: it('plate', 1, 180), drive: it('springy', 2, 270) }), hp: 0.9, paid: 520 },
+      tricannon: { tech: T4({ gun: it('scrap', 1, 140) }), hp: 0.6, paid: 0 }, rustbucket: { tech: T4({ drive: it('boosters', 1, 0) }), hp: 1, paid: 250 } } } },
+  yardbig: { planet: 'scallywag', screen: 'yard', c: { origin: 'adventurers', gold: 700, rep: { men: 34, plush: 34, fantasy: 34, pirates: 36 },
+    hull: 'men2', livery: 'adv', ships: { men2: { tech: T4({ gun: it('disint', 2, 340), defense: it('aegis', 3, 500), drive: it('blink', 2, 290) }), hp: 0.95, paid: 585 },
+      tricannon: { tech: T4({ gun: it('storm', 1, 140) }), hp: 0.7, paid: 0 }, plush2: { tech: T4({ heavy: it('swarm', 1, 195) }), hp: 1, paid: 585 },
+      fantasy2: { tech: T4({ defense: it('plate', 2, 285), drive: it('ram', 1, 180) }), hp: 0.25, paid: 585 } } } },
+  yardwary: { planet: 'grizzelda', screen: 'yard', c: { origin: 'pirates', gold: 900, rep: { men: -10, plush: -10, fantasy: -12, pirates: 30 },
+    hull: 'rustbucket', livery: 'pirates', ships: { rustbucket: { tech: T4({ drive: it('boosters', 1, 0) }), hp: 0.55, paid: 0 } } } },
+};
+const sc = SCENES[SCENE] || SCENES.lab;
+const c = JSON.parse(JSON.stringify(sc.c));
+Object.assign(c, { ally: c.ally || null, ordnance: 0, v: 2 });
+const w = { c, dialog: null, t: 0, events: [] };
+const PL = {};
+for (const p of PLANETS) PL[p.id] = p;
+const planet = PL[sc.planet];
+const pname = (id) => (PL[id] ? PL[id].name : id);
+
+// campaign helpers, as 40 4.2 / 5.6 describe them (the real ones are campaign.js's; this page stays off the sim graph)
+const tierOf = (f) => (c.ally === f ? 'ALLIED' : tierOfRep(c.rep[f] ?? 0));
+const priceAt = (pl, cat, base) => {
+  const k = PRICE_TIER[tierOf(pl.faction)] ?? PRICE_TIER.WARY, b = PLANET_INFO[pl.id].bias[cat] ?? 1;
+  return Math.max(1, Math.round(base * k * b));
+};
+const refitRate = (pl) => (pl.id === 'grizzelda' ? REFIT.forgeRefund : REFIT.refund);
+const wary = (f) => { const t = tierOf(f); return t === 'WARY' || t === 'HOSTILE'; };
+const rec = () => c.ships[c.hull];
+const pv = (hull) => ({ hull, tech: c.ships[hull] ? c.ships[hull].tech : {}, livery: c.livery, accent: FACTIONS[planet.faction].color });
+const soldAtText = (f) => (f === 'pirates' ? 'Sold at Scallywag Rock' : `Sold at ${pname(FACTIONS[f].planets[0])} and ${pname(FACTIONS[f].planets[1])}`);
+const lineHolds = (line, other) => `${LINE_LABEL[line]} holds the ${TECH[other].name}. Refit at a shipyard first.`;
+const acts = { n: 0, log: [] };
+const opt = (key, label, o = {}) => {
+  const a = o.act;
+  return { key, label, sub: o.sub, hint: o.hint, disabled: !!o.disabled, why: o.why, cost: o.cost, kind: o.kind, tone: o.tone, preview: o.preview,
+    act: () => { acts.n++; acts.log.push(key); if (o.disabled) throw new Error('act on a disabled option: ' + key); a(); } };
+};
+const say = (t) => { msg.text = t; msg.t = 3; };
+const msg = { text: '', t: 0 };
+
+function techNode(pl) {
+  const f = pl.faction, info = PLANET_INFO[pl.id], tier = tierOf(f), H = HULLS[c.hull], cls = H.cls, tech = rec().tech;
+  const marksSold = info.tech === 'full' ? [1, 2, 3] : [1];
+  const lab = FACTIONS[f].lab;
+  const lines = LINES.map((line) => {
+    const have = tech[line];
+    const installed = have ? { id: have.id, name: TECH[have.id].name, faction: TECH[have.id].faction, mk: have.mk, paid: have.paid,
+      refund: Math.floor((have.paid || 0) * refitRate(pl)) } : null;
+    const cells = FACTION_IDS.map((fac) => {
+      const id = TECH_GRID[line][fac], T = TECH[id], mk = have && have.id === id ? have.mk : 0;
+      const cell = { faction: fac, id, name: T.name, desc: T.desc, mk, state: 'elsewhere', nextMk: 0, price: null, why: null,
+        soldAt: [...FACTIONS[fac].planets], optKey: null };
+      if (fac === f) {
+        const g = techGate(tech, line, fac, tier, marksSold);
+        cell.state = g.state; cell.nextMk = g.mk; cell.optKey = `buy:${line}`;
+        if (g.mk) cell.price = priceAt(pl, 'tech', techPrice(line, g.mk, cls));
+        if (g.state === 'locked-rep') cell.why = wary(f) ? 'They do not trust you yet' : g.mk === 2 ? 'Needs FRIENDLY' : 'Allies only';
+        else if (g.state === 'locked-line') cell.why = lineHolds(line, have.id);
+        else if (g.state === 'max') cell.why = 'Fully upgraded';
+        else if (g.state === 'locked-yard') cell.why = `Mk I only here. See ${pname(lab)}.`;
+        else if (c.gold < cell.price) cell.why = 'Not enough gold';
+      } else if (mk) { cell.state = 'installed'; cell.why = mk < 3 ? `Upgrade at ${pname(FACTIONS[fac].lab)}` : 'Fully upgraded'; }
+      else if (have) { cell.state = 'locked-line'; cell.why = lineHolds(line, have.id); }
+      else cell.why = soldAtText(fac);
+      return cell;
+    });
+    return { line, label: LINE_LABEL[line], role: LINE_ROLE[line], installed, stripKey: info.yard && have ? `strip:${line}` : null, cells };
+  });
+  const fi = FACTION_IDS.indexOf(f);
+  const options = lines.map((L) => {
+    const cell = L.cells[fi], T = TECH[cell.id], nm = cell.nextMk || 1, dis = cell.state !== 'buy' || c.gold < cell.price;
+    return opt(`buy:${L.line}`, `${T.name} Mk ${R[nm]}`, { sub: dis ? cell.why : `${cell.price} gold`, hint: `${T.desc} ${T.card[nm - 1]}`,
+      disabled: dis, why: dis ? cell.why : undefined, cost: cell.state === 'buy' ? cell.price : undefined,
+      preview: { ...pv(c.hull), highlight: L.line }, act: () => { w.dialog = techConfirmNode(pl, L.line); } });
+  });
+  if (info.yard) for (const L of lines) options.push(stripOpt(pl, L.line, 'tech'));
+  options.push(opt('back', 'Back', { act: () => { w.dialog = null; } }));
+  return { id: 'tech', kind: 'tech', planet: pl.id, title: 'Tech bay', text: TECH_TEXT[pl.id],
+    speaker: { faction: f, name: PLANET_INFO[pl.id].leader.name, v: 0, mood: 'happy' }, options, back: options.length - 1,
+    data: { hull: c.hull, hullName: H.name, cls, column: f, marksSold, canRefit: info.yard && !wary(f), refundRate: info.yard && !wary(f) ? refitRate(pl) : null,
+      labPlanet: lab, lines, preview: pv(c.hull) } };
+}
+function techConfirmNode(pl, line) {
+  const node = techNode(pl), L = node.data.lines.find((l) => l.line === line), cell = L.cells[FACTION_IDS.indexOf(pl.faction)];
+  const T = TECH[cell.id], mk1 = cell.nextMk === 1;
+  const text = mk1 ? `Fit the ${T.name}? It becomes this ship's ${LINE_LABEL[line]}, and the other three ${line} choices lock for this ship. A shipyard can strip it later for a partial refund.${line === 'gun' ? ' Your Plasma Repeater goes in a box. The box goes in the bin.' : ''}`
+    : `Upgrade the ${T.name} to Mk ${R[cell.nextMk]} for ${cell.price} gold?`;
+  const options = [
+    opt('no', mk1 ? 'Let me think' : 'Not yet', { act: () => { w.dialog = techNode(pl); } }),
+    opt('yes', mk1 ? 'Fit it!' : 'Upgrade!', { cost: cell.price, act: () => {
+      const old = rec().tech[line];
+      c.gold -= cell.price;
+      rec().tech[line] = { id: cell.id, mk: cell.nextMk, paid: (old && old.id === cell.id ? old.paid : 0) + cell.price };
+      if (T.usesOrdnance && mk1) c.ordnance = Math.max(c.ordnance, ordnanceCap(HULLS[c.hull].cls));
+      preview.event({ type: 'install', line, id: cell.id, mk: cell.nextMk });
+      say(mk1 ? `Fitted: ${T.name}!` : `Upgraded: ${T.name} Mk ${R[cell.nextMk]}.`);
+      w.dialog = techNode(pl);
+    } }),
+  ];
+  return { id: 'techConfirm', kind: 'confirm', planet: pl.id, title: mk1 ? `Fit the ${T.name}?` : `Upgrade to Mk ${R[cell.nextMk]}?`, text, options, back: 0, data: { cost: cell.price, line } };
+}
+function stripOpt(pl, line, from) {
+  const have = rec().tech[line];
+  if (!have) return opt(`strip:${line}`, `${LINE_LABEL[line]}: ${line === 'gun' ? 'Plasma Repeater (stock)' : 'empty'}`, { disabled: true, why: 'nothing to strip', act: () => {} });
+  const refund = Math.floor((have.paid || 0) * refitRate(pl)), dis = wary(pl.faction);
+  return opt(`strip:${line}`, `${LINE_LABEL[line]}: ${TECH[have.id].name} Mk ${R[have.mk]}`, { sub: dis ? 'They do not trust you yet' : `+${refund} gold`,
+    disabled: dis, why: dis ? 'They do not trust you yet' : undefined, act: () => { w.dialog = refitConfirmNode(pl, line, from); } });
+}
+function refitNode(pl) {
+  const rate = refitRate(pl), tech = rec().tech;
+  const lines = LINES.map((line) => {
+    const h = tech[line];
+    return { line, label: LINE_LABEL[line], id: h ? h.id : null, name: h ? TECH[h.id].name : null, mk: h ? h.mk : 0, paid: h ? h.paid : 0,
+      refund: h ? Math.floor((h.paid || 0) * rate) : 0, optKey: `strip:${line}` };
+  });
+  const options = LINES.map((l) => stripOpt(pl, l, 'refit'));
+  options.push(opt('back', 'Back', { act: () => { w.dialog = yardNode(pl); } }));
+  return { id: 'refit', kind: 'refit', planet: pl.id, title: 'Refit', text: `Pick a line to strip. You get ${Math.round(rate * 100)}% of what you paid back, and the line is free again.`,
+    speaker: { faction: pl.faction, name: PLANET_INFO[pl.id].leader.name, v: 0, mood: 'neutral' }, options, back: options.length - 1, data: { rate, lines } };
+}
+function refitConfirmNode(pl, line, from) {
+  const h = rec().tech[line], refund = Math.floor((h.paid || 0) * refitRate(pl)), back = () => (from === 'tech' ? techNode(pl) : refitNode(pl));
+  const options = [
+    opt('no', 'Keep it', { act: () => { w.dialog = back(); } }),
+    opt('yes', 'Strip it', { act: () => { c.gold += refund; rec().tech[line] = null; say(`Stripped the ${TECH[h.id].name}. +${refund} gold.`); w.dialog = back(); } }),
+  ];
+  return { id: 'refitConfirm', kind: 'confirm', planet: pl.id, title: `Strip the ${TECH[h.id].name}?`,
+    text: `Strip the ${TECH[h.id].name} Mk ${R[h.mk]} off your ${HULLS[c.hull].name}? You get ${refund} gold back and the line returns to ${line === 'gun' ? 'the stock Plasma Repeater' : 'empty'}.`,
+    options, back: 0, data: { line } };
+}
+// Stat block for the comparison: stock for hulls on sale, as fitted for owned ones (a stand-in for the sim's refresh).
+// barrels is the hull's class gun count K, as shopnodes.js sends it (40 5.7)
+function statsOf(id, tech) {
+  const h = HULLS[id], s = { hp: h.hp, shield: h.shield, armor: h.armor, accel: h.accel, turn: h.turn, vmax: h.vmax, barrels: h.K, pips: h.pips };
+  const m = (line) => (tech && tech[line] ? TECH[tech[line].id].mk[tech[line].mk - 1] : null);
+  const d = m('defense'), v = m('drive');
+  if (d && d.hullMul) { s.hp = Math.round(s.hp * d.hullMul); s.armor = Math.min(0.6, s.armor + d.armor); }
+  if (d && d.shieldMul) s.shield = Math.round(s.shield * d.shieldMul);
+  if (v && v.thrustMul) s.accel = Math.round(s.accel * v.thrustMul);
+  if (v && v.turnMul) s.turn = s.turn * v.turnMul;
+  if (v && v.vmaxMul) s.vmax = Math.round(s.vmax * v.vmaxMul);
+  return s;
+}
+function yardNode(pl) {
+  const f = pl.faction, info = PLANET_INFO[pl.id], tier = tierOf(f), rank = ['HOSTILE', 'WARY', 'NEUTRAL', 'FRIENDLY', 'ALLIED'].indexOf(tier);
+  const owned = Object.keys(c.ships), compare = {};
+  const sale = info.hulls.filter((id) => !c.ships[id]).map((id) => {
+    const H = HULLS[id], price = priceAt(pl, 'hull', H.price), need = H.cls + 1;
+    let state = 'buy', why;
+    if (wary(f)) { state = 'gate'; why = 'They do not trust you yet'; }
+    else if (rank < need) { state = 'gate'; why = ['', 'Needs NEUTRAL', 'Needs FRIENDLY', 'Allies only'][H.cls]; }
+    else if (c.gold < price) { state = 'dear'; why = 'Not enough gold'; }
+    compare[id] = statsOf(id, null);
+    return { id, name: H.name, cls: H.cls, faction: H.faction, price, state, why, optKey: `hull:${id}`,
+      preview: { hull: id, tech: {}, livery: c.livery, accent: FACTIONS[f].color } };
+  });
+  const hangar = [c.hull, ...owned.filter((id) => id !== c.hull)].map((id) => {
+    const H = HULLS[id], t = c.ships[id].tech, tech = {};
+    for (const l of LINES) tech[l] = t[l] ? { id: t[l].id, name: TECH[t[l].id].name, mk: t[l].mk } : null;
+    compare[id] = statsOf(id, t);
+    return { id, name: H.name, cls: H.cls, faction: H.faction, current: id === c.hull, hp: c.ships[id].hp, optKey: `fly:${id}`, tech, preview: pv(id) };
+  });
+  const pct = Math.round(refitRate(pl) * 100);
+  const options = [
+    ...sale.map((e) => opt(e.optKey, `${e.name} (class ${e.cls})`, { sub: e.state === 'gate' ? e.why : `${e.price} gold`, disabled: e.state !== 'buy',
+      why: e.why, cost: e.price, preview: e.preview, hint: HULLS[e.id].desc, act: () => { w.dialog = yardConfirmNode(pl, e.id, e.price); } })),
+    ...hangar.map((e) => {
+      const k = LINES.filter((l) => c.ships[e.id].tech[l]).length;
+      return opt(e.optKey, `${e.name} (class ${e.cls})`, { sub: e.current ? 'flying it now' : `in your hangar · ${k} tech fitted · hull ${Math.round(e.hp * 100)}%`,
+        disabled: e.current, why: e.current ? 'flying it now' : undefined, preview: e.preview,
+        act: () => { c.hull = e.id; say(`Now flying the ${e.name}. All its tech is right where you left it.`); w.dialog = yardNode(pl); } });
+    }),
+    opt('refit', 'Refit', { sub: `strip a tech line, ${pct}% back`, act: () => { w.dialog = refitNode(pl); } }),
+    opt('back', 'Back', { act: () => { w.dialog = null; } }),
+  ];
+  return { id: 'yard', kind: 'yard', planet: pl.id, title: 'Shipyard',
+    text: `${YARD_TEXT[pl.id]}\nYour fleet: ${owned.length} of 7. Swapping is free. The yard crew keeps them dusted.`,
+    speaker: { faction: f, name: PLANET_INFO[pl.id].leader.name, v: 0, mood: 'happy' }, options, back: options.length - 1,
+    data: { sale, hangar, flying: c.hull, fleet: { owned: owned.length, total: 7 }, refitRate: refitRate(pl), compare } };
+}
+function yardConfirmNode(pl, id, price) {
+  const H = HULLS[id], old = HULLS[c.hull];
+  const options = [
+    opt('no', 'Let me think', { act: () => { w.dialog = yardNode(pl); } }),
+    opt('yes', 'Buy it!', { cost: price, act: () => {
+      c.gold -= price; c.ships[id] = { tech: T4(), hp: 1, paid: price }; c.hull = id;
+      say(`New ship! The ${H.name} is yours. Find a tech bay and fit it out.`); w.dialog = yardNode(pl);
+    } }),
+  ];
+  return { id: 'yardConfirm', kind: 'confirm', planet: pl.id, title: `Buy the ${H.name}?`,
+    text: `Buy the ${H.name} for ${price} gold? It arrives with an EMPTY tech grid. Your ${old.name} flies to the hangar with all its tech, and you can swap back at any shipyard.`,
+    options, back: 0, data: { cost: price, hull: id } };
+}
+function open(kind) {
+  w.dialog = kind === 'yard' && PLANET_INFO[planet.id].yard ? yardNode(planet) : kind === 'refit' && PLANET_INFO[planet.id].yard ? refitNode(planet) : techNode(planet);
+}
+open(sc.screen);
+preview.setAllegiance(c.ally);
+
+// ------------------------------------------------------------------ menu input (90 5.3 shape), keys and pads, merged
+const VERBS = ['up', 'down', 'left', 'right', 'ok', 'back', 'alt', 'alt2', 'prev', 'next', 'start', 'crew'];
+const KEYMAP = { KeyW: 'up', ArrowUp: 'up', KeyS: 'down', ArrowDown: 'down', KeyA: 'left', ArrowLeft: 'left', KeyD: 'right', ArrowRight: 'right',
+  Space: 'ok', KeyF: 'ok', Enter: 'ok', KeyC: 'back', Backspace: 'back', Escape: 'back', KeyR: 'alt', Period: 'alt', KeyT: 'alt2', Comma: 'alt2',
+  KeyQ: 'prev', BracketLeft: 'prev', KeyE: 'next', BracketRight: 'next' };
+const PADMAP = { 0: 'ok', 1: 'back', 2: 'alt2', 3: 'alt', 4: 'prev', 5: 'next', 8: 'crew', 9: 'start', 12: 'up', 13: 'down', 14: 'left', 15: 'right' };
+const keys = new Set(), queued = [];
+addEventListener('keydown', (e) => { if (KEYMAP[e.code]) { e.preventDefault(); keys.add(e.code); } });
+addEventListener('keyup', (e) => keys.delete(e.code));
+const held = {}, was = {}, rep = {};
+const m = { up: false, down: false, left: false, right: false, ok: false, back: false, alt: false, alt2: false, prev: false, next: false,
+  start: false, crew: false, okHeld: 0, backHeld: 0 };
+let spin = 0;
+function pollMenu(dt) {
+  for (const v of VERBS) held[v] = false;
+  for (const k of keys) held[KEYMAP[k]] = true;
+  spin = 0;
+  for (const p of (navigator.getGamepads ? navigator.getGamepads() : []) || []) {
+    if (!p) continue;
+    for (const b in PADMAP) if (p.buttons[b] && p.buttons[b].pressed) held[PADMAP[b]] = true;
+    const ax = p.axes || [];
+    if (ax[1] < -0.55) held.up = true; if (ax[1] > 0.55) held.down = true;
+    if (ax[0] < -0.55) held.left = true; if (ax[0] > 0.55) held.right = true;
+    if (Math.abs(ax[2] || 0) > 0.2) spin += ax[2];
+  }
+  for (const v of VERBS) {
+    const dir = v === 'up' || v === 'down' || v === 'left' || v === 'right';
+    let on = held[v] && !was[v];
+    if (dir && held[v]) { if (!was[v]) rep[v] = 0.38; else if ((rep[v] -= dt) <= 0) { on = true; rep[v] = 0.13; } }
+    m[v] = on; was[v] = held[v];
+  }
+  m.okHeld = held.ok ? m.okHeld + dt : 0; m.backHeld = held.back ? m.backHeld + dt : 0;
+  if (queued.length) { const v = queued.shift(); m[v] = true; }
+}
+// input=real: the game's own src/input.js (Input.poll + Input.menu(), 90 5.3) instead of the stand-in above
+let real = null;
+if (Q.get('input') === 'real') {
+  try { const I = await import('../src/input.js'); real = new I.Input(window); } catch (e) { console.info('input=real unavailable:', String(e)); }
+}
+function readMenu(dt) {
+  if (!real) return pollMenu(dt);
+  real.poll(dt);
+  const r = real.menu();
+  for (const k in m) m[k] = r[k];
+  if (queued.length) m[queued.shift()] = true;
+}
+const walk = (Q.get('walk') || '').split(',').filter(Boolean);
+let walkT = 0.8, lastWall = performance.now();   // walk steps run on the wall clock (headless frames are slow)
+
+// ------------------------------------------------------------------ frame
+const sounds = { move: 0, deny: 0 };
+const frame = { w, t: 0, dt: 0, W: 0, H: 0, dpr: 1, devs: DEVS, first: Q.has('first') ? Q.get('first') === '1' : !!sc.first,
+  sfx: (n) => { sounds[n] = (sounds[n] || 0) + 1; }, preview: null };
+let simT = FREEZE ?? 0, last = performance.now();
+const screenOf = (node) => (!node ? null : SY.KINDS.includes(node.kind) || SY.CONFIRMS.includes(node.id) ? SY : TB);
+const hubKit = new HudKit(ctx);
+let lastScreen = TB;
+function tick(now) {
+  const dt = Math.max(0, Math.min(0.05, (now - last) / 1000)); last = now;
+  if (FREEZE == null) simT += dt;
+  readMenu(dt);
+  if (walk.length && (walkT -= (now - lastWall) / 1000) <= 0) { queued.push(walk.shift()); walkT = 0.2; }
+  lastWall = now;
+  Object.assign(frame, { t: simT, dt: FREEZE == null ? dt : 0, W, H, dpr: DPR });
+  w.t = simT;
+  const node = w.dialog;
+  // a confirm goes to the screen that opened it (the router's rule, 90 8.6)
+  const scr = node ? (node.kind === 'confirm' ? lastScreen : screenOf(node)) : null;
+  if (node && node.kind !== 'confirm') lastScreen = scr;
+  if (scr) scr.input(node, m, frame);
+  else if (m.ok) open('tech'); else if (m.alt) open('yard');
+  renderer.setScissorTest(false); renderer.clear();
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0); ctx.clearRect(0, 0, W, H);
+  if (w.dialog) {
+    const n2 = w.dialog, s2 = n2.kind === 'confirm' ? lastScreen : screenOf(n2);
+    if (n2.kind !== 'confirm') lastScreen = s2;
+    s2.draw(n2, ctx, frame);
+  } else { frame.preview = null; drawHub(); }
+  if (frame.preview) {
+    if (spin) preview.nudge(spin * dt * 3);
+    SHARED.uTime.value = simT;
+    preview.render(frame.preview.rect, frame.preview.opts);
+  }
+  if (msg.t > 0) { msg.t -= dt; toast(); }
+  requestAnimationFrame(tick);
+}
+function drawHub() {
+  const k = hubKit; k.resize(W, H, DPR); k.begin();
+  const x = k.Wu / 2, y = k.Hu / 2;
+  k.panel(x - 300, y - 70, 600, 140, '#39415e');
+  k.text(`${planet.name} · planet menu`, x, y - 36, 18, '#ffffff', 'center', 700);
+  k.text('(the real one is menus.js\'s; this is a stand-in)', x, y - 12, 13, '#8ea0cc', 'center', 600);
+  k.chipRow([['A', 'tech bay'], ...(PLANET_INFO[planet.id].yard ? [['Y', 'shipyard']] : [])], x - 110, y + 26);
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+}
+function toast() {
+  const k = hubKit; k.resize(W, H, DPR); k.units();
+  const tw = k.measure(msg.text, 15, 700) + 40, x = k.Wu / 2, y = k.Hu - 44;
+  ctx.globalAlpha = Math.min(1, msg.t * 2);
+  ctx.beginPath(); ctx.roundRect(x - tw / 2, y - 16, tw, 32, 16); ctx.fillStyle = 'rgba(10,15,36,0.92)'; ctx.fill();
+  ctx.lineWidth = 2; ctx.strokeStyle = '#8dffa8'; ctx.stroke();
+  k.text(msg.text, x, y + 0.5, 15, '#8dffa8', 'center', 700);
+  ctx.globalAlpha = 1; ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+}
+
+// ------------------------------------------------------------------ dev bar and API
+document.getElementById('bar').innerHTML = Object.keys(SCENES).map((s) => `<a href="?scene=${s}${DEVS.join(',') !== 'pad' ? '&devs=' + DEVS.join(',') : ''}" class="${s === SCENE ? 'on' : ''}">${s}</a>`).join('')
+  + ' · <a href="?scene=lab&devs=pad,kb1,kb2">3 devices</a><a href="?check=1">self-check</a> · keys: arrows/WASD, Space/Enter ok, Esc back, R strip, T mark';
+window.__tb = { w, c, frame, scene: SCENE, acts, sounds, preview, press: (v) => queued.push(v), open, node: () => w.dialog };
+
+if (CHECK) runCheck(); else requestAnimationFrame(tick);
+
+// ------------------------------------------------------------------ self-check (check=1)
+// Every scene: every cell visited, every button pressed, each confirm opened and backed out of, then a full
+// buy / strip / hull-buy / fly walk. Asserts: no throw, acts only through options (a disabled act throws above), the
+// confirm cursor starts on `back`, nothing drawn under 12u, every drawn box inside the safe frame, frame.preview set
+// with a hull while a screen is up, and node.data unchanged by drawing (screens only read it).
+function runCheck() {
+  const out = { cases: 0, fails: 0, failures: [], minFont: 99, boxes: 0, scenes: {} };
+  const fail = (s) => { out.fails++; if (out.failures.length < 40) out.failures.push(s); };
+  const kit = new HudKit(ctx);
+  const font0 = HudKit.prototype.font;
+  HudKit.prototype.font = function (size, weight) { if (size < out.minFont) out.minFont = size; return font0.call(this, size, weight); };
+  kit.probe = (x, y, bw, bh) => { out.boxes++; if (x < -2 || y < -2 || x + bw > 1282 || y + bh > 722) fail(`box outside the frame: ${[x, y, bw, bh].map((v) => v.toFixed(0)).join(',')} in ${curScene}`); };
+  let curScene = '';
+  const blank = () => { for (const v of VERBS) m[v] = false; };
+  const step = (verb) => {
+    blank(); if (verb) m[verb] = true;
+    const node = w.dialog;
+    if (!node) return;
+    const scr = node.kind === 'confirm' ? lastScreen : screenOf(node);
+    if (node.kind !== 'confirm') lastScreen = scr;
+    frame.t += 1 / 60; frame.dt = 1 / 60; frame.kit = kit; frame.W = 1280; frame.H = 720; frame.dpr = 1;
+    kit.resize(1280, 720, 1);
+    scr.input(node, m, frame);
+    if (!w.dialog) return;
+    const n2 = w.dialog, s2 = n2.kind === 'confirm' ? lastScreen : screenOf(n2);
+    if (n2.kind !== 'confirm') lastScreen = s2;
+    const before = JSON.stringify(n2.data);
+    s2.draw(n2, ctx, frame);
+    if (JSON.stringify(n2.data) !== before) fail(`the screen changed ${n2.id}.data in ${curScene}`);
+    out.cases++;
+    if (n2.kind !== 'confirm' && (!frame.preview || !frame.preview.opts || !frame.preview.opts.hull)) fail(`no preview on ${n2.id} in ${curScene}`);
+  };
+  for (const name of Object.keys(SCENES)) {
+    curScene = name;
+    const s = SCENES[name];
+    try {
+      for (const k of Object.keys(c)) delete c[k];
+      Object.assign(c, JSON.parse(JSON.stringify(s.c)), { ally: s.c.ally || null, ordnance: 0, v: 2 });
+      const pl = PL[s.planet];
+      w.dialog = s.screen === 'yard' ? yardNode(pl) : s.screen === 'refit' ? refitNode(pl) : techNode(pl);
+      const n0 = acts.n;
+      step(null);
+      if (w.dialog.kind === 'tech') {
+        for (let i = 0; i < 4; i++) for (let j = 0; j < 4; j++) step('right');
+        for (let i = 0; i < 4; i++) step('down');
+        // the confirm pops with its cursor on back; back returns to the same screen
+        for (let r = 0; r < 4; r++) {
+          step('down');
+          const before = w.dialog, o = before.options.find((x) => x.key === `buy:${before.data.lines[r] && before.data.lines[r].line}`);
+          step('ok');
+          if (w.dialog.kind === 'confirm') {
+            step(null); step('ok');   // ok on the default (back) button changes nothing
+            if (w.dialog.kind !== 'tech') fail(`confirm default was not back in ${name}`);
+          }
+          if (o && o.disabled && w.dialog.kind === 'confirm') fail(`a disabled buy opened a confirm in ${name}`);
+        }
+        // buy everything that can be bought, twice round
+        for (let k = 0; k < 8; k++) { step('down'); step('ok'); if (w.dialog.kind === 'confirm') { step('right'); step('ok'); } }
+        // strip what can be stripped here
+        for (let k = 0; k < 4; k++) { step('down'); step('alt'); if (w.dialog.kind === 'confirm') { step('right'); step('ok'); } }
+        step('alt2'); step('alt2');
+      } else if (w.dialog.kind === 'refit') {
+        for (let k = 0; k < 5; k++) { step('down'); step('ok'); if (w.dialog.kind === 'confirm') { step('left'); step('ok'); } }
+        step('back');
+        if (w.dialog && w.dialog.kind !== 'yard') fail(`refit back did not reach the yard in ${name}`);
+      } else {
+        const n = w.dialog.data.sale.length + w.dialog.data.hangar.length;
+        for (let k = 0; k < n + 1; k++) { step('down'); step('ok'); if (w.dialog.kind === 'confirm') { step(null); step('right'); step('ok'); } }
+        step('alt');
+        if (w.dialog.kind !== 'refit') fail(`Y did not open the refit in ${name}`);
+        step(null); step('back');
+      }
+      if (w.dialog) step('back');
+      if (w.dialog) fail(`back did not leave the screen in ${name} (${w.dialog.id})`);
+      out.scenes[name] = { acts: acts.n - n0 };
+    } catch (e) { fail(`${name}: ${e && e.stack || e}`); }
+  }
+  if (out.minFont < 12) fail(`font under 12u: ${out.minFont}`);
+  HudKit.prototype.font = font0;
+  frame.kit = null;
+  window.__tbCheck = out;
+  console.log('techbay check', JSON.stringify({ cases: out.cases, fails: out.fails, minFont: out.minFont, boxes: out.boxes }));
+  if (out.fails) console.warn('techbay check failures:\n' + out.failures.join('\n'));
+  open(sc.screen); requestAnimationFrame(tick);
+}
+</script>
+</body>
+</html>

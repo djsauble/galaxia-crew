@@ -1,0 +1,633 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<link rel="icon" href="data:,">
+<title>Galaxia Crew · missions board and the oath</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #060818; overflow: hidden; }
+  canvas { position: fixed; inset: 0; width: 100vw; height: 100vh; display: block; }
+  #nav { position: fixed; left: 0; right: 0; bottom: 0; padding: 4px 10px 5px; display: flex; flex-wrap: wrap; gap: 2px 12px;
+    font: 600 12px system-ui, sans-serif; color: #8ea0cc; background: rgba(6,8,24,0.82); }
+  #nav a { color: #ffd34d; text-decoration: none; } #nav a.on { color: #fff; text-decoration: underline; }
+  #nav b { color: #cfe3ff; font-weight: 700; }
+</style>
+</head>
+<body>
+<canvas id="bg"></canvas>
+<canvas id="gl"></canvas>
+<canvas id="hud"></canvas>
+<div id="nav"></div>
+<script type="module">
+// Dev page for src/ui/board.js (missions board and briefing, 70 6.1) and src/ui/pledge.js (the oath, 70 6.2), staged
+// with fake dialog nodes in the exact 90 7.2 shapes. The options' act() functions walk the same flow the campaign
+// does (board -> brief -> accept; pledge1 -> hold -> pledge2 -> answer -> pledge3), so the screens can be played.
+// Real input through src/input.js (pads, WASD + mouse, arrows), the 3D preview through ShipPreview.
+//
+// URL parameters
+//   screen=board|brief|active|abandon|pledge1|pledge2|pledge3   (default board; abandon: the abandonConfirm pop-up over
+//                              the held mission, drawn with the tech bay's confirm)
+//   planet=<id>                board planet (default hopperion)        faction=<id>   pledge faction (default plush)
+//   board=free|start|wary|ally|locked|final|legend|bigger|legacy        board variant (default free)
+//   pick=<i>                   brief: which offer of the board          players=1..3   seats (default 1)
+//   devs=pad0,kb1,kb2          seat devices (default: pads in order, then kb1, kb2)
+//   fake=110                   fake pads, one digit per seat: 1 holds ok from 0.3 s on, 0 never (drives the oath hold)
+//   t=<s>                      freeze the screens' clock (portrait, typing, confetti); dt still runs (hold rings)
+//   typed=1                    brief: skip the typing                   gold=<n>   header gold
+//   nav=0                      hide this bar                             preview=0  no 3D preview
+//   check=1                    run the self-checks; results in window.__dev.check and on screen
+// window.__dev = { ready, frame, node(), acts: [{ id, key }], sfx: [], errors: [], check, preview: { calls, rect }, input }
+import * as THREE from '../vendor/three.module.min.js';
+import { ShipCache } from '../src/render/shipview.js';
+import { ShipPreview } from '../src/render/preview.js';
+import { HudKit } from '../src/render/hudkit.js';
+import { FACTIONS, FACTION_IDS, PLANETS } from '../src/sim/data.js';
+import { PLANET_INFO } from '../src/sim/campdata.js';
+import * as Board from '../src/ui/board.js';
+import * as Pledge from '../src/ui/pledge.js';
+
+const q = new URLSearchParams(location.search);
+const dev = window.__dev = { ready: false, frame: 0, acts: [], sfx: [], errors: [], check: null, preview: { calls: 0, rect: null }, input: 'none', node: () => G.node && G.node.id };
+addEventListener('error', (e) => dev.errors.push(String(e.message || e)));
+addEventListener('unhandledrejection', (e) => dev.errors.push(String(e.reason && e.reason.stack || e.reason)));
+
+const PL = Object.fromEntries(PLANETS.map((p) => [p.id, p]));
+const NP = Math.max(1, Math.min(3, +(q.get('players') || 1)));
+const FREEZE = q.has('t') ? +q.get('t') : null;
+const SHOW_PREVIEW = q.get('preview') !== '0';
+
+// ------------------------------------------------------------------ fake campaign content (30 §3, §4; 40 3.5)
+
+const opt = (key, label, extra) => ({ key, label, ...extra });
+const lead = (pid, mood = 'happy') => { const L = PLANET_INFO[pid].leader; return { faction: PL[pid].faction, name: L.name, v: L.v, mood }; };
+function node(id, kind, pid, text, options, o = {}) {
+  const back = o.back != null ? options.findIndex((x) => x.key === o.back) : -1;
+  return { id, kind, planet: pid, title: o.title ?? `${PL[pid].name}  ·  ${PLANET_INFO[pid].roleName}`, speaker: o.speaker ?? lead(pid, o.mood),
+    text, options, back: back >= 0 ? back : null, data: o.data ?? {}, big: !!o.big, incoming: false };
+}
+let uid = 100;
+const plan = (...rows) => rows.map(([obj, text, pills = []]) => ({ obj, text, pills }));
+const union = (P) => [...new Set(P.flatMap((r) => r.pills))];
+function offer(o) {
+  const p = o.plan || [];
+  return { uid: uid++, seed: 1234, pool: o.tag === 'odd' ? 'common' : o.tag === 'signature' ? 'planet' : o.tag, heat: 1, shine: ['helm'], main: p[0] ? p[0].obj : 'goto',
+    vars: {}, bonusGold: 0, bonusText: null, pills: union(p), story: 0, legend: false, locked: false, lockText: null, ...o, plan: p };
+}
+const HELLO = { men: 'Assignment form 12-B:', plush: 'Pretty please with sprinkles:', fantasy: 'A quest, brave ones!', pirates: 'Got a job for ye.' };
+
+const OFFERS = {
+  hopperion: () => [
+    offer({ tpl: 'hop_egghunt', title: 'The Great Egg Hunt', tag: 'signature', level: 2, heat: 1, shine: ['helm', 'eng'], giver: 'plush', giverPlanet: 'hopperion', target: 'pirates', gold: 78, bonusGold: 30,
+      brief: 'EGG HUNT! We hid nine sparkly eggs in orbit around Hopperion. Then we forgot where. Find six and bring the basket home! Three are extra sneaky: more RADAR makes them twinkle.',
+      plan: plan(['collect', 'Find the eggs', ['AMBUSH LIKELY']], ['deliver', 'Hail Hopperion with the basket']), bonusText: 'Find all nine eggs' }),
+    offer({ tpl: 'plush_parade', title: 'The Parade Must Go On', tag: 'faction', level: 3, heat: 2, shine: ['helm', 'weapons'], giver: 'plush', giverPlanet: 'hopperion', target: 'men', gold: 119, bonusGold: 42,
+      brief: 'It is the Fluffiest Parade of the Year! Three floats, one glitter cloud, and zero party poopers. That last part is your job. Get at least two floats to the grandstand. They wander. They are floats.',
+      plan: plan(['escort', 'Guard the parade floats', ['AMBUSH LIKELY']]), bonusText: 'All three floats reach the grandstand' }),
+    offer({ tpl: 'c_convoy', title: 'Convoy Duty', tag: 'odd', level: 3, heat: 2, shine: ['weapons', 'eng'], giver: 'plush', giverPlanet: 'hopperion', target: 'pirates', gold: 119, bonusGold: 42,
+      brief: `${HELLO.plush} Convoy Biscuit is hauling jelly beans to the jump point. They are slow, nervous, and delicious to raiders. Stay close and get at least one freighter there in one piece.`,
+      plan: plan(['escort', 'Walk the convoy to the jump point', ['AMBUSH LIKELY']]), bonusText: 'Both freighters make the jump' }),
+  ],
+  bambu: () => [
+    offer({ tpl: 'bambu_pillow', title: 'The Great Pillow Fight', tag: 'signature', level: 3, heat: 2, shine: ['weapons', 'eng'], giver: 'plush', giverPlanet: 'bambu', target: 'none', gold: 105, bonusGold: 35,
+      brief: 'PILLOW FIGHT! Bambu\'s finest pillow pilots challenge you. Rules: no biting, no crying, nobody gets really hurt. Last 50 seconds in the ring, then tickle the champion\'s WEAPONS until they give up.',
+      plan: plan(['survive', 'Pillow fight! Stay in the ring', ['REINFORCEMENTS', 'TIMER 0:50']], ['disable', 'Tickle the champion\'s WEAPONS']), bonusText: 'Bonk out every pillow pilot' }),
+    offer({ tpl: 'plush_surprise', title: 'Surprise Party', tag: 'faction', level: 4, heat: 2, shine: ['eng', 'helm'], giver: 'plush', giverPlanet: 'bambu', target: 'fantasy', gold: 152, bonusGold: 56,
+      brief: 'SURPRISE PARTY! The Fantasy outpost near Grizzelda does not know it is having one. Sneak in quietly, drop off the glitter cake, and zoom away before it goes POOF. Run quiet (2 pips or fewer in GUNS + ENGINES) and no shooting. Shhh.',
+      plan: plan(['stealth', 'Sneak up to the outpost door'], ['deliver', 'Hold still: lighting the candles'], ['evade', 'Zoom away before the POOF!', ['REINFORCEMENTS']]), bonusText: 'Not spotted before the POOF' }),
+    offer({ tpl: 'c_distress', title: 'Mayday!', tag: 'odd', level: 3, heat: 2, shine: ['weapons', 'eng'], giver: 'plush', giverPlanet: 'bambu', target: 'pirates', gold: 112, bonusGold: 42,
+      brief: `${HELLO.plush} One of our freighters is stuck near Bambu with a broken engine and raiders circling. Keep it safe while the crew fixes things, then walk it to the jump point.`,
+      plan: plan(['defend', 'Guard the stuck freighter', ['REINFORCEMENTS']], ['escort', 'Walk it to the jump point', ['AMBUSH LIKELY']]), bonusText: 'Keep the freighter above half hull' }),
+  ],
+  whiskeron: () => [
+    offer({ tpl: 'men_survey', title: 'Sunny Side Up', tag: 'signature', level: 4, heat: 2, shine: ['eng', 'helm'], giver: 'men', giverPlanet: 'whiskeron', target: 'plush', gold: 128, bonusGold: 48,
+      brief: 'The Whiskeron Solar Observatory requires three readings of the sun. Park in each buoy ring with RADAR at 2 or more. Caution: the sun sneezes. When it does, point your strong shield at it. Do not stare at the sun. It is staring at you.',
+      plan: plan(['scan', 'Scan the sun buoys', ['TIMER 0:30']]), bonusText: 'No hull damage from sun sneezes' }),
+    offer({ tpl: 'men_inspect', title: 'Routine Inspection', tag: 'faction', level: 4, heat: 2, shine: ['weapons', 'helm'], giver: 'men', giverPlanet: 'whiskeron', target: 'pirates', gold: 136, bonusGold: 48,
+      brief: 'Three freighters are on the trade lane near Whiskeron. Regulations require a scan of each: fly close with RADAR at 2 or more. If one turns out to be a smuggler, stop it. "Stop" means ENGINE. It does not mean explode.',
+      plan: plan(['scan', 'Scan the freighters'], ['disable', 'Stop the smuggler: ENGINE only']), bonusText: 'Board it with 60% hull or more' }),
+    offer({ tpl: 'c_bounty', title: 'Wanted: Baron von Crumbs', tag: 'odd', level: 4, heat: 3, shine: ['weapons', 'helm'], giver: 'men', giverPlanet: 'whiskeron', target: 'pirates', gold: 144, bonusGold: 48,
+      brief: `${HELLO.men} The pirate Baron von Crumbs has been stealing desserts across the galaxia. Hunt them down near Scallywag Rock. Fair warning: when it goes badly, the Baron runs. Knock out the ENGINE and they cannot.`,
+      plan: plan(['destroy', 'Defeat Baron von Crumbs', ['AMBUSH LIKELY']]), bonusText: 'Knock out the captain\'s ENGINE' }),
+  ],
+  vulpina: () => [
+    offer({ tpl: 'vul_trials', title: 'The Fox Trot', tag: 'signature', level: 2, heat: 1, shine: ['helm', 'weapons', 'eng'], giver: 'men', giverPlanet: 'vulpina', target: 'none', gold: 84, bonusGold: 30,
+      brief: 'Welcome to the Vulpina Proving Grounds. Today\'s test has three parts: flying, shooting, and not falling apart. Please sign the waiver. Then sign the waiver for the waiver.',
+      plan: plan(['goto', 'Fly the slalom'], ['destroy', 'Pop the target drones'], ['survive', 'Stay in the test zone', ['TIMER 0:40']]), bonusText: 'Certified in under 150 seconds' }),
+    offer({ tpl: 'men_quiet', title: 'Quiet, Please', tag: 'faction', level: 3, heat: 2, shine: ['eng', 'helm'], giver: 'men', giverPlanet: 'vulpina', target: 'fantasy', gold: 133, bonusGold: 49,
+      brief: 'The Fantasy have built an outpost near Quillhaven and we would like to know what it is saying. Sneak in, listen, sneak out. Run quiet: 2 pips or fewer in GUNS + ENGINES, and no shooting. RADAR and SHIELDS are silent.',
+      plan: plan(['stealth', 'Sneak up to the outpost'], ['scan', 'Listen in: hold still, RADAR up'], ['evade', 'They heard us. RUN!', ['REINFORCEMENTS']]), bonusText: 'Not spotted until the getaway' }),
+    offer({ tpl: 'c_delivery', title: 'Special Delivery', tag: 'odd', level: 3, heat: 1, shine: ['helm'], giver: 'men', giverPlanet: 'vulpina', target: 'pirates', gold: 77, bonusGold: 28,
+      brief: `${HELLO.men} Carry rubber ducks to Hopperion and hail the planet when you arrive. It is too wobbly for warp, so you will have to fly it by hand. Somebody has been sniffing around the cargo lanes.`,
+      plan: plan(['deliver', 'Deliver to Hopperion and hail', ['AMBUSH LIKELY']]), bonusText: 'Express delivery: under 95 seconds' }),
+  ],
+  grizzelda: () => [
+    offer({ tpl: 'griz_honey', title: 'The Honey Run', tag: 'signature', level: 2, heat: 1, shine: ['helm', 'eng'], giver: 'fantasy', giverPlanet: 'grizzelda', target: 'none', gold: 84, bonusGold: 30,
+      brief: 'The Great Feast of Grizzelda needs honey. The honey is in the asteroid belt. The honey is guarded by SPACE BEES. We felt you should know that. Bring back at least four barrels. Honey is sloshy: no warp.',
+      plan: plan(['collect', 'Grab honey barrels'], ['evade', 'Outrun the space bees!'], ['deliver', 'Hail Grizzelda with the honey']), bonusText: 'Bring back all six barrels' }),
+    offer({ tpl: 'fan_duel', title: 'A Matter of Honour', tag: 'faction', level: 3, heat: 2, shine: ['weapons', 'helm'], giver: 'fantasy', giverPlanet: 'grizzelda', target: 'plush', gold: 112, bonusGold: 42,
+      brief: 'Captain Squish of the Plushies called our captain a "space potato". Honour demands a duel! Fly to the duelling ring and stop to salute. Fight only the champion: the two seconds are just there to gasp.',
+      plan: plan(['goto', 'Stop in the ring to salute'], ['destroy', 'Duel the champion until they yield']), bonusText: 'Never hit the seconds' }),
+    offer({ tpl: 'c_siege', title: 'Knock Knock', tag: 'odd', level: 5, heat: 3, shine: ['weapons', 'helm'], giver: 'fantasy', giverPlanet: 'grizzelda', target: 'men', gold: 171, bonusGold: 54,
+      brief: `${HELLO.fantasy} The Men have parked a fort near Whiskeron and it is hogging the lane. Its shield comes from the generators around it: pop those first, then knock the fort down. Its guns cannot chase you, so pick your distance. Knock knock.`,
+      plan: plan(['destroy', 'Smash the shield generators', ['REINFORCEMENTS']], ['destroy', 'Destroy the outpost']), bonusText: 'Never drop below half hull' }),
+  ],
+  quillhaven: () => [
+    offer({ tpl: 'quill_lamp', title: 'Keep the Lamp Lit', tag: 'signature', level: 3, heat: 2, shine: ['eng', 'weapons'], giver: 'fantasy', giverPlanet: 'quillhaven', target: 'pirates', gold: 119, bonusGold: 42,
+      brief: 'Quillhaven sits at the very edge of the dark, and tonight the lighthouse lamp is flickering. Park beside it and feed it SHIELD power, then keep the lighthouse standing until dawn. Whooo will guard the lamp? You.',
+      plan: plan(['scan', 'Charge the lamp: SHIELDS 3+'], ['defend', 'Guard the lighthouse', ['REINFORCEMENTS']]), bonusText: 'Keep the lighthouse above 60% hull' }),
+    offer({ tpl: 'fan_rescue', title: 'No One Left Behind', tag: 'faction', level: 4, heat: 2, shine: ['weapons', 'helm'], giver: 'fantasy', giverPlanet: 'quillhaven', target: 'men', gold: 152, bonusGold: 56,
+      brief: 'The Men have locked some of our friends on a prison barge near Vulpina: two elves, a dwarf, and an orc who was only asking for directions. Stop the barge (ENGINE, and gently!), pull alongside, and see the lifeboat safely away.',
+      plan: plan(['disable', 'Stop the barge: ENGINE only'], ['escort', 'See the lifeboat to the jump point', ['AMBUSH LIKELY']]), bonusText: 'Board the barge at half hull or more' }),
+    offer({ tpl: 'c_battle', title: 'Hold the Line', tag: 'odd', level: 4, heat: 3, shine: ['helm', 'weapons', 'eng'], giver: 'fantasy', giverPlanet: 'quillhaven', target: 'plush', gold: 152, bonusGold: 48,
+      brief: `${HELLO.fantasy} A Plushies attack fleet is closing on Quillhaven. Join the Fantasy defenders and send every enemy ship packing. Watch for the big escort with the glowing nose: all shield in front, all soft behind.`,
+      plan: plan(['destroy', 'Destroy the Plushies fleet', ['REINFORCEMENTS']]), bonusText: 'At least one defender still flying' }),
+  ],
+  scallywag: () => [
+    offer({ tpl: 'scal_beltrun', title: 'The Belt Run', tag: 'signature', level: 2, heat: 1, shine: ['helm'], giver: 'pirates', giverPlanet: 'scallywag', target: 'men', gold: 84, bonusGold: 30,
+      brief: 'Every proper pirate flies the Belt Run. Ten rings through the rocks and round the powder kegs, as fast as you dare. Beat two minutes or Grandma Marmalade will laugh at you. She does it backwards.',
+      plan: plan(['goto', 'Fly the Belt Run', ['TIMER 2:00']], ['evade', 'Lose them at the harbour']), bonusText: 'Finish the run in under a minute' }),
+    offer({ tpl: 'pir_heist', title: 'Stick \'Em Up', tag: 'faction', level: 3, heat: 2, shine: ['weapons', 'helm'], giver: 'pirates', giverPlanet: 'scallywag', target: 'plush', gold: 126, bonusGold: 49,
+      brief: 'Gimme gold. Specifically: THEIR gold. A Plushies treasure hauler is passing Bambu. Knock out its ENGINE, park alongside while the lads shovel, then grab the loot and scarper before the law turns up. Pop the hauler and most of the gold burns.',
+      plan: plan(['disable', 'Stop the hauler: ENGINE only'], ['collect', 'Grab the gold'], ['evade', 'Scarper! Lose the law', ['REINFORCEMENTS']]), bonusText: 'Grab all seven gold pods' }),
+    offer({ tpl: 'pir_smuggle', title: 'Nothing to Declare', tag: 'faction', level: 3, heat: 2, shine: ['eng', 'helm'], giver: 'pirates', giverPlanet: 'scallywag', target: 'fantasy', gold: 133, bonusGold: 49,
+      brief: 'Take these barrels to Grizzelda. If anybody asks, they are full of soup. There is a customs line outside the planet: slip through it quiet-like. 2 pips or fewer in GUNS + ENGINES, and no shooting. Soup is sloshy: no warp.',
+      plan: plan(['stealth', 'Slip through the customs line'], ['deliver', 'Hail Grizzelda to sell the soup']), bonusText: 'Customs never spots you' }),
+  ],
+};
+// story chapters (30 §4), one ready chapter and one final per ally; the enemy is the first rival
+const ENEMY = { men: 'plush', plush: 'men', fantasy: 'men', pirates: 'fantasy' };
+const STORY = {
+  men: [{ tpl: 'st_men_2', title: 'Step Two: Charge the Lens', brief: 'Step Two: the Destiny Lens needs charging, and the only socket big enough is right next to the Plushies flagship. Escort the lens barge in, keep it charging, and do not let them hug it. Science waits for no one.',
+    plan: plan(['escort', 'Walk the lens barge to the socket', ['AMBUSH LIKELY']], ['scan', 'Charge the lens: SHIELDS 3+', ['TIMER 1:00']], ['evade', 'Get the barge out!', ['REINFORCEMENTS']]), shine: ['eng', 'weapons'], bonusText: 'The barge never drops below half hull' },
+  { tpl: 'st_men_3', title: 'Step Three: Destiny', brief: 'This is it. The Plushies flagship is at Bambu and the lens is charged. Knock down its shields when the lens fires, then finish it while the shields are down. Destiny is on a schedule.',
+    plan: plan(['destroy', 'Break the flagship\'s escort', ['REINFORCEMENTS']], ['destroy', 'Destroy the flagship', ['TIMER 0:20']]), shine: ['weapons', 'helm', 'eng'] }],
+  plush: [{ tpl: 'st_plush_2', title: 'Wrap It Up', brief: 'Step two: every good present needs a bow! The Men flagship is napping at its dock near Vulpina. Shoo its guards away, then fly two laps around it through the ribbon rings to tie the bow. It will wake up grumpy, so then you zoom. Do NOT shoot the flagship.',
+    plan: plan(['destroy', 'Shoo the guards off the flagship'], ['goto', 'Tie the bow', ['REINFORCEMENTS']], ['evade', 'It is awake and grumpy. ZOOM!', ['REINFORCEMENTS']]), shine: ['helm'], bonusText: 'Tie the bow in 50 seconds' },
+  { tpl: 'st_plush_3', title: 'The Biggest Hug', brief: 'This is it: the BIGGEST HUG. The Men flagship is at Vulpina, wearing our bow and looking cross. Wear it down until it goes wobbly, knock out its ENGINE so it cannot run away, then hold it close while Big Hug does the rest. Nobody can resist.',
+    plan: plan(['destroy', 'Wear the flagship down until it wobbles'], ['disable', 'ENGINE out, then hold it close', ['REINFORCEMENTS']]), shine: ['helm', 'weapons'] }],
+  fantasy: [{ tpl: 'st_fan_2', title: 'Storm the Keep', brief: 'The Men have locked Grukk the Polite in a floating keep near Whiskeron. He has asked them nicely to let him out. Three times. Smash the three shield generators, crack the keep\'s REACTOR to pop the lock, scoop up his escape pod, and ride for home.',
+    plan: plan(['destroy', 'Smash the shield generators'], ['disable', 'Crack the keep\'s REACTOR'], ['collect', 'Scoop up Grukk\'s escape pod'], ['evade', 'Ride for home!', ['REINFORCEMENTS']]), shine: ['weapons', 'helm'], bonusText: 'Never drop below half hull' },
+  { tpl: 'st_fan_3', title: 'The Last Charge', brief: 'The horns are sounding. The Men flagship waits at Vulpina with every ship they have. Ride in with the elves, the dwarves and the orcs, break the line, and bring that flagship down. For the snack table!',
+    plan: plan(['destroy', 'Break their battle line', ['REINFORCEMENTS']], ['destroy', 'Bring down the flagship']), shine: ['helm', 'weapons', 'eng'] }],
+  pirates: [{ tpl: 'st_pir_2', title: 'The Key to the Vault', brief: 'The Fantasy vault opens with one key, and their quartermaster wears it round his neck. He is touring the belt in a slow barge. Stop the barge, pinch the key, and leave before anyone counts their fingers.',
+    plan: plan(['disable', 'Stop the barge: ENGINE only'], ['collect', 'Pinch the key'], ['evade', 'Scarper!', ['REINFORCEMENTS']]), shine: ['weapons', 'helm'], bonusText: 'Pinch it without a scratch on the barge' },
+  { tpl: 'st_pir_3', title: 'The Biggest Score', brief: 'This is the big one. The Fantasy flagship is at Grizzelda with the whole treasury in its belly. Crack it open, grab the gold, and get out before the rest of their fleet arrives. The lads will be along to help. Eventually. Gimme gold.',
+    plan: plan(['destroy', 'Crack open the Fantasy flagship', ['REINFORCEMENTS']], ['collect', 'Grab the treasure'], ['goto', 'Getaway! Reach the marker', ['TIMER 1:30']]), shine: ['weapons', 'helm', 'eng'] }],
+};
+function storyOffer(f, ch, pid) {
+  const s = STORY[f][ch === 3 ? 1 : 0];
+  return offer({ ...s, tag: ch === 3 ? 'final' : 'story', story: ch, pool: 'story', level: ch === 3 ? 6 : 5, heat: 3, giver: f, giverPlanet: pid, target: ENEMY[f], gold: ch === 3 ? 400 : 180, bonusGold: s.bonusText ? 60 : 0 });
+}
+
+// The board node (40 5.4 texts) for a planet and a variant.
+function boardNode(pid, variant) {
+  const f = PL[pid].faction, F = FACTIONS[f];
+  let offers = (OFFERS[pid] || OFFERS.hopperion)();
+  const rules = { story: null, storyNeed: 0, legend: false };
+  let text = `Here is what needs doing. (Earn our trust and we will offer you the oath: reputation 34/50, missions 2/4.)`;
+  let progress = { rep: 34, repNeed: 50, missions: 2, missionsNeed: 4 }, bigger = null;
+  if (variant === 'start') {
+    offers = [offers[0], offer({ tpl: 'c_delivery', title: 'Special Delivery', tag: 'odd', level: 1, heat: 1, shine: ['helm'], giver: f, giverPlanet: pid, target: 'pirates', gold: 55, bonusGold: 20,
+      brief: `${HELLO[f]} Carry space marshmallows to ${pid === 'whiskeron' ? 'Hopperion' : 'Whiskeron'} and hail the planet when you arrive. It is too wobbly for warp, so you will have to fly it by hand. Somebody has been sniffing around the cargo lanes.`,
+      plan: plan(['deliver', `Deliver to ${pid === 'whiskeron' ? 'Hopperion' : 'Whiskeron'} and hail`, ['AMBUSH LIKELY']]), bonusText: 'Express delivery: under 90 seconds' }), offers[2]];
+    text = 'Here is what needs doing. (Earn our trust and we will offer you the oath: reputation 10/50, missions 0/4.)';
+    progress = { rep: 10, repNeed: 50, missions: 0, missionsNeed: 4 };
+  } else if (variant === 'wary') {
+    offers = [offers[2], offer({ ...OFFERS.vulpina()[2], uid: uid++, giver: f, giverPlanet: pid })];
+    text = 'We have a couple of odd jobs. Do not touch anything.';
+  } else if (variant === 'ally') { offers.unshift(storyOffer(f, 2, pid)); rules.story = 'ready'; text = 'Here is what needs doing. The starred one matters most.'; progress = null; }
+  else if (variant === 'locked') {
+    offers.unshift(offer({ tag: 'story', story: 2, title: 'Chapter 2', locked: true, lockText: 'Chapter 2: finish 1 more mission(s) first.', giver: f, giverPlanet: pid, plan: [] }));
+    rules.story = 'locked'; rules.storyNeed = 1; text = 'Here is what needs doing. 1 more job(s) and the next story mission will be ready.'; progress = null;
+  } else if (variant === 'final') { offers.unshift(storyOffer(f, 3, pid)); rules.story = 'ready'; text = 'Here is what needs doing. The starred one matters most.'; progress = null; }
+  else if (variant === 'legend') {
+    const o = offers[1];
+    offers.push(offer({ ...o, uid: uid++, tag: 'legend', legend: true, level: 8, title: `LEGEND: ${o.title}`, gold: Math.round(o.gold * 1.5 * 2.4), bonusGold: Math.round(o.bonusGold * 1.5 * 2.4) }));
+    rules.legend = true; text = 'The war is over. These jobs are just for fun. And gold.'; progress = null;
+  } else if (variant === 'bigger') {
+    bigger = { cap: 5, need: 'frigate' };
+    text += '\nBigger trouble needs a bigger ship. A frigate opens level 6 jobs (and level 6 pay).';
+  } else if (variant === 'legacy') {
+    offers = offers.map((o) => ({ id: o.uid, type: 'raid', giver: o.giver, giverPlanet: pid, target: o.target, level: o.level, gold: o.gold, bonusGold: 0, story: 0, locked: false, title: o.title, brief: o.brief, goal: o.plan[0] ? o.plan[0].text : '' }));
+  }
+  const opts = offers.map((o, i) => opt(`offer:${i}`, (o.story ? '★ ' : '') + o.title, {
+    sub: `${o.gold} gold` + (o.bonusGold ? ` +${o.bonusGold} bonus` : ''), tone: o.story ? 'star' : undefined,
+    disabled: o.locked || undefined, why: o.locked ? 'Finish 1 more mission(s) first' : undefined,
+    act: () => go(briefNode(pid, variant, o), `offer:${i}`),
+  }));
+  opts.push(opt('back', 'Back', { act: () => hub('back') }));
+  return node('board', 'board', pid, text, opts, { back: 'back', data: { rules, offers: JSON.parse(JSON.stringify(offers)), active: null, progress, bigger } });
+}
+function briefNode(pid, variant, o) {
+  const opts = [
+    opt('accept', 'Accept mission', { sub: `${o.gold} gold`, act: () => { toast(`New mission: ${(o.plan && o.plan[0] && o.plan[0].text) || o.goal || o.title}`); go(boardNode(pid, variant), 'accept'); } }),
+    opt('back', 'Not right now', { act: () => go(boardNode(pid, variant), 'back') }),
+  ];
+  return node('brief', 'brief', pid, o.brief, opts, { back: 'back', mood: 'neutral', data: { offer: JSON.parse(JSON.stringify(o)) } });
+}
+// The held mission as dialogs.js boardNode builds it (40 5.4): stage is 1-based (missionHint's), goal is that stage's
+// objective; plan, bonusText and shine live on the instance (w.c.mission, 90 3.7), which LIVE stands in for.
+let LIVE = null;
+// the held mission of the staged board: the planet's first offer with more than one stage
+const heldOffer = (pid) => { const L = OFFERS[pid] ? OFFERS[pid]() : OFFERS.hopperion(); return L.find((x) => x.plan.length > 1) || L[1]; };
+function activeNode(pid, stage = 2) {
+  const o = heldOffer(pid), at = Math.min(stage, o.plan.length) - 1;
+  const active = { uid: o.uid, tpl: o.tpl, title: o.title, giver: o.giver, giverPlanet: o.giverPlanet, target: o.target, gold: o.gold, bonusGold: o.bonusGold, bonus: 'open', level: o.level, story: 0,
+    stage: at + 1, stages: o.plan.length, goal: o.plan[at].text };
+  LIVE = { uid: o.uid, plan: o.plan, bonusText: o.bonusText || null, shine: o.shine || null };
+  const opts = [
+    opt('back', 'Back', { act: () => hub('back') }),
+    opt('abandon', 'Abandon this mission', { sub: 'no reward, and they will trust you a little less', act: () => go(abandonNode(pid), 'abandon') }),
+  ];
+  return node('board', 'board', pid, `You are already on a mission: "${o.title}". Next: ${active.goal}.`, opts, { back: 'back', data: { rules: { story: null, storyNeed: 0, legend: false }, offers: [], active, progress: null, bigger: null } });
+}
+// abandonConfirm (kind 'confirm', 40 5.4): drawn by board.js over the held-mission board with the tech bay's pop-up.
+function abandonNode(pid) {
+  const o = heldOffer(pid);
+  const opts = [
+    opt('no', 'Keep going', { act: () => go(activeNode(pid), 'no') }),
+    opt('yes', 'Abandon it', { act: () => { toast('Mission abandoned. They will trust you a little less.'); go(boardNode(pid, 'free'), 'yes'); } }),
+  ];
+  return node('abandonConfirm', 'confirm', pid, `Abandon "${o.title}"? No reward, and ${FACTIONS[o.giver] ? FACTIONS[o.giver].name : 'they'} will trust you a little less.`, opts,
+    { back: 'no', mood: 'neutral', title: o.title, data: { uid: o.uid, tpl: o.tpl, title: o.title } });
+}
+
+// The oath copy (40 3.5) and a typical crew for each faction (an adventurer crew: everyone NEUTRAL, pirates HOSTILE).
+const OATH = {
+  men: { pid: 'whiskeron', speech: 'Crew. We have reviewed your file. It is forty pages long and mostly positive. The Men invite you to swear the Oath of Destiny and fly as one of us.',
+    get: 'You get: the DESTINY CORE (+1 reactor power pip, for good), Mk III Men tech, the flagship Destiny, our colours on your hull, and a home port with free repairs.',
+    swear: 'We are ready to swear', oath: 'Raise your right hand. No. Your OTHER right hand. Repeat after me: "I solemnly swear to..."',
+    answers: [['...fulfil our destiny, on time and under budget.', 'Textbook. Welcome aboard.'], ['...fill in every form. Even Form 88-Q.', 'You read the forms? Nobody reads the forms. I am moved.'], ['...rule the galaxia, but tidily.', 'Tidily! Yes! They understand!']],
+    title: 'ALLIED WITH THE MEN!', ok: 'For destiny!', perk: { id: 'destiny', name: 'Destiny Core', text: 'DESTINY CORE: +1 reactor power pip, for good.' }, line: 'DESTINY CORE installed: +1 power pip.',
+    flag: { id: 'men3', name: 'Destiny' }, mk3: ['Disintegration Ray', 'Singularity Torpedo', 'Aegis Lattice', 'Blink Drive'],
+    preview: { hull: 'men2', tech: { gun: { id: 'disint', mk: 2 }, heavy: null, defense: { id: 'aegis', mk: 1 }, drive: null }, livery: 'adv' },
+    conseq: [{ faction: 'plush', from: 'NEUTRAL', to: 'WARY' }, { faction: 'fantasy', from: 'NEUTRAL', to: 'WARY' }] },
+  plush: { pid: 'hopperion', speech: 'Okay okay okay. We had a meeting. A CUDDLE meeting. And everybody agrees: you should be a Plushie! An honorary one. With a certificate!',
+    get: 'You get: EMERGENCY STUFFING (once per trip, a blow that would pop your ship just... does not), Mk III Plushie tech, the flagship Big Hug, our colours on your hull, and a home port with free repairs and snacks.',
+    swear: 'We want the certificate', oath: 'Put your paw on this very soft pillow and repeat after me: "I pinky-promise to..."',
+    answers: [['...hug first and ask questions later.', 'PERFECT. That is the whole plan, actually.'], ['...never pop a bubble on purpose. Unless it is funny.', 'It is ALWAYS funny. You pass!'], ['...be cute. Menacingly cute.', 'Ooooh. Menacing. We like you.']],
+    title: 'ALLIED WITH THE PLUSHIES!', ok: 'Group hug!', perk: { id: 'stuffing', name: 'Emergency Stuffing', text: 'EMERGENCY STUFFING: once per trip, a blow that would destroy your ship leaves you at 30% hull instead.' }, line: 'EMERGENCY STUFFING packed: one free "nope" per trip.',
+    flag: { id: 'plush3', name: 'Big Hug' }, mk3: ['Bubble Blaster', 'Cuddle Swarm', 'Nano-Stitch', 'Springy Thrusters'],
+    preview: { hull: 'tricannon', tech: { gun: { id: 'bubble', mk: 2 }, heavy: { id: 'swarm', mk: 1 }, defense: null, drive: { id: 'springy', mk: 1 } }, livery: 'adv' },
+    conseq: [{ faction: 'men', from: 'NEUTRAL', to: 'WARY' }, { faction: 'fantasy', from: 'NEUTRAL', to: 'WARY' }] },
+  fantasy: { pid: 'grizzelda', speech: 'The Coalition has voted. The elves voted yes in a poem. The dwarves voted yes with a hammer. The orcs voted yes very loudly. We ask you to swear the Oath of the Free Folk.',
+    get: 'You get: a FELLOWSHIP WINGMAN (a brave knight who flies beside you everywhere), Mk III Fantasy tech, the flagship Mountain King, our colours on your hull, and a home port with free repairs.',
+    swear: 'We will swear it', oath: 'Place your hand upon this ancient and slightly sticky tome and repeat after me: "By star and stone, I swear to..."',
+    answers: [['...defend the free, the small and the snack table.', 'The snack table! A true hero\'s priority.'], ['...beat up the power hungry. Politely at first.', 'Politely AT FIRST. The orcs are taking notes.'], ['...sit through the whole nine-hour song.', 'Nobody has ever sworn that. The elves are weeping with joy.']],
+    title: 'ALLIED WITH THE FANTASY!', ok: 'To the feast!', perk: { id: 'wingman', name: 'Fellowship Wingman', text: 'FELLOWSHIP WINGMAN: a brave Fantasy fighter flies beside you everywhere.' }, line: 'Sir Bramblewick, your wingman, is waiting in orbit.',
+    flag: { id: 'fantasy3', name: 'Mountain King' }, mk3: ['Stormcaller', 'Dragonfire', 'Dwarven Plate', 'Ram Prow'],
+    preview: { hull: 'fantasy2', tech: { gun: { id: 'storm', mk: 2 }, heavy: null, defense: { id: 'plate', mk: 2 }, drive: { id: 'ram', mk: 1 } }, livery: 'adv' },
+    conseq: [{ faction: 'men', from: 'NEUTRAL', to: 'WARY' }, { faction: 'plush', from: 'FRIENDLY', to: 'NEUTRAL' }] },
+  pirates: { pid: 'scallywag', speech: 'Right. Ye have robbed with us, run with us, and only overcharged us twice. Time to make it proper. Swear the Pirate\'s Oath and ye are crew of the Rock for life.',
+    get: 'Ye get: PLUNDER (double gold from every ship ye sink), Mk III pirate tech, the flagship Kraken, our colours on yer hull, and a home port with free repairs.',
+    swear: 'Aye, we will swear', oath: 'Hand on this treasure map. No peeking. Repeat after me: "I swear on me own gold to..."',
+    answers: [['...share the loot fair and square. Squarish.', 'Squarish! Most honest thing ever said on this Rock.'], ['...never leave a crewmate behind. Or a coin.', 'ESPECIALLY not a coin. Welcome aboard!'], ['...say "Gimme gold" and mean it.', 'Arr. Brings a tear to me eye. The one without the patch.']],
+    title: 'ALLIED WITH THE PIRATES!', ok: 'Gimme gold!', perk: { id: 'plunder', name: 'Plunder', text: 'PLUNDER: double gold from every ship you defeat.' }, line: 'PLUNDER: double gold from every ship you defeat.',
+    flag: { id: 'pirates3', name: 'Kraken' }, mk3: ['Scrap Cannon', 'Powder Kegs', 'Smoke & Mirrors', 'Getaway Boosters'],
+    preview: { hull: 'pirates2', tech: { gun: { id: 'scrap', mk: 2 }, heavy: { id: 'kegs', mk: 1 }, defense: { id: 'smoke', mk: 1 }, drive: { id: 'boosters', mk: 2 } }, livery: 'adv' },
+    conseq: [{ faction: 'men', from: 'WARY', to: 'HOSTILE' }, { faction: 'plush', from: 'NEUTRAL', to: 'WARY' }, { faction: 'fantasy', from: 'WARY', to: 'HOSTILE' }] },
+};
+function pledgeNode(f, step, reply = null) {
+  const P = OATH[f], F = FACTIONS[f], pid = P.pid;
+  const data = { step, faction: f, speech: step === 1 ? P.speech : null, perk: P.perk, flagship: P.flag, mk3: P.mk3, homePort: pid, labPlanet: F.lab, yardPlanet: F.yard, consequences: P.conseq,
+    preview: step === 3 ? { ...P.preview, livery: f } : { ...P.preview, wipeTo: f } };
+  if (step === 1) {
+    const lines = P.conseq.map((x) => `${FACTIONS[x.faction].name}: ${x.from} will become ${x.to}.`);
+    lines.push('Everyone else: reputation is harder to earn from now on. This oath is forever.');
+    const opts = [opt('swear', P.swear, { allHands: true, tone: 'star', act: () => go(pledgeNode(f, 2), 'swear') }),
+      opt('later', 'Not yet', { act: () => hub('later', () => pledgeNode(f, 1)) })];
+    return node('pledge1', 'pledge', pid, `${P.speech}\n\n${P.get}\n\n${lines.join('\n')}`, opts, { back: 'later', data });
+  }
+  if (step === 2) {
+    const opts = ['a', 'b', 'c'].map((k, i) => opt(k, P.answers[i][0], { act: () => go(pledgeNode(f, 3, P.answers[i][1]), k) }));
+    opts.push(opt('back', 'Actually, hang on', { act: () => hub('back', () => pledgeNode(f, 1)) }));
+    return node('pledge2', 'pledge', pid, P.oath, opts, { back: 'back', data });
+  }
+  const text = [`"${reply || P.answers[0][1]}"`, '', P.line, `Your ship now flies ${F.short} colours.`, `Home port: ${PL[pid].name}. Repairs here are free.`,
+    `Mk III ${F.short} tech is unlocked at ${PL[F.lab].name}. The flagship ${P.flag.name} is for sale at ${PL[F.yard].name}.`, 'A story mission is waiting on the board.',
+    ...P.conseq.map((x) => `${FACTIONS[x.faction].name}: now ${x.to}.`)].join('\n');
+  const opts = [opt('ok', P.ok, { act: () => hub('ok', () => pledgeNode(f, 1), `You are now ALLIES of ${F.name}. Check the mission board for your first story mission!`) })];
+  return node('pledge3', 'pledge', pid, text, opts, { back: 'ok', big: true, title: P.title, data });
+}
+
+// ------------------------------------------------------------------ the staged flow
+
+const SCREEN = q.get('screen') || 'board', VAR = q.get('board') || 'free';
+const PID = PL[q.get('planet')] ? q.get('planet') : 'hopperion';
+const FAC = FACTIONS[q.get('faction')] ? q.get('faction') : 'plush';
+const G = { node: null, toast: null, toastT: 0, again: null };
+function start() {
+  uid = 100;
+  if (SCREEN === 'brief') { const b = boardNode(PID, VAR), i = Math.max(0, Math.min(b.data.offers.length - 1, +(q.get('pick') || 0))); return briefNode(PID, VAR, b.data.offers[i]); }
+  if (SCREEN === 'active') return activeNode(PID);
+  if (SCREEN === 'abandon') { G.thenAbandon = true; return activeNode(PID); }   // one frame of the board it opens over
+  if (/^pledge[123]$/.test(SCREEN)) { const s = +SCREEN.slice(-1); return pledgeNode(FAC, s, s === 3 ? OATH[FAC].answers[1][1] : null); }
+  return boardNode(PID, VAR);
+}
+function go(n, key) { dev.acts.push({ id: G.node && G.node.id, key }); G.node = n; }
+// An act that would return to the planet menu: a toast, then the page restarts the scene after a moment.
+function hub(key, again = null, say = null) { dev.acts.push({ id: G.node && G.node.id, key }); toast(say || `(${key}: back to the planet menu)`); G.again = again || start; G.node = null; G.backT = 1.2; }
+function toast(s) { G.toast = s; G.toastT = 2.4; }
+G.node = start();
+if (q.get('typed') === '1' && G.node.kind === 'brief') G.typed = true;
+
+// ------------------------------------------------------------------ canvases, input, preview
+
+const bg = document.getElementById('bg'), glc = document.getElementById('gl'), hud = document.getElementById('hud');
+const kit = new HudKit(hud.getContext('2d'));
+const renderer = new THREE.WebGLRenderer({ canvas: glc, antialias: true, alpha: true });
+renderer.setClearColor(0x000000, 0);
+const cache = new ShipCache(), preview = new ShipPreview(renderer, cache);
+let W = 0, H = 0, dpr = 1;
+function resize() {
+  W = innerWidth; H = innerHeight; dpr = Math.min(2, devicePixelRatio || 1);
+  renderer.setPixelRatio(dpr); renderer.setSize(W, H, false);
+  hud.width = Math.round(W * dpr); hud.height = Math.round(H * dpr);
+  kit.resize(W, H, dpr);
+  bg.width = Math.round(W * dpr); bg.height = Math.round(H * dpr);
+  const c = bg.getContext('2d'); c.setTransform(dpr, 0, 0, dpr, 0, 0);
+  const g = c.createRadialGradient(W * 0.7, H * 0.3, 10, W * 0.6, H * 0.5, Math.max(W, H));
+  g.addColorStop(0, '#1c1550'); g.addColorStop(0.5, '#0b0f2e'); g.addColorStop(1, '#05061a');
+  c.fillStyle = g; c.fillRect(0, 0, W, H);
+  const h = (n) => { const s = Math.sin(n * 91.7) * 43758.5; return s - Math.floor(s); };
+  for (let i = 0; i < 260; i++) { c.globalAlpha = 0.3 + 0.7 * h(i + 0.3); c.fillStyle = h(i + 0.7) > 0.8 ? '#ffe9b8' : '#cfe0ff'; c.fillRect(h(i) * W, h(i + 0.5) * H, 1 + h(i + 0.9) * 1.6, 1 + h(i + 0.9) * 1.6); }
+  c.globalAlpha = 1;
+  const p = PL[G.node ? G.node.planet || PID : PID] || PL.hopperion;
+  c.beginPath(); c.arc(W * 0.82, H * 0.86, Math.min(W, H) * 0.42, 0, Math.PI * 2); c.fillStyle = p.color; c.globalAlpha = 0.55; c.fill(); c.globalAlpha = 1;
+}
+addEventListener('resize', resize); resize();
+
+// Input: the game's own (src/input.js); a tiny keyboard stand-in if it cannot load while another team edits it.
+let input = null;
+try { const mod = await import('../src/input.js'); input = new mod.Input(hud); dev.input = 'src/input.js'; }
+catch (e) { dev.input = 'fallback: ' + String(e && e.message || e); input = fallbackInput(); }
+function fallbackInput() {
+  const keys = new Set(), hits = new Set();
+  addEventListener('keydown', (e) => { if (!e.repeat) hits.add(e.code); keys.add(e.code); });
+  addEventListener('keyup', (e) => keys.delete(e.code));
+  const mk = (id, type, ok, back, up, down, left, right) => ({ id, type, connected: true, menu: { okHeld: 0 }, _k: { ok, back, up, down, left, right } });
+  const kb1 = mk('kb1', 'kb1', ['Space', 'KeyF'], ['KeyC'], ['KeyW'], ['KeyS'], ['KeyA'], ['KeyD']);
+  const kb2 = mk('kb2', 'kb2', ['Enter'], ['Backspace'], ['ArrowUp'], ['ArrowDown'], ['ArrowLeft'], ['ArrowRight']);
+  const devices = new Map([['kb1', kb1], ['kb2', kb2]]);
+  return { devices, kb1, kb2, kb2Active: false,
+    poll(dt) { for (const d of [kb1, kb2]) { const K = d._k, m = d.menu; for (const v of ['ok', 'back', 'up', 'down', 'left', 'right']) m[v] = K[v].some((c) => hits.has(c)); m.okHeld = K.ok.some((c) => keys.has(c)) ? m.okHeld + dt : 0; } hits.clear(); },
+    menu(devs) { const m = { up: false, down: false, left: false, right: false, ok: false, back: keys.has('Escape') && hits.has('Escape'), okHeld: 0 }; for (const d of devs) for (const k in d.menu) m[k] = k === 'okHeld' ? Math.max(m[k], d.menu[k]) : m[k] || d.menu[k]; return m; },
+    menuOf: (d) => d.menu };
+}
+
+// Seats: fake pads (fake=...), else the listed devices, else pads in order then the two keyboards.
+const FAKE = q.get('fake');
+const fakeSeats = FAKE ? [...FAKE].slice(0, 3).map((ch, seat) => ({ seat, hold: ch === '1', device: { id: 'fake' + seat, type: 'pad', connected: true, menu: { ok: false, back: false, okHeld: 0 } } })) : null;
+function seated(realT) {
+  if (fakeSeats) { for (const s of fakeSeats) s.device.menu.okHeld = s.hold && realT > 0.3 ? realT - 0.3 : 0; return fakeSeats; }
+  const pads = [...input.devices.values()].filter((d) => d.type === 'pad' && d.connected).sort((a, b) => (a.index ?? 0) - (b.index ?? 0));
+  const want = (q.get('devs') || '').split(',').filter(Boolean), devs = [];
+  if (want.length) for (const w of want) { const d = w === 'kb1' ? input.kb1 : w === 'kb2' ? input.kb2 : pads[+(w.slice(3) || 0)]; if (d && !devs.includes(d)) devs.push(d); }
+  else devs.push(...pads, input.kb1, input.kb2);
+  const out = devs.slice(0, NP).map((device, seat) => ({ device, seat }));
+  if (out.some((p) => p.device === input.kb2)) input.kb2Active = true;
+  return out;
+}
+
+// ------------------------------------------------------------------ the frame
+
+const screenOf = (n) => (n && n.kind === 'pledge' ? Pledge : Board);
+const fakeView = () => {
+  const f = PL[(G.node && G.node.planet) || PID].faction;
+  const tier = SCREEN === 'board' && VAR === 'wary' ? 'WARY' : ['ally', 'locked', 'final', 'legend'].includes(VAR) ? 'ALLIED' : 'FRIENDLY';
+  return { chips: FACTION_IDS.map((x) => ({ faction: x, tier: x === f ? tier : 'NEUTRAL' })) };
+};
+const fr = { t: 0, dt: 0, w: { c: { gold: +(q.get('gold') || 340), get mission() { return LIVE; } } }, view: null, players: null, menuOf: (d) => input.menuOf(d), sfx: (n) => { dev.sfx.push(n); if (dev.sfx.length > 50) dev.sfx.shift(); }, preview: null };
+let last = performance.now(), realT = 0;
+function frame(now) {
+  const dt = Math.max(0, Math.min(0.05, (now - last) / 1000)); last = now; realT += dt;
+  try { tick(dt); } catch (err) { dev.errors.push(String(err && err.stack || err)); throw err; }
+  dev.frame++;
+  requestAnimationFrame(frame);
+}
+function tick(dt) {
+  input.poll(dt);
+  fr.t = FREEZE != null ? FREEZE : realT; fr.dt = dt; fr.players = seated(realT); fr.view = fakeView(); fr.preview = null;
+  if (!G.node) { G.backT -= dt; if (G.backT <= 0) { G.node = (G.again || start)(); G.again = null; } }
+  if (G.typed && G.node && G.node.kind === 'brief') { Board.input(G.node, { ok: true }, fr); G.typed = false; }
+  if (G.node && !dev.checking) screenOf(G.node).input(G.node, input.menu(fr.players.map((p) => p.device)), fr);
+  kit.begin();
+  if (G.node) screenOf(G.node).draw(G.node, kit, fr);
+  if (G.thenAbandon && G.node) { G.thenAbandon = false; G.node = abandonNode(PID); }
+  overlay(dt);
+  renderer.setScissorTest(false); renderer.clear();
+  if (SHOW_PREVIEW && fr.preview) { preview.render(fr.preview.rect, fr.preview.opts); dev.preview.calls = preview.calls; dev.preview.rect = { ...fr.preview.rect }; }
+}
+function overlay(dt) {
+  const c = kit.ctx;
+  if (G.toast && G.toastT > 0) {
+    G.toastT -= dt;
+    kit.units();
+    const x = kit.Wu / 2, y = kit.Hu / 2 - 300;
+    const w = kit.measure(G.toast, 16, 700) + 40;
+    c.globalAlpha = Math.min(1, G.toastT * 2);
+    c.fillStyle = 'rgba(10,15,36,0.92)'; c.beginPath(); c.roundRect(x - w / 2, y - 20, w, 40, 12); c.fill();
+    c.strokeStyle = '#8dffa8'; c.lineWidth = 2; c.stroke();
+    kit.text(G.toast, x, y, 16, '#8dffa8', 'center', 700);
+    c.globalAlpha = 1;
+  }
+  if (dev.check) {
+    kit.units();
+    const ok = dev.check.pass;
+    kit.text(ok ? `CHECKS PASS (${dev.check.n})` : `CHECKS FAIL: ${dev.check.fails.length} of ${dev.check.n}`, 12, 14, 13, ok ? '#8dffa8' : '#ff9a7a', 'left', 700);
+    dev.check.fails.slice(0, 12).forEach((f, i) => kit.text(f, 12, 32 + i * 16, 12, '#ff9a7a'));
+  }
+}
+
+// ------------------------------------------------------------------ nav
+
+const nav = document.getElementById('nav');
+if (q.get('nav') === '0') nav.style.display = 'none';
+else {
+  const here = (u) => { const p = new URLSearchParams(u.slice(1)); return [...p].every(([k, v]) => q.get(k) === v) && (p.get('screen') || 'board') === SCREEN; };
+  const link = (u, s) => `<a href="${u}" class="${here(u) ? 'on' : ''}">${s}</a>`;
+  nav.innerHTML = '<b>board</b> ' + Object.keys(OFFERS).map((p) => link(`?screen=board&planet=${p}`, p)).join(' ')
+    + ' · <b>variants</b> ' + ['start', 'wary', 'ally', 'locked', 'final', 'legend', 'bigger', 'legacy'].map((v) => link(`?screen=board&planet=${PID}&board=${v}`, v)).join(' ')
+    + ` · ${link(`?screen=brief&planet=${PID}&pick=1`, 'brief')} ${link(`?screen=active&planet=${PID}`, 'in progress')} ${link(`?screen=abandon&planet=${PID}`, 'abandon')}`
+    + ' · <b>oath</b> ' + FACTION_IDS.map((f) => `${f}: ${[1, 2, 3].map((s) => link(`?screen=pledge${s}&faction=${f}&players=${NP}`, s)).join(' ')}`).join(' · ')
+    + ` · ${link(`?check=1`, 'checks')} <span>· input: ${dev.input}</span>`;
+}
+
+// ------------------------------------------------------------------ self-checks (check=1)
+
+function runChecks() {
+  dev.checking = true;
+  const fails = [];
+  let n = 0;
+  const ok = (name, pass, detail = '') => { n++; if (!pass) fails.push(`${name}${detail ? ': ' + detail : ''}`); };
+  const press = (o = {}) => ({ up: false, down: false, left: false, right: false, ok: false, back: false, okHeld: 0, ...o });
+  const seats3 = [0, 1, 2].map((seat) => ({ seat, device: { type: 'pad', menu: { okHeld: 0 } } }));
+  const fk = (o) => ({ t: 0, dt: 1 / 60, players: null, sfx: () => {}, ...o });
+  const acts = [];
+  const spy = (nd) => { for (const o of nd.options) { const a = o.act; o.act = () => acts.push(o.key); o._a = a; } return nd; };
+  const drawBoxes = (nd, f) => {
+    const boxes = [];
+    kit.probe = (x, y, w, h) => boxes.push([x, y, w, h]);
+    try { screenOf(nd).draw(nd, kit, f); } catch (e) { ok(`draw ${nd.id}`, false, String(e)); }
+    kit.probe = null;
+    return boxes;
+  };
+  const inFrame = (B) => B.filter(([x, y, w, h]) => x < -0.5 || y < -0.5 || x + w > 1280.5 || y + h > 720.5);
+
+  // 1. every staged node draws inside the safe frame, for every planet, variant and seat count
+  const nodes = [];
+  for (const p of Object.keys(OFFERS)) {
+    for (const v of ['free', 'start', 'wary', 'ally', 'locked', 'final', 'legend', 'bigger', 'legacy']) nodes.push([boardNode(p, v), `board ${p} ${v}`]);
+    const b = boardNode(p, 'ally');
+    b.data.offers.forEach((o, i) => nodes.push([briefNode(p, 'ally', o), `brief ${p} ${i}`]));
+    nodes.push([activeNode(p), `active ${p}`]);
+  }
+  for (const f of FACTION_IDS) for (const s of [1, 2, 3]) nodes.push([pledgeNode(f, s, OATH[f].answers[2][1]), `pledge${s} ${f}`]);
+  for (const [nd, name] of nodes) for (const P of [1, 3]) {
+    Board.reset(); Pledge.reset();
+    const f = fk({ t: 9, players: seats3.slice(0, P) });
+    const out = inFrame(drawBoxes(nd, f));
+    ok(`${name} (${P}p) inside the safe frame`, !out.length, out.slice(0, 2).map((b) => b.map(Math.round).join(',')).join(' '));
+    if (nd.kind === 'pledge') ok(`${name} sets frame.preview`, !!(f.preview && f.preview.rect.w > 10 && f.preview.opts.hull === nd.data.preview.hull));
+    if (nd.id === 'pledge1') {
+      const B = drawBoxes(nd, fk({ t: 9, players: seats3.slice(0, P) }));
+      const spill = B.filter(([x, y, w, h]) => y < 540 && y + h > 541 && x >= 280 && x + w <= 1000);
+      ok(`${name} columns stay above the hold box`, !spill.length, spill.slice(0, 2).map((b) => b.map(Math.round).join(',')).join(' '));
+    }
+  }
+
+  // 2. board: the cursor, offer acts, a locked row, back
+  Board.reset(); acts.length = 0;
+  let nd = spy(boardNode('hopperion', 'locked'));
+  Board.input(nd, press(), fk());
+  Board.input(nd, press({ ok: true }), fk({ t: 0.1 }));
+  ok('board: cursor starts on the first card that can be taken', acts[0] === 'offer:1', String(acts));
+  Board.input(nd, press({ up: true }), fk({ t: 0.2 })); Board.input(nd, press({ ok: true }), fk({ t: 0.3 }));
+  ok('board: ok on a locked row calls nothing', acts.length === 1, String(acts));
+  Board.input(nd, press({ down: true }), fk({ t: 0.4 })); Board.input(nd, press({ down: true }), fk({ t: 0.5 })); Board.input(nd, press({ ok: true }), fk({ t: 0.6 }));
+  ok('board: down twice then ok picks offer:2', acts[1] === 'offer:2', String(acts));
+  Board.input(nd, press({ back: true }), fk({ t: 0.7 }));
+  ok('board: back calls node.back', acts[2] === 'back', String(acts));
+
+  // 3. brief: the cursor starts on accept; the first ok while typing only finishes the text
+  Board.reset(); acts.length = 0;
+  nd = spy(briefNode('hopperion', 'free', boardNode('hopperion', 'free').data.offers[0]));
+  Board.input(nd, press(), fk({ t: 0 }));
+  Board.input(nd, press({ ok: true }), fk({ t: 0.5 }));
+  ok('brief: first ok while typing calls nothing', acts.length === 0, String(acts));
+  Board.input(nd, press({ ok: true }), fk({ t: 0.6 }));
+  ok('brief: second ok accepts', acts[0] === 'accept', String(acts));
+  Board.input(nd, press({ right: true }), fk({ t: 0.7 })); Board.input(nd, press({ ok: true }), fk({ t: 0.8 }));
+  ok('brief: right then ok is "Not right now"', acts[1] === 'back', String(acts));
+
+  // 4. in progress: back first, abandon second
+  Board.reset(); acts.length = 0;
+  nd = spy(activeNode('bambu'));
+  Board.input(nd, press({ down: true }), fk()); Board.input(nd, press({ ok: true }), fk({ t: 0.1 }));
+  ok('active: down then ok calls abandon', acts[0] === 'abandon', String(acts));
+
+  // 4a. in progress: data.active.stage is 1-based; the card and the plan mark that stage (not the next one)
+  const texts = (nd, f) => {
+    const out = [], t0 = kit.text;
+    kit.text = function (str, ...a) { out.push(String(str)); return t0.call(this, str, ...a); };
+    try { screenOf(nd).draw(nd, kit, f); } finally { kit.text = t0; }
+    return out.join(' | ');
+  };
+  for (const st of [1, 2]) {
+    Board.reset();
+    const live = fk({ t: 9, w: { c: { gold: 100, get mission() { return LIVE; } } } }), nd0 = activeNode('hopperion', st), T = texts(nd0, live), A0 = nd0.data.active;
+    ok(`active stage ${st}: a 1-based stage ${st} of ${A0.stages}`, A0.stage === st && A0.stages >= 2, JSON.stringify(A0));
+    ok(`active stage ${st}: "Stage ${st} of ${A0.stages}"`, T.includes(`Stage ${st} of ${A0.stages}`), T.slice(0, 160));
+    ok(`active stage ${st}: the plan rows come from the instance`, T.includes(LIVE.plan[LIVE.plan.length - 1].text) && !T.includes('Still to come'), T.slice(0, 160));
+    ok(`active stage ${st}: the bonus row says something`, /BONUS \| [^|]*\w/.test(T), T.slice(0, 200));
+  }
+  // 4a'. the oath without a ship clears frame.preview (a stale ship would render under the emblem)
+  { Pledge.reset(); const nd0 = pledgeNode('plush', 1), f = fk({ t: 9, preview: { rect: {}, opts: {} } }); nd0.data = { ...nd0.data, preview: null }; Pledge.draw(nd0, kit, f); ok('oath without a preview clears frame.preview', f.preview === null, JSON.stringify(f.preview)); }
+
+  // 4b. abandonConfirm: the tech bay's pop-up over the held mission (70 4.7): inside the frame, cursor on back
+  for (const P of [1, 3]) {
+    Board.reset();
+    const f = fk({ t: 9, players: seats3.slice(0, P) });
+    drawBoxes(activeNode('whiskeron'), f);
+    const out = inFrame(drawBoxes(abandonNode('whiskeron'), f));
+    ok(`abandonConfirm (${P}p) inside the safe frame`, !out.length, out.slice(0, 2).map((b) => b.map(Math.round).join(',')).join(' '));
+  }
+  Board.reset(); acts.length = 0;
+  nd = spy(abandonNode('bambu'));
+  Board.input(nd, press({ ok: true }), fk());
+  ok('abandonConfirm: ok first picks the safe "no"', acts[0] === 'no', String(acts));
+  nd = spy(abandonNode('bambu'));
+  Board.input(nd, press({ back: true }), fk());
+  ok('abandonConfirm: back calls node.back', acts[1] === 'no', String(acts));
+  nd = spy(abandonNode('bambu'));
+  Board.input(nd, press({ right: true }), fk()); Board.input(nd, press({ ok: true }), fk({ t: 0.1 }));
+  ok('abandonConfirm: right then ok abandons', acts[2] === 'yes', String(acts));
+
+  // 5. the all-hands hold
+  const hold = (nd, P, pattern, secs, t0 = 0) => {
+    for (let i = 0, k = Math.round(secs * 60); i < k; i++) {
+      const t = t0 + i / 60;
+      for (let s = 0; s < P; s++) seats3[s].device.menu.okHeld = pattern(s, t) ? 1 : 0;
+      Pledge.input(nd, press(), fk({ t, dt: 1 / 60, players: seats3.slice(0, P) }));
+    }
+  };
+  Pledge.reset(); acts.length = 0;
+  nd = spy(pledgeNode('plush', 1));
+  hold(nd, 3, (s, t) => t > 0.1 && s < 2, 3);
+  ok('oath: two of three holding never swears', acts.length === 0, String(acts));
+  hold(nd, 3, () => true, 1.4, 3);
+  ok('oath: all three for 1.4 s is not enough', acts.length === 0, String(acts));
+  hold(nd, 3, () => true, 0.2, 4.4);
+  ok('oath: all three for 1.5 s swears exactly once', acts.length === 1 && acts[0] === 'swear', String(acts));
+  hold(nd, 3, () => true, 1, 4.6);
+  ok('oath: holding on does not swear twice', acts.length === 1, String(acts));
+  Pledge.reset(); acts.length = 0;
+  nd = spy(pledgeNode('men', 1));
+  for (let s = 0; s < 3; s++) seats3[s].device.menu.okHeld = 1;
+  hold(nd, 3, () => true, 3);
+  ok('oath: a press held from before the screen opened never counts', acts.length === 0, String(acts));
+  hold(nd, 3, (s, t) => t > 3.1 + s * 0.4, 3, 3);
+  ok('oath: release, then all three at staggered times swears', acts[0] === 'swear', String(acts));
+  Pledge.reset(); acts.length = 0;
+  nd = spy(pledgeNode('fantasy', 1));
+  hold(nd, 3, (s, t) => t > 0.05 && (s === 1 ? t < 0.8 || t > 1.6 : true), 2.6);
+  ok('oath: a ring drains when its player lets go', acts.length === 0, String(acts));
+  Pledge.input(nd, press({ back: true }), fk({ t: 3, players: seats3 }));
+  ok('oath: back from anyone calls later', acts[0] === 'later', String(acts));
+  Pledge.reset(); acts.length = 0;
+  nd = spy(pledgeNode('pirates', 1));
+  hold(nd, 1, (s, t) => t > 0.1, 1.8);
+  ok('oath: one player, one ring', acts[0] === 'swear', String(acts));
+  Pledge.reset(); acts.length = 0;
+  nd = spy(pledgeNode('men', 1));
+  hold(nd, 2, (s, t) => t > 0.1, 2);
+  hold(nd, 2, () => false, 1.5, 2);
+  hold(nd, 2, () => true, 2, 3.5);
+  ok('oath: a swear the campaign refused can be held again after everyone lets go', acts.join() === 'swear,swear', String(acts));
+  Pledge.reset(); acts.length = 0;
+  nd = spy(pledgeNode('plush', 1));
+  for (let i = 0; i < 120; i++) Pledge.input(nd, press({ okHeld: i > 5 ? 1 : 0 }), fk({ t: i / 60 }));
+  ok('oath: no players in the frame: merged okHeld drives one ring', acts[0] === 'swear', String(acts));
+
+  // 6. pledge2 and pledge3 buttons
+  Pledge.reset(); acts.length = 0;
+  nd = spy(pledgeNode('plush', 2));
+  Pledge.input(nd, press({ down: true }), fk()); Pledge.input(nd, press({ ok: true }), fk({ t: 0.1 }));
+  Pledge.input(nd, press({ back: true }), fk({ t: 0.2 }));
+  ok('pledge2: down, ok picks b; back calls back', acts.join() === 'b,back', String(acts));
+  Pledge.reset(); acts.length = 0;
+  nd = spy(pledgeNode('men', 3, 'Textbook.'));
+  Pledge.input(nd, press({ ok: true }), fk());
+  ok('pledge3: ok calls ok', acts[0] === 'ok', String(acts));
+
+  Board.reset(); Pledge.reset();
+  dev.checking = false;
+  dev.check = { pass: !fails.length, n, fails };
+  console.log(`[board.html] checks: ${n - fails.length}/${n} pass`);
+}
+
+if (q.get('check') === '1') try { runChecks(); } catch (e) { dev.errors.push(String(e && e.stack || e)); dev.check = { pass: false, n: 0, fails: [String(e)] }; }
+requestAnimationFrame((t) => { last = t; frame(t); dev.ready = true; });
+</script>
+</body>
+</html>

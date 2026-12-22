@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<link rel="icon" href="data:,">
+<title>Galaxia Crew · dev play harness</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #060818; overflow: hidden; }
+  canvas { position: fixed; inset: 0; width: 100vw; height: 100vh; display: block; }
+  #hud { pointer-events: none; background: radial-gradient(ellipse at center, rgba(5,6,26,0) 55%, rgba(5,6,26,0.28) 100%); }
+</style>
+</head>
+<body>
+<canvas id="gl"></canvas>
+<canvas id="hud"></canvas>
+<!-- The wired game in one page: sim (game.js) + autopilot, the five scene layers, the one camera (camera.js) and the
+     new HUD (hudframe.js). Parameters and the per-frame order are in the header of play.js. -->
+<script type="module" src="./play.js"></script>
+</body>
+</html>

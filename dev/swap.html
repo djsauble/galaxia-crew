@@ -1,0 +1,274 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<link rel="icon" href="data:,">
+<title>Galaxia Crew: swap stations preview</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #05061a; overflow: hidden; }
+  canvas { position: fixed; left: 0; top: 0; width: 100vw; height: 100vh; display: block; }
+</style>
+</head>
+<body>
+<canvas id="bg"></canvas>
+<canvas id="hud"></canvas>
+<script type="module">
+// Swap stations screen and role cards (src/ui/swap.js) over the real dock (dock.js), driven by the real Input
+// (src/input.js) and the real seat model (src/seats.js). Every device claims stations on its own; nothing is merged.
+// Works with real controllers, both keyboards, or shot.mjs's fake pads ({"pads": 3}, {"pad": [1, "a"]}).
+//
+// URL: ?p=1|2|3 (seat that many devices at start: pads 0..p-1; with no pads after 1.5 s, the WASD keyboard)
+//      &devs=pad0,kb1,kb2 (seat these instead, in order)
+//      &from=flight|pause|planet  &open=0 (start in flight: Back / Tab / \ opens the screen)  &joiner=pad2 (opened
+//      by an idle controller)  &nudged=1 (opened from the after-mission nudge)  &cards=1 (role cards at start, launch
+//      style)  &take=1:weapons,2:helm (takes applied before opening)  &stock=1 (fresh ship: no tech chips)
+//      &check=1 (self-check: seat fuzz through the screen's options, layout probe at four sizes, role cards)
+// window.__swap = { input, crew, players, node, kit, dock, mode, state() }; window.__swapCheck after check=1.
+import { Input } from '../src/input.js';
+import { makeCrew, join, take, problems, STATIONS } from '../src/seats.js';
+import { HudKit } from '../src/render/hudkit.js';
+import { Dock, dockRects } from '../src/render/dock.js';
+import * as SW from '../src/ui/swap.js';
+
+const Q = new URLSearchParams(location.search);
+const NP = Math.max(1, Math.min(3, +(Q.get('p') || 2)));
+const WANT = (Q.get('devs') ? Q.get('devs').split(',') : ['pad0', 'pad1', 'pad2'].slice(0, NP)).filter(Boolean);
+const FROM = Q.get('from') || 'flight';
+
+// ---------------------------------------------------------------- a pretend crew ship for the dock underneath
+const st = (id, integ = 100) => ({ id, lx: 0, ly: 0, integ, offline: integ <= 0, hitT: 0, safeUntil: 0, latched: false });
+const pool = (charge, cooldown) => ({ charge, cooldown, charges: 1, activeT: 0, activeMax: 1 });
+const player = Q.get('stock') === '1'
+  ? { id: 1, type: 'player', isPlayer: true, alive: true, model: 'tricannon', hullId: 'tricannon', cls: 1, K: 1, pips: 6, x: 0, y: 0, a: -0.4, vx: 90, vy: -40, vmax: 470, radius: 30,
+    hp: 110, maxHp: 110, power: { guns: 2, engines: 2, shields: 1, radar: 1 }, energy: 100, warp: 55, focus: 'even', foreShare: 0.5,
+    stations: ['helm', 'engine', 'reactor', 'guns'].map((id) => st(id)), eng: { row: 'guns', pick: 'auto' }, gun: {}, heavy: { cd: 0, cdMax: 1 },
+    gadget: pool(1, 1), maneuver: pool(1, 1), tech: { gun: { id: 'plasma', mk: 1 }, heavy: null, defense: null, drive: null }, powerAge: { guns: 4, engines: 2, shields: 3, radar: 1 } }
+  : { id: 1, type: 'player', isPlayer: true, alive: true, model: 'plush2', hullId: 'plush2', cls: 2, K: 2, pips: 8, x: 0, y: 0, a: -0.4, vx: 160, vy: -80, vmax: 440, radius: 40,
+    hp: 212, maxHp: 260, power: { guns: 3, engines: 2, shields: 2, radar: 1 }, energy: 72, warp: 100, focus: 'fore', foreShare: 0.7,
+    stations: [st('helm'), st('engine', 76), st('reactor'), st('guns'), st('heavy', 90)], eng: { row: 'repair', pick: 'engine' }, gun: { on: false }, heavy: { cd: 1.2, cdMax: 6 },
+    gadget: pool(14, 18), maneuver: pool(12, 12), bonusPips: 0, radarBonus: 0, powerAge: { guns: 4, engines: 2, shields: 3, radar: 1 },
+    tech: { gun: { id: 'bubble', mk: 2 }, heavy: { id: 'swarm', mk: 1 }, defense: { id: 'nanostitch', mk: 1 }, drive: { id: 'springy', mk: 2 } } };
+const w = { t: 0, player, lock: null, c: { cells: 2, rations: 8, ordnance: 6 } };
+
+// ---------------------------------------------------------------- canvases, input, seats
+const bg = document.getElementById('bg'), hudCv = document.getElementById('hud');
+const kit = new HudKit(hudCv.getContext('2d'));
+const dock = new Dock(kit);
+const input = new Input(hudCv);
+const crew = makeCrew();
+const players = [];
+const audio = { log: [], sfx(name, v, p, pan, a) { this.log.push(a && a.st ? `${name}:${a.st}` : name); if (this.log.length > 60) this.log.shift(); } };
+let W = 0, H = 0, dpr = 1;
+function resize() {
+  W = innerWidth; H = innerHeight; dpr = Math.min(2, devicePixelRatio || 1);
+  for (const cv of [bg, hudCv]) { cv.width = Math.round(W * dpr); cv.height = Math.round(H * dpr); }
+  kit.resize(W, H, dpr);
+  drawBackdrop();
+}
+function drawBackdrop() {
+  const c = bg.getContext('2d'), k = kit.k;
+  c.setTransform(dpr, 0, 0, dpr, 0, 0);
+  const g = c.createLinearGradient(0, 0, 0, H);
+  g.addColorStop(0, '#0b0f2e'); g.addColorStop(0.6, '#070a22'); g.addColorStop(1, '#05061a');
+  c.fillStyle = g; c.fillRect(0, 0, W, H);
+  let seed = 11;
+  const rnd = () => ((seed = (seed * 16807) % 2147483647) / 2147483647);
+  for (const [x, y, r, col] of [[0.25, 0.3, 0.45, 'rgba(120,70,200,0.22)'], [0.75, 0.3, 0.4, 'rgba(40,120,200,0.18)'], [0.55, 0.75, 0.5, 'rgba(200,80,150,0.10)']]) {
+    const n = c.createRadialGradient(x * W, y * H, 0, x * W, y * H, r * W);
+    n.addColorStop(0, col); n.addColorStop(1, 'rgba(0,0,0,0)'); c.fillStyle = n; c.fillRect(0, 0, W, H);
+  }
+  for (let i = 0; i < 380; i++) {
+    c.globalAlpha = 0.35 + rnd() * 0.65; c.fillStyle = rnd() < 0.2 ? '#bfe3ff' : '#ffffff';
+    c.beginPath(); c.arc(rnd() * W, rnd() * H, (0.6 + rnd() * 1.2) * Math.max(1, k * 0.8), 0, Math.PI * 2); c.fill();
+  }
+  c.globalAlpha = 1;
+  const px = W * 0.8, py = H * 0.32, pr = 80 * k;
+  const pg = c.createRadialGradient(px - pr * 0.4, py - pr * 0.4, pr * 0.1, px, py, pr);
+  pg.addColorStop(0, '#ffe0f2'); pg.addColorStop(1, '#c26aa6');
+  c.fillStyle = pg; c.beginPath(); c.arc(px, py, pr, 0, Math.PI * 2); c.fill();
+  for (const sx of [-1, 1]) { c.beginPath(); c.arc(px + sx * pr * 0.7, py - pr * 0.78, pr * 0.32, 0, Math.PI * 2); c.fill(); }
+  const sx = W / 2, sy = (52 + (kit.Hu - 202) / 2) * k, sr = 34 * k;
+  c.save(); c.translate(sx, sy); c.rotate(-0.4);
+  c.strokeStyle = '#5ac8ff'; c.lineWidth = 5 * k; c.beginPath(); c.arc(0, 0, sr * 1.8, -0.9, 0.9); c.stroke();
+  c.fillStyle = 'rgba(255,170,230,0.6)'; c.beginPath(); c.ellipse(-sr * 1.25, 0, sr * 0.5, sr * 0.22, 0, 0, Math.PI * 2); c.fill();
+  c.fillStyle = '#ffb6dc'; c.strokeStyle = '#2a0c1e'; c.lineWidth = 2.5 * k;
+  c.beginPath(); c.ellipse(0, 0, sr * 1.15, sr * 0.8, 0, 0, Math.PI * 2); c.fill(); c.stroke();
+  c.fillStyle = '#ffffff'; c.beginPath(); c.arc(sr * 0.35, 0, sr * 0.25, 0, Math.PI * 2); c.fill();
+  c.restore();
+}
+
+// ---------------------------------------------------------------- the frame: flight <-> swap screen -> role cards
+const S = { mode: Q.get('open') === '0' ? 'flight' : 'swap', node: null, cards: null, toast: null, toastT: 0, joiner: null, seated: false, t: 0, closes: 0 };
+function seatWanted() {
+  if (S.seated) return;
+  // seat in the order asked for: wait (up to 1.5 s) until every wanted device exists, so pads keep their place
+  if (S.t < 1.5 && !WANT.every((id) => input.devices.get(id))) return;
+  for (const id of WANT) {
+    const d = input.devices.get(id);
+    if (!d || players.some((p) => p.device === d)) continue;
+    const seat = join(crew, false);
+    if (seat < 0) break;
+    players.push({ device: d, seat, roles: [] });
+  }
+  if (!players.length && S.t > 1.5) { join(crew, false); players.push({ device: input.kb1, seat: 0, roles: [] }); }   // no pads: a WASD captain
+  SW.seatPlayers(crew, players);
+  input.kb2Active = players.some((p) => p.device.type === 'kb2');
+  if (players.length >= WANT.length || S.t > 1.5) {
+    S.seated = true;
+    for (const tk of (Q.get('take') || '').split(',').filter(Boolean)) { const [i, s] = tk.split(':'); take(crew, +i, s); }
+    SW.seatPlayers(crew, players);
+    if (Q.get('cards') === '1') { S.cards = SW.roleCards(crew, players, { launch: true, tech: player.tech }); S.mode = 'cards'; }
+    else if (S.mode === 'swap') openScreen(FROM, null, Q.get('nudged') === '1');
+  }
+}
+function openScreen(from, joiner, nudged) {
+  S.node = SW.openSwap({ crew, players, from, joiner: joiner || (Q.get('joiner') ? input.devices.get(Q.get('joiner')) : null), nudged, audio,
+    onJoin: () => { input.kb2Active = players.some((p) => p.device.type === 'kb2'); },
+    onLeave: () => { input.kb2Active = players.some((p) => p.device.type === 'kb2'); } });
+  S.mode = 'swap';
+}
+
+let last = performance.now();
+function frame(now) {
+  requestAnimationFrame(frame);
+  const dt = Math.min(0.05, Math.max(0, (now - last) / 1000)); last = now;
+  S.t += dt; w.t = S.t;
+  input.poll(dt);
+  if (!S.seated) seatWanted();
+  kit.begin();
+  // the HUD underneath: the real dock, retagged live from the seat model
+  const devs = [null, null, null];
+  for (const p of players) devs[p.seat] = p.device.type;
+  const ui = { t: S.t, owner: crew.owner, devs, hints: true, toast: S.toastT > 0 ? S.toast : null, warpBlocked: null };
+  if (S.mode !== 'flight' || players.length) dock.draw(kit, w, ui);
+  if (!S.seated) { kit.outlined('Plug in the pads...', kit.Wu / 2, kit.Hu / 2, 20, '#ffd34d'); return; }
+
+  if (S.mode === 'swap') {
+    SW.input(S.node, input, { dt, audio });
+    SW.draw(S.node, kit.ctx, { kit });
+    if (S.node.closed) {
+      S.closes++;
+      SW.afterSwap(w, input);
+      if (S.node.changed && S.node.env.from === 'flight') { S.cards = SW.roleCards(crew, players, { tech: player.tech }); S.mode = 'cards'; }
+      else S.mode = 'flight';
+    }
+  } else if (S.mode === 'cards') {
+    if (SW.tickRoleCards(S.cards, dt) <= 0) { S.mode = 'flight'; input.guard(); }
+    SW.drawRoleCards(S.cards, kit.ctx, { kit });
+  } else flight(dt);
+  S.toastT = Math.max(0, S.toastT - dt);
+  if (Q.get('debug') === '1') kit.text(`${S.mode} · ${JSON.stringify(crew.owner)} · ${audio.log.slice(-4).join(' ')}`, 10, 12, 12, '#8ea0cc');
+}
+
+// Flight: the swap button (pad Back, Tab, kb2 \) opens the screen; an idle device gets the rail toast (70 2.5).
+function flight(dt) {
+  const k = kit;
+  k.outlined('Flying along... press the swap button to SWAP STATIONS', k.Wu / 2, 52 + (k.Hu - 202) * 0.82, 16, '#cfe3ff');
+  let open = input.global.tab, joiner = null;
+  for (const d of input.devices.values()) {
+    if (!d.connected) continue;
+    const seated = players.some((p) => p.device === d), m = input.menuOf(d);
+    if (m.crew) { open = true; if (!seated) joiner = d; }
+    else if (!seated && (m.ok || m.back || m.alt || m.start || m.left || m.right || m.up || m.down)) {
+      // 70 2.5: "New controller! Press [Back] to join the crew." dock.js draws text then chip, so the verb comes first
+      S.toast = { text: 'New controller! To join the crew, press', chip: d.type === 'kb1' ? 'Tab' : d.type === 'kb2' ? '\\' : 'Back' };
+      S.toastT = 4;
+    }
+  }
+  if (open) { input.guard(); openScreen('flight', joiner, false); }
+}
+
+// ---------------------------------------------------------------- self-check (check=1)
+function runCheck() {
+  const out = { fuzz: 0, fuzzFails: [], layoutCases: 0, layoutFails: [], cardCases: 0, cardFails: [] };
+  // 1. seat fuzz through the screen's options only: every station always has exactly one owner
+  const fc = makeCrew(), fp = [];
+  const fakeDevs = ['pad0', 'pad1', 'kb1', 'kb2'].map((id) => ({ id, type: id.startsWith('pad') ? 'pad' : id, name: id, connected: true, menu: {}, p: {} }));
+  join(fc, false); fp.push({ device: fakeDevs[0], seat: 0, roles: [] });
+  let node = SW.openSwap({ crew: fc, players: fp, from: 'flight' });
+  const mi = { devices: fakeDevs, menuOf: (d) => d.menu, global: {} };
+  let seed = 5;
+  const rnd = () => ((seed = (seed * 16807) % 2147483647) / 2147483647);
+  for (let i = 0; i < 10000; i++) {
+    if (i % 5 === 0) SW.input(node, mi, { dt: 1 / 60 });
+    const opts = node.options.filter((o) => o.key !== 'done');
+    SW.press(node, opts[Math.floor(rnd() * opts.length)].key);
+    out.fuzz++;
+    const pr = problems(fc);
+    if (pr) { out.fuzzFails.push(`${i}: ${pr}`); break; }
+    for (const p of fp) if (p.roles.join() !== STATIONS.filter((s) => fc.owner[s] === p.seat).join()) { out.fuzzFails.push(`${i}: roles out of step`); break; }
+  }
+  // 2. layout probe: every piece inside the canvas and above the dock, at four sizes, every line-up
+  const sizes = [[1280, 720], [1920, 1080], [1024, 768], [2560, 1080]];
+  const lineups = [];
+  for (const n of [1, 2, 3]) for (let a = 0; a < Math.pow(n, 3); a++) {
+    const o = [a % n, Math.floor(a / n) % n, Math.floor(a / n / n) % n];
+    if (new Set(o).size === n) lineups.push({ n, o });
+  }
+  const DEVS = [['pad', 'pad', 'pad'], ['kb1', 'kb2', 'pad'], ['kb2', 'kb1', 'pad']];
+  let bad = null;
+  for (const [cw, chh] of sizes) {
+    kit.resize(cw, chh, 1);
+    const D = dockRects(kit.Wu, kit.Hu).D;
+    kit.probe = (x, y, bw, bh) => { if (x < -0.5 || y < -0.5 || x + bw > kit.Wu + 0.5 || y + bh > D + 0.5) bad = `(${x.toFixed(0)}, ${y.toFixed(0)}, ${bw.toFixed(0)}, ${bh.toFixed(0)})`; };
+    for (const L of lineups) for (const dv of DEVS) {
+      const c2 = makeCrew(), p2 = [];
+      for (let i = 0; i < L.n; i++) { c2.on[i] = true; p2.push({ device: { id: 'd' + i, type: dv[i], name: dv[i] === 'pad' ? `Controller ${i + 1}` : dv[i], connected: true, menu: {} }, seat: i, roles: [] }); }
+      STATIONS.forEach((s, k) => { c2.owner[s] = L.o[k]; });
+      const nd = SW.openSwap({ crew: c2, players: p2, from: 'flight' });
+      for (let i = 0; i < 3; i++) if (nd.st.cur[i]) nd.st.cur[i].col = (i + 1) % 3;
+      if (nd.st.cur[0]) nd.st.cur[0].row = L.n === 3 ? 1 : 0;
+      SW.press(nd, 'rotate');
+      bad = null;
+      kit.begin(); SW.draw(nd, kit.ctx, { kit });
+      out.layoutCases++;
+      if (bad && out.layoutFails.length < 20) out.layoutFails.push(`${cw}x${chh} n${L.n} ${L.o} ${dv}: ${bad}`);
+    }
+  }
+  // 3. role cards: every device x combination x tech, the verbs stay inside the card
+  kit.resize(1280, 720, 1);
+  const R = dockRects(kit.Wu, kit.Hu);
+  const COMBOS = [[0, 0, 0], [0, 0, 1], [0, 1, 1], [1, 0, 1], [1, 1, 0], [0, 1, 0], [1, 0, 0]];
+  const TECHS = [null, { gun: { id: 'plasma', mk: 1 }, heavy: { id: 'dragonfire', mk: 3 }, defense: { id: 'nanostitch', mk: 3 }, drive: { id: 'ram', mk: 3 } }];
+  let zone = null;
+  kit.probe = (x, y, bw, bh) => { if (zone && (x < zone.x - 0.5 || x + bw > zone.x + zone.w + 0.5 || y < zone.y - 0.5 || y + bh > zone.y + zone.h + 0.5)) bad = `(${x.toFixed(0)}, ${y.toFixed(0)}, ${bw.toFixed(0)}, ${bh.toFixed(0)})`; };
+  for (const type of ['pad', 'kb1', 'kb2']) for (const o of COMBOS) for (const tech of TECHS) {
+    const c3 = makeCrew(), p3 = [];
+    c3.on[0] = c3.on[1] = true;
+    STATIONS.forEach((s, k) => { c3.owner[s] = o[k]; });
+    p3.push({ device: { type }, seat: 0, roles: [] }, { device: { type: 'pad' }, seat: 1, roles: [] });
+    SW.seatPlayers(c3, p3);
+    const rc = SW.roleCards(c3, p3, { tech });
+    rc.t = 1;
+    for (const cd of rc.cards) {
+      if (cd.verbs.length < 2) out.cardFails.push(`${type} ${o} ${cd.role}: only ${cd.verbs.length} verbs`);
+    }
+    // draw card by card so the probe knows the zone
+    for (const k of [0, 1, 2]) {
+      const one = { ...rc, cards: [rc.cards[k]] }, P = R[rc.cards[k].role];
+      zone = { x: P.x, y: R.D - 132, w: P.w, h: 126 };
+      bad = null;
+      kit.begin(); SW.drawRoleCards(one, kit.ctx, { kit });
+      out.cardCases++;
+      if (bad && out.cardFails.length < 20) out.cardFails.push(`${type} ${o} ${rc.cards[k].role}: ${bad}`);
+    }
+  }
+  kit.probe = null; zone = null;
+  out.ok = !out.fuzzFails.length && !out.layoutFails.length && !out.cardFails.length;
+  window.__swapCheck = out;
+  console.log('swap check', JSON.stringify({ ok: out.ok, fuzz: out.fuzz, layoutCases: out.layoutCases, layoutFails: out.layoutFails.length, cardCases: out.cardCases, cardFails: out.cardFails.length }));
+  if (!out.ok) console.log('swap check failures', JSON.stringify([...out.fuzzFails, ...out.layoutFails, ...out.cardFails].slice(0, 12)));
+  resize();
+}
+
+addEventListener('resize', resize);
+resize();
+if (Q.get('check') === '1') runCheck();
+window.__swap = { input, crew, players, kit, dock, audio, S, SW,
+  get node() { return S.node; }, get mode() { return S.mode; },
+  state: () => ({ mode: S.mode, owner: { ...crew.owner }, seats: players.map((p) => `${p.device.id}@${p.seat}:${p.roles.join('+')}`), text: S.node ? S.node.text : null,
+    msg: S.node && S.node.st.msg ? SW.PICK.plain(S.node.st.msg) : null, closed: S.node ? S.node.closed : null, changed: S.node ? S.node.changed : null, sounds: audio.log.slice(-8), closes: S.closes, problems: problems(crew) }) };
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

@@ -680,7 +680,9 @@ export class Overlays {
       } else if (prot) {
         this.tag(hint.verb === 'DEFEND' ? 'DEFEND' : 'ESCORT', P.x, y - 4, 14, ALLY); y -= 18;
       } else if (sh.team === 'P') {
-        const nm = wing && sh.name === wing ? sh.name : sh.tag === 'backup' ? 'BACKUP' : 'ALLY PATROL';
+        // a planet patrol on our side is the ally's own (ALLIED) or a FRIENDLY planet's backup (40 2.5)
+        const backup = typeof sh.tag === 'string' && sh.tag.startsWith('patrol:') && !(w.c && w.c.ally === sh.faction);
+        const nm = wing && sh.name === wing ? sh.name : backup ? 'BACKUP' : 'ALLY PATROL';
         K.outlined(nm, P.x + 9, y - 4, 14, ALLY);
         if (sh.faction && FACTIONS[sh.faction]) K.emblem(sh.faction, P.x - K.measure(nm, 14, 700) / 2 - 3, y - 4, 14);
         y -= 18;

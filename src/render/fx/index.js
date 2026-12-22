@@ -3,23 +3,33 @@
 //
 // Exports
 //   FxLayer(opts)            opts: { shared (light.js SHARED by default), screen (screenfx by default), seed (fxRand),
-//                            views: (shipId) => ShipView | null (for setFlash / setGhost / pose; optional),
+//                            views: (shipId) => ShipView | null (for setFlash / setGhost / pose / anchorWorld, and the
+//                            cached geometry the smokescreen decoy and the BLINK blueprint are made from; optional),
+//                            cache: a ShipCache to bake decoy / blueprint geometry from when a ship has no view (optional),
+//                            onCallout(str, x, y, colour): the comic callouts of 60 5.1 ("GOOD AS NEW!", "CLANG!",
+//                            "OVER HERE!", "NOPE!"); the wiring points it at hud.floatText (optional),
 //                            renderer or maxPointSize: the GPU's largest point sprite (ALIASED_POINT_SIZE_RANGE, 60 6.4),
 //                            read once; particles never ask for more (400 px until it is known) }
 //     .setMaxPointSize(px)   the same, later (scene.js can call it once it has a renderer)
-//     .root                  THREE.Group: add it to the scene once. 8 draw calls at most (+1 while escape pods fly);
+//     .root                  THREE.Group: add it to the scene once. 8 draw calls at most (+1 while escape pods fly, +2 per
+//                            live smokescreen decoy, +1 per BLINK blueprint, 6 of those at most: 60 6.1);
 //                            fx/weapons.js adds its projectile meshes inside the 14 of 60 6.1. Empty batches are hidden
 //     .build(w)              new world (new game, load): forget every effect silently
 //     .sync(w, simDt, fxDt, cam)   once per rendered frame, after the other layers (so their frameQuads land this frame).
 //                            cam = { focus: {x, y}, pxPerUnit } (camera.js); fxDt drives every effect, simDt is 0 while
-//                            the sim is held. Also calls screen.update(fxDt, w). Allocates no objects (about 0.4 KB a
-//                            frame of boxed numbers in a fight; the stand-in 'shots' draw boxes about 30 B per live shot
-//                            until fx/weapons.js replaces it; per-frame paths should pass numbers in scratch arrays)
+//                            the sim is held. Also calls screen.update(fxDt, w). Allocates no objects; particle spawns,
+//                            ribbon heads and the hull decals write the pools' arrays directly (world.js pePut, ribHead,
+//                            decalsUpdate), so only a few hundred bytes of boxed numbers a frame are left in a busy fight
+//                            (the stand-in 'shots' draw boxes about 30 B per live shot until fx/weapons.js replaces it;
+//                            per-frame paths should pass numbers in scratch arrays)
 //     .event(ev)             every sim event, in order (scene.event forwards them)
-//     .play(id, opts)        stage one effect by id (gallery / dev pages): opts { x, y, a, r, faction, ship, player, ... }
+//     .play(id, opts)        stage one effect by id (gallery / dev pages): opts { x, y, a, r, faction, ship, player, ... }.
+//                            It never writes a ship of a live sim world (w.rng): such a ship is staged on a copy
 //     .frameQuad(shape, x, y, z, sx, sy, rot, colour, alpha, param, flat, minPx, alphaBlend)
 //                            one quad for this frame only, in three.js world coordinates (y up; sim y is z). shape is a
 //                            SHAPE name or id, colour a THREE.Color. Additive below y 0 goes to the under batch
+//     .callout(str, x, y, colour)   a comic callout (60 5.1): crew moments only, at most one per 0.8 s (later ones are
+//                            dropped); forwarded to opts.onCallout and kept in .calloutLog (last 4 { str, x, y, colour, t })
 //     .setViewSize(w, h)     CSS size of the view (for the effect cull radius), .setQuality(mul) spawn-count multiplier
 //     .stats()               { pool: [live, capacity, skipped] } for ?stats=1
 //     .dispose()
@@ -27,10 +37,24 @@
 //   registry                 the hooks recipe modules use: recipe(id, fn(fx, opts)), on(evType, fn(fx, ev)),
 //                            tick(fn(fx, w, simDt, fxDt)), draw(listName, fn(fx, w, list)) (last one wins), init(fn(fx))
 //   DEFAULTS                 stand-in handlers a later module may unregister (DEFAULTS.shot: a plain muzzle flash)
-//   registerFx(mod)          install a recipe module: it exports install(registry). fx/world.js is built in; a later
-//                            fx/weapons.js or fx/tech.js is added with registerFx(await import('./weapons.js')) or a
-//                            static import + registerFx call in the wiring code. Modules registered after an FxLayer was
-//                            made get their init hooks run on its next sync
+//   registerFx(mod)          install a recipe module: it exports install(registry). fx/world.js and fx/tech.js are built
+//                            in (tech.js replaces the stand-in drawers of w.clouds, w.decoys and w.puffs); fx/weapons.js
+//                            is added with a static import + registerFx call in the wiring code (or the gallery). The
+//                            built-ins install first whatever the order, so a later module's drawers always win; modules
+//                            registered after an FxLayer was made get their init hooks run on its next sync
+//   FQ, fqPut(quads)         the boxing-free frame-quad path for per-frame loops: fill the Float64Array FQ (shape, x, y, z,
+//                            sx, sy, rot, r, g, b, a, param, flat, minPx, seed) and call fqPut(fx.qOver | qUnder | qAlpha):
+//                            no double crosses a call (a double passed to a call V8 does not inline is boxed)
+//   PE, FxLayer.pe(style, colour)   the same for a particle spawn: PE = (x, h, y, vx, vh, vy, sizeMul). FxLayer.p, burst
+//                            and ringBurst fill PE themselves, so they draw exactly what Particles.emit would
+//
+// Event routing (90 section 6): FxLayer.event hands every event to the handlers registered for its type. world.js takes
+// the general, impact, contact, status, telegraph, mission (5.11) and campaign moments (warp, respawn, hit, shield,
+// arcDown, arcUp, station, boom, yield, lastStand, spark, focus, status, telegraph, collision, crash, ram, bonk, fling's
+// pose, bossPhase, flare, convoySafe, incoming, shieldPop, scanTick, scanDone, pickup, pickupSeen, gate, boardTick,
+// boarded, disabled, alarm, ui 'hail', mineBoom, pledge, fx 'confetti', text 'gold'); tech.js the item moments (gadget,
+// gadgetEnd, maneuver, maneuverEnd, smoke, decoyHit, trailLit, fling, denied 'blocked', ram for Bull Rush, the BRACE and
+// PATCH-UP reactions to hit / shield / collision, shot for Sucker Punch); fx/weapons.js the main-gun and heavy events.
 //
 // Coordinates: the recipe helpers below take sim-plane positions (x, y) and a height h; three.js gets (x, h, y).
 // Heights follow 60 3.6: decals -8..-6, ribbons -2, ships 0, shots 3, explosion cores and sparks 4..10.
@@ -38,18 +62,27 @@ import * as THREE from '../../../vendor/three.module.min.js';
 import { SHARED } from '../light.js';
 import { ANCHORS } from '../../sim/anchors.js';
 import { FACTIONS } from '../../sim/data.js';
-import { Particles, FxQuads, Lightning, Ribbons, Debris, Decals, SHAPE, GLYPH, fxSeed, fxRand, fxSign, hyp, pstyle, uniformsFrom } from './pools.js';
+import { Particles, FxQuads, Lightning, Ribbons, Debris, Decals, SHAPE, GLYPH, fxSeed, fxRand, fxRandN, FXR, hyp, pstyle, uniformsFrom } from './pools.js';
 import { ShieldBatch, newShieldState } from './shields.js';
 import { screenfx } from '../screenfx.js';
 import * as worldFx from './world.js';
+import { PE, AP, pePut, decalsUpdate } from './world.js';
+import * as techFx from './tech.js';
 
 const TAU = Math.PI * 2;
+const SMOKE_X = [-0.3, 0.2, -0.55], SMOKE_Z = [0.2, -0.25, -0.1];   // the stand-in smoke anchors (fractions of R0)
 
 // ---------------------------------------------------------------- registry
-const REG = { recipes: new Map(), ids: [], on: Object.create(null), ticks: [], drawNames: [], drawFns: [], inits: [], mods: new Set() };
+const REG = { recipes: new Map(), ids: [], on: Object.create(null), ticks: [], drawNames: [], drawFns: [], inits: [], mods: new Set(), owner: new Map(), cur: null };
 export const FX_IDS = REG.ids;
 export const registry = {
-  recipe(id, fn) { if (!REG.recipes.has(id)) REG.ids.push(id); REG.recipes.set(id, fn); },
+  // an id belongs to one module: a second module registering it would silently replace the first one's look
+  recipe(id, fn) {
+    const was = REG.owner.get(id);
+    if (was !== undefined && was !== REG.cur) console.warn(`fx: effect id '${id}' is registered by two modules; the later one wins`);
+    if (!REG.recipes.has(id)) REG.ids.push(id);
+    REG.recipes.set(id, fn); REG.owner.set(id, REG.cur);
+  },
   on(type, fn) { (REG.on[type] || (REG.on[type] = [])).push(fn); },
   off(type, fn) { const L = REG.on[type]; if (L) { const i = L.indexOf(fn); if (i >= 0) L.splice(i, 1); } },
   tick(fn) { REG.ticks.push(fn); },
@@ -57,9 +90,11 @@ export const registry = {
   init(fn) { REG.inits.push(fn); },
 };
 export function registerFx(mod) {
+  ensureBuiltins();   // the built-ins first, so a module registered before the first FxLayer still wins its drawers
   if (!mod || REG.mods.has(mod) || typeof mod.install !== 'function') return;
   REG.mods.add(mod);
-  mod.install(registry);
+  REG.cur = mod;
+  try { mod.install(registry); } finally { REG.cur = null; }
 }
 let builtins = false;
 function ensureBuiltins() {
@@ -67,7 +102,12 @@ function ensureBuiltins() {
   builtins = true;
   installLists(registry);
   registerFx(worldFx);
+  registerFx(techFx);
 }
+
+// the boxing-free frame-quad path lives in world.js (tech.js uses it too); re-exported here, with the particle-spawn
+// scratch PE (x, h, y, vx, vh, vy, sizeMul) that FxLayer.pe(style, colour?) reads
+export { FQ, fqPut, PE, AP } from './world.js';
 
 // ---------------------------------------------------------------- shared constants
 const C = (h) => new THREE.Color(h);
@@ -81,6 +121,7 @@ const COL = {
 };
 const EMPTY = Object.freeze({});
 const _a = { x: 0, y: 0, z: 0 };
+const PROW0 = Object.freeze([0, 0, 0]);   // "no prow anchor": the nose at R0 (frozen like ANCHORS, so reads stay monomorphic)
 
 // the largest point sprite the GPU draws (WebGL ALIASED_POINT_SIZE_RANGE[1]), or 0 when there is no renderer
 function readMaxPoint(r) {
@@ -96,6 +137,10 @@ export class FxLayer {
     const U = (this.U = uniformsFrom(opts.shared || SHARED));
     this.screen = opts.screen || screenfx;
     this.views = opts.views || null;
+    this.cache = opts.cache || null;
+    this.onCallout = opts.onCallout || null;
+    this.calloutT = -9; this.calloutN = 0;
+    this.calloutLog = []; for (let i = 0; i < 4; i++) this.calloutLog.push({ str: '', x: 0, y: 0, colour: '', t: -9 });
     if (opts.seed != null) fxSeed(opts.seed);
     this.root = new THREE.Group(); this.root.name = 'FxLayer';
     this.pAdd = new Particles(4500, true, U);
@@ -116,8 +161,11 @@ export class FxLayer {
     this.ext = {};                       // per-module state (pods, incoming warnings, ...)
     // scheduler: delayed beats without closures (fn refs + numbers)
     this.schedN = 0; this.schedFn = new Array(64).fill(null); this.schedD = new Float32Array(64 * 8);
-    this._lookup = (id) => this._ship(id);
-    this.debris.onTrail = (x, y, z, sc) => this.pAlpha.emit(worldFx.TRAIL_SMOKE, x, y, z, fxSign() * 6, 8, fxSign() * 6, 0.6 + sc * 0.08);
+    this.debris.onTrail = (x, y, z, sc) => {
+      fxRandN(2);
+      PE[0] = x; PE[1] = y; PE[2] = z; PE[3] = (FXR[0] * 2 - 1) * 6; PE[4] = 8; PE[5] = (FXR[1] * 2 - 1) * 6; PE[6] = 0.6 + sc * 0.08;
+      pePut(this.pAlpha, worldFx.TRAIL_SMOKE, null);
+    };
     this._inits = 0;
     this._runInits();
     this.maxPointSize = 400;
@@ -170,7 +218,7 @@ export class FxLayer {
       for (let i = 0; i < N.length; i++) { const L = w[N[i]]; if (L) F[i](this, w, L); }
     }
     this.bolts.update(fxDt, this.qOver);
-    this.decals.update(fxDt, this._lookup, this.qAlpha, this.qOver);
+    decalsUpdate(this.decals, fxDt, this);
     this.pAdd.update(fxDt); this.pAlpha.update(fxDt);
     this.qOver.update(fxDt); this.qUnder.update(fxDt); this.qAlpha.update(fxDt);
     this.ribbons.update(fxDt); this.debris.update(fxDt);
@@ -190,7 +238,7 @@ export class FxLayer {
     let r = this.byId.get(s.id);
     if (!r) {
       r = { id: s.id, ship: s, seen: this.frame, tracked, boomed: false, born: this.time, sh: null, dmg: null, pose: null, ex: null, st: null, tele: null,
-        x: s.x, y: s.y, a: s.a || 0, r: s.radius || 20 };
+        tech: null, ghost: 0, x: s.x, y: s.y, a: s.a || 0, r: s.radius || 20 };
       this.byId.set(s.id, r); this.recs.push(r);
       if (tracked) worldFx.onAppear(this, r);
     }
@@ -243,7 +291,23 @@ export class FxLayer {
   play(id, opts) {
     const fn = REG.recipes.get(id);
     if (!fn) return false;
-    fn(this, opts || EMPTY);
+    let o = opts || EMPTY;
+    // play() stages a look by writing timers and flags on opts.ship (fake ships of the gallery and dev pages). A ship
+    // of a live sim world (one with w.rng) is never written (90 3, 8.2): the recipe gets a stand-in copy of it (same
+    // id and pose, its own tech record), so a debug play() on the real game changes nothing the sim reads.
+    const s = o.ship, w = this.w;
+    if (s && w && w.rng && w.byId && w.byId.get(s.id) === s) o = { ...o, ship: { ...s, tech: s.tech ? { ...s.tech } : null, standIn: true } };
+    fn(this, o);
+    return true;
+  }
+  // A comic callout (60 5.1): 14 px outlined float text in the effect's colour, crew moments only (the caller checks),
+  // at most one per 0.8 s. calloutLog is a ring of the last four (newest at (calloutN - 1) % 4).
+  callout(str, x, y, colour) {
+    if (this.time - this.calloutT < 0.8) return false;
+    this.calloutT = this.time;
+    const e = this.calloutLog[this.calloutN++ % 4];
+    e.str = str; e.x = x; e.y = y; e.colour = colour; e.t = this.time;
+    if (this.onCallout) this.onCallout(str, x, y, colour);
     return true;
   }
   // ---------------------------------------------------------------- helpers for recipes (sim plane + height)
@@ -257,14 +321,21 @@ export class FxLayer {
     (alphaBlend ? this.qAlpha : y < 0 ? this.qUnder : this.qOver).frame(sh, x, y, z, sx, sy, rot, colour.r, colour.g, colour.b, alpha, prm, flat ? 1 : 0, minPx, 0);
   }
   // a particle at (x, h, y) with velocity (vx, vh, vy)
-  p(st, x, h, y, vx, vh, vy, sizeMul = 1, colour = null) { return (st.add ? this.pAdd : this.pAlpha).emit(st, x, h, y, vx, vh, vy, sizeMul, colour); }
+  p(st, x, h, y, vx, vh, vy, sizeMul = 1, colour = null) {
+    PE[0] = x; PE[1] = h; PE[2] = y; PE[3] = vx; PE[4] = vh; PE[5] = vy; PE[6] = sizeMul;
+    return pePut(st.add ? this.pAdd : this.pAlpha, st, colour);
+  }
+  // the same from the scratch PE (x, h, y, vx, vh, vy, sizeMul): per-frame emitters pass no doubles across a call
+  pe(st, colour = null) { return pePut(st.add ? this.pAdd : this.pAlpha, st, colour); }
   // n particles thrown from a point: speed jitter 0.25..1.25 (v1), within `cone` of `dir` (sim radians) when cone < PI
   burst(st, n, x, h, y, speed, up = 0.35, dir = 0, cone = Math.PI, ivx = 0, ivy = 0, sizeMul = 1, colour = null) {
     n = Math.round(n * this.quality);
     const P = st.add ? this.pAdd : this.pAlpha;
     for (let i = 0; i < n; i++) {
-      const a = cone >= Math.PI ? fxRand() * TAU : dir + fxSign() * cone, sp = speed * (0.25 + fxRand());
-      P.emit(st, x, h, y, Math.cos(a) * sp + ivx, (fxRand() - 0.3) * up * sp, Math.sin(a) * sp + ivy, sizeMul, colour);
+      fxRandN(3);
+      const a = cone >= Math.PI ? FXR[0] * TAU : dir + (FXR[0] * 2 - 1) * cone, sp = speed * (0.25 + FXR[1]);
+      PE[0] = x; PE[1] = h; PE[2] = y; PE[3] = Math.cos(a) * sp + ivx; PE[4] = (FXR[2] - 0.3) * up * sp; PE[5] = Math.sin(a) * sp + ivy; PE[6] = sizeMul;
+      pePut(P, st, colour);
     }
   }
   // n particles on a ring of radius r around (x, y), moving outward at speed
@@ -272,8 +343,10 @@ export class FxLayer {
     n = Math.round(n * this.quality);
     const P = st.add ? this.pAdd : this.pAlpha;
     for (let i = 0; i < n; i++) {
-      const a = fxRand() * TAU, c = Math.cos(a), s = Math.sin(a), sp = speed * (0.5 + fxRand() * 0.7);
-      P.emit(st, x + c * r, h, y + s * r, c * sp, (fxRand() - 0.3) * up * sp, s * sp, sizeMul, colour);
+      fxRandN(3);
+      const a = FXR[0] * TAU, c = Math.cos(a), s = Math.sin(a), sp = speed * (0.5 + FXR[1] * 0.7);
+      PE[0] = x + c * r; PE[1] = h; PE[2] = y + s * r; PE[3] = c * sp; PE[4] = (FXR[2] - 0.3) * up * sp; PE[5] = s * sp; PE[6] = sizeMul;
+      pePut(P, st, colour);
     }
   }
   q(st, x, h, y, sizeMul = 1, rot = 0, vx = 0, vh = 0, vy = 0, colour = null) { return this.pq(st.add, h).spawn(st, x, h, y, sizeMul, rot, vx, vh, vy, colour); }
@@ -308,9 +381,17 @@ export class FxLayer {
       this.debris.spawn(x, h, y, Math.cos(a) * sp, (fxRand() - 0.4) * sp * 0.4, Math.sin(a) * sp, s0 + (s1 - s0) * fxRand(), life * (0.7 + 0.3 * fxRand()), i % 2 ? colB : colA, stretch, i < trails);
     }
   }
-  // Anchor of a ship in three.js world coordinates: out = { x, y (height), z }. name: prow, stern, heavy, defense,
-  // engine, smoke, gun, station:<id>. Read from ANCHORS (hull-local, x forward, z starboard), scaled by radius / R0.
+  // Anchor of a ship in three.js world coordinates: out = { x, y (height), z }. Allocates nothing (per-frame callers). name: prow, stern, heavy, defense,
+  // engine, smoke, gun, drive (i: 0 starboard, 1 port, 2 between them), flank (i 0..3), station:<id>. Read from ANCHORS
+  // (hull-local, x forward, z starboard), scaled by radius / R0. A ship without the anchor gets a sensible stand-in.
   anchor(s, name, i = 0, out = _a) {
+    this.anchorF(s, name, i);
+    out.x = AP[0]; out.y = AP[1]; out.z = AP[2];
+    return out;
+  }
+  // The same into the scratch AP (x, y (height), z) for per-frame callers: storing a double into an object field
+  // boxes it, a typed array does not.
+  anchorF(s, name, i = 0) {
     const A = ANCHORS[s.model], R0 = A ? A.R0 : s.radius || 20, k = (s.radius || R0) / R0;
     let lx = 0, ly = 0, lz = 0;
     if (A) {
@@ -318,18 +399,26 @@ export class FxLayer {
       if (name === 'smoke') v = A.smoke && A.smoke[i % A.smoke.length];
       else if (name === 'engine') v = A.engines && A.engines.length ? A.engines[i % A.engines.length] : null;
       else if (name === 'gun' || name === 'muzzle') v = A.guns && A.guns.length ? A.guns[i % A.guns.length] : null;
-      else if (name === 'prow') v = A.prow || [R0, 0, 0];
-      else if (name === 'stern') v = A.stern || [-R0, 0, 0];
+      else if (name === 'prow') v = A.prow || PROW0;
+      else if (name === 'stern') v = A.stern || null;
       else if (name === 'heavy' || name === 'defense') v = A[name] || null;
-      if (v) { lx = v[0]; ly = v[1]; lz = v[2]; }
-      else if (name === 'smoke') { const d = A.dome ? A.dome[1] : 8; lx = [-0.3, 0.2, -0.55][i % 3] * R0; ly = 0.4 * d; lz = [0.2, -0.25, -0.1][i % 3] * R0; }
-      else if (name === 'engine') { lx = -R0; }
-    } else if (name === 'smoke') { lx = [-0.3, 0.2, -0.55][i % 3] * R0; ly = 0.3 * R0; lz = [0.2, -0.25, -0.1][i % 3] * R0; }
+      else if (name === 'flank') v = A.flank ? A.flank[i % A.flank.length] : null;
+      else if (name === 'drive' && A.drive && A.drive.length) {
+        if (i >= 2) { const a = A.drive[0], b = A.drive[A.drive.length - 1]; lx = (a[0] + b[0]) / 2; ly = (a[1] + b[1]) / 2; lz = (a[2] + b[2]) / 2; }
+        else v = A.drive[i % A.drive.length];
+      }
+      if (v) { lx = v[0]; ly = v[1]; lz = v[2]; if (v === PROW0) lx = R0; }
+      else if (name === 'smoke') { const d = A.dome ? A.dome[1] : 8; lx = SMOKE_X[i % 3] * R0; ly = 0.4 * d; lz = SMOKE_Z[i % 3] * R0; }
+      else if (name === 'engine' || name === 'stern') { lx = -R0; }
+      else if (name === 'drive' && !(A.drive && A.drive.length)) { lx = -0.75 * R0; lz = i >= 2 ? 0 : (i % 2 ? -0.35 : 0.35) * R0; }
+      else if (name === 'defense' || name === 'heavy') { lx = -0.3 * R0; ly = 0.3 * R0; }
+    } else if (name === 'smoke') { lx = SMOKE_X[i % 3] * R0; ly = 0.3 * R0; lz = SMOKE_Z[i % 3] * R0; }
     else if (name === 'prow') lx = R0;
     else if (name === 'stern' || name === 'engine') lx = -R0;
+    else if (name === 'drive') { lx = -0.75 * R0; lz = i >= 2 ? 0 : (i % 2 ? -0.35 : 0.35) * R0; }
+    else if (name === 'defense' || name === 'heavy') { lx = -0.3 * R0; ly = 0.3 * R0; }
     const c = Math.cos(s.a || 0), sn = Math.sin(s.a || 0);
-    out.x = s.x + (lx * c - lz * sn) * k; out.y = ly * k; out.z = s.y + (lx * sn + lz * c) * k;
-    return out;
+    AP[0] = s.x + (lx * c - lz * sn) * k; AP[1] = ly * k; AP[2] = s.y + (lx * sn + lz * c) * k;
   }
   // a sim station { lx, ly } (already in sim units) -> three.js coordinates; height from the dome
   stationPos(s, st, out = _a) {
@@ -343,6 +432,7 @@ export class FxLayer {
       'P+': f(this.pAdd, 4500), 'P~': f(this.pAlpha, 1350), 'Q+ over': [this.qOver.n, 1792, this.qOver.skipped], 'Q+ under': [this.qUnder.n, 512, this.qUnder.skipped],
       'Q~': [this.qAlpha.n, 768, this.qAlpha.skipped], ribbons: [this.ribbons.used, 96, this.ribbons.skipped], debris: [this.debris.n, 240, this.debris.skipped],
       domes: [this.shields.n, 48, this.shields.skipped], bolts: [this.bolts.n, 20, this.bolts.skipped],
+      'ship props': this.ext.tech ? this.ext.tech.pairStats() : [0, 6, 0],
     };
   }
   dispose() {

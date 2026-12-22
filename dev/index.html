@@ -15,7 +15,7 @@
   li { margin: 0 0 7px; }
   a { color: #ffe27a; text-decoration: none; font-weight: 700; }
   a:hover { text-decoration: underline; }
-  .more a { font-weight: 400; color: #c9b45e; font-size: 13px; margin-right: 8px; }
+  .more a { display: inline-block; font-weight: 400; color: #c9b45e; font-size: 13px; margin-right: 8px; }
   .what { display: block; color: #9aa6d6; font-size: 13px; }
 </style>
 </head>
@@ -45,6 +45,42 @@
       <span class="more"><a href="props.html?view=beacons">beacons</a><a href="props.html?view=weather">weather</a><a href="props.html?view=rocks">rocks</a><a href="props.html?view=structures">structures</a></span></li>
     <li><a href="fx.html">Effects</a><span class="what">Explosions, shields, statuses and screen shakes on a loop.</span>
       <span class="more"><a href="fx.html?shapes=1">shapes</a><a href="fx.html?grid=0">grid</a><a href="fx.html?stats=1">stats</a></span></li>
+    <li><a href="fxtech.html">Tech effects</a><span class="what">Shields, smoke, blinks, boings, rams and fire trails, scene by scene.</span>
+      <span class="more"><a href="fxtech.html?scene=brace">brace</a><a href="fxtech.html?scene=smokescreen">smokescreen</a><a href="fxtech.html?scene=ram">ram</a><a href="fxtech.html?scene=afterburn">afterburn</a><a href="fxtech.html?scene=statuses">statuses</a><a href="fxtech.html?scene=mission">mission</a><a href="fxtech.html?grid=0">grid</a></span></li>
+  </ul>
+</section>
+
+<section>
+  <h2>Weapons</h2>
+  <ul>
+    <li><a href="weapons.html">Firing range</a><span class="what">Every main gun and heavy, Mk I then Mk III, against three dummies. Click for sound.</span>
+      <span class="more"><a href="weapons.html?item=storm&amp;mk=3&amp;cycle=0">storm</a><a href="weapons.html?cycleItems=all">all 17 items</a><a href="weapons.html?team=enemy">enemy side</a><a href="weapons.html?targets=5&amp;ppu=0.5">five targets</a></span></li>
+    <li><a href="gallery.html?gallery=range&amp;item=storm&amp;mk=3">Gallery: range</a><span class="what">One item on the real sim, with the banner of what just happened.</span>
+      <span class="more"><a href="gallery.html?gallery=range&amp;item=storm&amp;mk=3&amp;team=enemy">enemy</a><a href="gallery.html?gallery=range&amp;item=storm&amp;mk=3&amp;targets=5">5 targets</a><a href="gallery.html?gallery=range&amp;item=smoke&amp;mk=3">smoke</a><a href="gallery.html?gallery=range&amp;item=blink&amp;mk=3">blink</a></span></li>
+    <li><a href="gallery.html?gallery=fx&amp;id=all">Gallery: every sparkle</a><span class="what">Every effect id, eight to a page ([ and ] turn pages).</span>
+      <span class="more"><a href="gallery.html?gallery=fx&amp;id=kegs.chain">one id</a><a href="gallery.html?gallery=sfx">sound test</a></span></li>
+  </ul>
+</section>
+
+<section>
+  <h2>Screens</h2>
+  <ul>
+    <li><a href="title.html">Title and station picker</a><span class="what">Join, pick a station, get ready, launch.</span>
+      <span class="more"><a href="title.html?save=1&amp;trophies=men,plush">with a save</a><a href="title.html?devs=pad0,pad1">two pads</a><a href="title.html?check=1">self-check</a></span></li>
+    <li><a href="swap.html">Swap stations</a><span class="what">Take turns: the name tags move, nothing else does.</span>
+      <span class="more"><a href="swap.html?p=1">solo</a><a href="swap.html?devs=pad0,kb1,kb2">three players</a><a href="swap.html?open=0">from flight</a><a href="swap.html?cards=1">role cards</a><a href="swap.html?check=1">self-check</a></span></li>
+    <li><a href="techbay.html?scene=lab">Tech bay and shipyard</a><span class="what">The tech grid, refits, buying hulls, with the 3D window.</span>
+      <span class="more"><a href="techbay.html?scene=upgrade">upgrade</a><a href="techbay.html?scene=yardtech">yard tech</a><a href="techbay.html?scene=ally">ally</a><a href="techbay.html?scene=wary">wary</a><a href="techbay.html?scene=refit">refit</a><a href="techbay.html?scene=yard">yard</a><a href="techbay.html?scene=yardally">yard ally</a><a href="techbay.html?scene=yardbig">big yard</a><a href="techbay.html?check=1">self-check</a></span></li>
+    <li><a href="board.html">Missions board and the oath</a><span class="what">Offer cards, briefings, the all-hands hold.</span>
+      <span class="more"><a href="board.html?screen=brief&amp;pick=1">brief</a><a href="board.html?screen=active">in progress</a><a href="board.html?screen=abandon">abandon</a><a href="board.html?screen=pledge1&amp;faction=plush&amp;players=3">oath</a><a href="board.html?check=1">self-check</a></span></li>
+  </ul>
+</section>
+
+<section>
+  <h2>Controls</h2>
+  <ul>
+    <li><a href="bindings.html">Bindings and seats</a><span class="what">Every button for every device and station, and the seat model.</span>
+      <span class="more"><a href="bindings.html?view=hints">hints</a><a href="bindings.html?view=panels">panels</a><a href="bindings.html?view=tokens">tokens</a><a href="bindings.html?view=menu">menu</a><a href="bindings.html?view=crew">crew</a></span></li>
   </ul>
 </section>
 
@@ -74,6 +110,8 @@
   <h2>The game</h2>
   <ul>
     <li><a href="../index.html">Play Galaxia Crew</a><span class="what">The real thing.</span></li>
+    <li><a href="play.html?players=3&amp;stats=1">Dev play harness</a><span class="what">The new renderer, HUD and camera on the real sim, flown by the autopilot.</span>
+      <span class="more"><a href="play.html?players=1">solo</a><a href="play.html?scenario=finale&amp;cls=3">finale</a><a href="play.html?scenario=none">campaign</a><a href="play.html?cam=1&amp;stats=1">camera boxes</a><a href="play.html?speed=8">speed 8</a></span></li>
   </ul>
 </section>
 

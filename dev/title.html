@@ -1,0 +1,225 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<link rel="icon" href="data:,">
+<title>Galaxia Crew: title screen preview</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #05061a; overflow: hidden; }
+  canvas { position: fixed; left: 0; top: 0; width: 100vw; height: 100vh; display: block; }
+</style>
+</head>
+<body>
+<canvas id="bg"></canvas>
+<canvas id="hud"></canvas>
+<script type="module">
+// Title screen with the station picker and game selector (src/ui/title.js), driven by the real Input (src/input.js)
+// and the real seat model (src/seats.js) in lobby mode. Join with each device: pad A or Start, WASD keyboard Space,
+// arrow keyboard Right Shift. Works with shot.mjs's fake pads ({"pads": 3}, {"pad": [0, "a"]}).
+//
+// URL: ?devs=pad0,kb1 (join these at start, in order)  &save=1|pirates (a saved crew to CONTINUE)  &trophies=men,plush
+//      &sound=1 (the "Sound starts..." note)  &ready=1 (everyone seated starts ready)  &check=1 (self-check: lobby
+//      seat fuzz through the screen's options, a layout probe at four sizes, the launch and new-over-save flows)
+// After a launch the role cards show (launch style), then a LAUNCHED banner; R (or __title.reset()) reopens.
+// window.__title = { input, crew, players, node, kit, launched, state(), reset() }; window.__titleCheck after check=1.
+import { Input } from '../src/input.js';
+import { makeCrew, join, problems, STATIONS } from '../src/seats.js';
+import { HudKit } from '../src/render/hudkit.js';
+import * as TI from '../src/ui/title.js';
+import * as SW from '../src/ui/swap.js';
+
+const Q = new URLSearchParams(location.search);
+const WANT = (Q.get('devs') || '').split(',').filter(Boolean);
+const SAVE = Q.get('save') ? { v: 2, origin: Q.get('save') === 'pirates' ? 'pirates' : 'adventurers', missionsDone: 5, gold: 340 } : null;
+const TROPHIES = (Q.get('trophies') || '').split(',').filter(Boolean);
+
+const bg = document.getElementById('bg'), hudCv = document.getElementById('hud');
+const kit = new HudKit(hudCv.getContext('2d'));
+const input = new Input(hudCv);
+const audio = { log: [], sfx(name, v, p, pan, a) { this.log.push(a && a.st ? `${name}:${a.st}` : name); if (this.log.length > 60) this.log.shift(); } };
+let crew = makeCrew(), players = [];
+const S = { node: null, cards: null, launched: null, t: 0, seated: false, launches: 0 };
+let W = 0, H = 0, dpr = 1;
+
+function resize() {
+  W = innerWidth; H = innerHeight; dpr = Math.min(2, devicePixelRatio || 1);
+  for (const cv of [bg, hudCv]) { cv.width = Math.round(W * dpr); cv.height = Math.round(H * dpr); }
+  kit.resize(W, H, dpr);
+}
+// A stand-in for the demo world: stars, a bunny planet in orbit, a little ship circling it (drawn every frame).
+let stars = null;
+function drawBackdrop(t) {
+  const c = bg.getContext('2d'), k = kit.k;
+  c.setTransform(dpr, 0, 0, dpr, 0, 0);
+  const g = c.createLinearGradient(0, 0, 0, H);
+  g.addColorStop(0, '#0d1236'); g.addColorStop(1, '#05061a');
+  c.fillStyle = g; c.fillRect(0, 0, W, H);
+  if (!stars) { let s = 3; const r = () => ((s = (s * 16807) % 2147483647) / 2147483647); stars = Array.from({ length: 420 }, () => [r(), r(), 0.5 + r() * 1.5, 0.3 + r() * 0.7, r()]); }
+  for (const [x, y, rr, a, d] of stars) { c.globalAlpha = a; c.fillStyle = '#fff'; c.beginPath(); c.arc(((x + t * 0.004 * d) % 1) * W, y * H, rr * Math.max(1, k * 0.8), 0, 7); c.fill(); }
+  c.globalAlpha = 1;
+  for (const [x, y, r, col] of [[0.2, 0.4, 0.5, 'rgba(120,70,200,0.25)'], [0.8, 0.3, 0.45, 'rgba(40,140,220,0.2)']]) {
+    const n = c.createRadialGradient(x * W, y * H, 0, x * W, y * H, r * W); n.addColorStop(0, col); n.addColorStop(1, 'rgba(0,0,0,0)');
+    c.fillStyle = n; c.fillRect(0, 0, W, H);
+  }
+  const px = W * 0.5, py = H * 0.45, pr = 150 * k;
+  c.fillStyle = 'rgba(255,190,240,0.15)'; c.beginPath(); c.arc(px, py, pr * 1.2, 0, 7); c.fill();
+  const pg = c.createRadialGradient(px - pr * 0.4, py - pr * 0.4, pr * 0.1, px, py, pr);
+  pg.addColorStop(0, '#ffe6f6'); pg.addColorStop(1, '#c46fa8'); c.fillStyle = pg;
+  for (const sx of [-1, 1]) { c.beginPath(); c.ellipse(px + sx * pr * 0.45, py - pr * 1.05, pr * 0.2, pr * 0.5, sx * 0.25, 0, 7); c.fill(); }
+  c.beginPath(); c.arc(px, py, pr, 0, 7); c.fill();
+  c.fillStyle = '#3a1630'; for (const sx of [-1, 1]) { c.beginPath(); c.arc(px + sx * pr * 0.32, py - pr * 0.1, pr * 0.07, 0, 7); c.fill(); }
+  const a = t * 0.5, sx = px + Math.cos(a) * pr * 1.9, sy = py + Math.sin(a) * pr * 0.7;
+  c.save(); c.translate(sx, sy); c.rotate(a + Math.PI / 2);
+  c.fillStyle = '#ffd34d'; c.strokeStyle = '#1b1147'; c.lineWidth = 2 * k;
+  c.beginPath(); c.moveTo(18 * k, 0); c.lineTo(-10 * k, -11 * k); c.lineTo(-6 * k, 0); c.lineTo(-10 * k, 11 * k); c.closePath(); c.fill(); c.stroke();
+  c.restore();
+}
+
+function openScreen() {
+  S.node = TI.openTitle({ crew, players, save: SAVE, trophies: TROPHIES, audio, audioHint: Q.get('sound') === '1',
+    onJoin: () => { input.kb2Active = players.some((p) => p.device.type === 'kb2'); },
+    onLeave: () => { input.kb2Active = players.some((p) => p.device.type === 'kb2'); },
+    start: (kind, origin) => {
+      S.launches++;
+      S.launched = { kind, origin, t: 0 };
+      S.cards = SW.roleCards(crew, players, { launch: true });
+    } });
+}
+function seatWanted() {
+  if (S.seated) return;
+  if (S.t < 1.5 && !WANT.every((id) => input.devices.get(id))) return;
+  for (const id of WANT) {
+    const d = input.devices.get(id);
+    if (!d || players.some((p) => p.device === d)) continue;
+    const seat = join(crew, true);
+    if (seat < 0) break;
+    players.push({ device: d, seat, roles: [] });
+  }
+  SW.seatPlayers(crew, players);
+  input.kb2Active = players.some((p) => p.device.type === 'kb2');
+  S.seated = true;
+  openScreen();
+  if (Q.get('ready') === '1') for (const p of players) S.node.st.ready[p.seat] = true;
+}
+function reset() { crew = makeCrew(); players = []; S.launched = null; S.cards = null; S.seated = false; S.t = 0; input.guard(); }
+
+let last = performance.now();
+function frame(now) {
+  requestAnimationFrame(frame);
+  const dt = Math.min(0.05, Math.max(0, (now - last) / 1000)); last = now;
+  S.t += dt;
+  input.poll(dt);
+  drawBackdrop(S.t);
+  if (!S.seated) seatWanted();
+  kit.begin();
+  if (!S.node) return;
+  if (!S.launched) {
+    TI.input(S.node, input, { dt, audio });
+    TI.draw(S.node, kit.ctx, { kit });
+  } else {
+    // after launch: the role cards over the dock the crew just picked, then a banner
+    TI.draw(S.node, kit.ctx, { kit });
+    const c = kit.ctx; kit.units();
+    c.fillStyle = 'rgba(4,6,18,0.55)'; c.fillRect(0, 0, kit.Wu, kit.Hu - 150);
+    S.launched.t += dt;
+    if (S.cards && SW.tickRoleCards(S.cards, dt) > 0) SW.drawRoleCards(S.cards, kit.ctx, { kit });
+    else {
+      kit.outlined(`LAUNCHED: ${S.launched.kind === 'continue' ? 'CONTINUE' : 'NEW GAME'} · ${S.launched.origin.toUpperCase()}`, kit.Wu / 2, kit.Hu / 2 - 60, 28, '#8dffa8');
+      kit.outlined('Press R to go back to the title', kit.Wu / 2, kit.Hu / 2 - 24, 15, '#cfe3ff');
+    }
+    if (input.kb1.p.KeyR) reset();
+  }
+  if (Q.get('debug') === '1') kit.text(`${JSON.stringify(crew.owner)} ready ${S.node.st.ready} · ${audio.log.slice(-4).join(' ')}`, 10, 12, 12, '#8ea0cc');
+}
+
+// ---------------------------------------------------------------- self-check (check=1)
+function runCheck() {
+  const out = { fuzz: 0, fuzzFails: [], layoutCases: 0, layoutFails: [], flows: [] };
+  const fakeDevs = ['pad0', 'pad1', 'kb1', 'kb2'].map((id) => ({ id, type: id.startsWith('pad') ? 'pad' : id, name: id, connected: true, menu: {}, p: {} }));
+  const mi = { devices: fakeDevs, menuOf: (d) => d.menu, global: {} };
+  // 1. lobby fuzz through the screen's options: join, leave (to empty and back), take, rotate, ready, game
+  const fc = makeCrew(), fp = [];
+  let started = null;
+  let node = TI.openTitle({ crew: fc, players: fp, save: SAVE, start: (k, o) => { started = [k, o]; } });
+  let seed = 9;
+  const rnd = () => ((seed = (seed * 16807) % 2147483647) / 2147483647);
+  for (let i = 0; i < 10000; i++) {
+    if (i % 4 === 0) TI.input(node, mi, { dt: 1 / 60 });
+    if (node.closed) { node = TI.openTitle({ crew: fc, players: fp, save: SAVE, start: () => {} }); continue; }
+    const opts = node.options.filter((o) => o.kind !== 'launch' && o.kind !== 'confirm');
+    if (!opts.length) continue;
+    TI.press(node, opts[Math.floor(rnd() * opts.length)].key);
+    out.fuzz++;
+    const pr = problems(fc, true);
+    if (pr) { out.fuzzFails.push(`${i}: ${pr}`); break; }
+    for (const p of fp) if (p.roles.join() !== STATIONS.filter((s) => fc.owner[s] === p.seat).join()) { out.fuzzFails.push(`${i}: roles out of step`); break; }
+  }
+  // 2. flows: solo launch at once; a crew of three counts down 1.5 s; new over a save asks, keep un-readies, start new launches
+  {
+    const c1 = makeCrew(), p1 = []; let got = null;
+    const n1 = TI.openTitle({ crew: c1, players: p1, save: null, start: (k, o) => { got = `${k}:${o}`; } });
+    TI.input(n1, mi, { dt: 1 / 60 });
+    TI.press(n1, 'join:pad0'); TI.press(n1, 'ready:0'); TI.input(n1, mi, { dt: 1 / 60 });
+    out.flows.push(['solo launches at once', got === 'new:adventurers']);
+    const c3 = makeCrew(), p3 = []; let g3 = null;
+    const n3 = TI.openTitle({ crew: c3, players: p3, save: SAVE, start: (k, o) => { g3 = `${k}:${o}`; } });
+    TI.input(n3, mi, { dt: 1 / 60 });
+    for (const id of ['pad0', 'pad1', 'kb1']) TI.press(n3, 'join:' + id);
+    const dealt = JSON.stringify(c3.owner) === '{"helm":0,"weapons":1,"eng":2}';
+    for (const s of [0, 1, 2]) TI.press(n3, 'ready:' + s);
+    TI.input(n3, mi, { dt: 1 / 60 });
+    const counting = n3.st.countT !== null && !g3;
+    for (let i = 0; i < 100; i++) TI.input(n3, mi, { dt: 1 / 60 });
+    out.flows.push(['three join and are dealt one station each', dealt]);
+    out.flows.push(['a crew counts down, then CONTINUE launches', counting && g3 === 'continue:' + SAVE?.origin || (!SAVE && g3 === 'new:adventurers')]);
+    const c4 = makeCrew(), p4 = []; let g4 = null;
+    const save = { v: 2, origin: 'adventurers', missionsDone: 5, gold: 340 };
+    const n4 = TI.openTitle({ crew: c4, players: p4, save, start: (k, o) => { g4 = `${k}:${o}`; } });
+    TI.input(n4, mi, { dt: 1 / 60 });
+    TI.press(n4, 'join:pad0'); TI.press(n4, 'game:new:pirates'); TI.press(n4, 'ready:0'); TI.input(n4, mi, { dt: 1 / 60 });
+    const asked = !!n4.st.confirm && n4.options[n4.back].key === 'keep' && !g4;
+    TI.press(n4, 'keep');
+    const kept = !n4.st.confirm && !n4.st.ready[0] && !g4;
+    TI.press(n4, 'ready:0'); TI.input(n4, mi, { dt: 1 / 60 }); TI.press(n4, 'startNew');
+    out.flows.push(['new over a save asks first (cursor on Keep my save)', asked], ['keep my save un-readies', kept], ['start new launches pirates', g4 === 'new:pirates']);
+  }
+  // 3. layout probe: inside the canvas at four sizes, every line-up, with and without a save, the pop-up too
+  const sizes = [[1280, 720], [1920, 1080], [1024, 768], [2560, 1080]];
+  let bad = null;
+  for (const [cw, chh] of sizes) {
+    kit.resize(cw, chh, 1);
+    kit.probe = (x, y, bw, bh) => { if (x < -0.5 || y < -0.5 || x + bw > kit.Wu + 0.5 || y + bh > kit.Hu + 0.5) bad = `(${x.toFixed(0)}, ${y.toFixed(0)}, ${bw.toFixed(0)}, ${bh.toFixed(0)})`; };
+    for (const n of [0, 1, 2, 3]) for (const sv of [null, { v: 2, origin: 'pirates', missionsDone: 12, gold: 1999 }]) for (const pop of [false, true]) {
+      const c2 = makeCrew(), p2 = [];
+      const nd = TI.openTitle({ crew: c2, players: p2, save: sv, trophies: ['men', 'pirates'], audioHint: true, start: () => {} });
+      TI.input(nd, { devices: fakeDevs.slice(0, 3), menuOf: (d) => d.menu, global: {} }, { dt: 1 / 60 });
+      for (let i = 0; i < n; i++) TI.press(nd, 'join:' + fakeDevs[i].id);
+      if (n) nd.st.ready[0] = true;
+      if (n > 1) nd.st.cur[1].row = 0;
+      if (pop && sv && n) { TI.press(nd, 'game:new:adventurers'); nd.st.confirm = true; }
+      bad = null;
+      kit.begin(); TI.draw(nd, kit.ctx, { kit });
+      out.layoutCases++;
+      if (bad && out.layoutFails.length < 20) out.layoutFails.push(`${cw}x${chh} n${n} save=${!!sv} pop=${pop}: ${bad}`);
+    }
+  }
+  kit.probe = null;
+  out.ok = !out.fuzzFails.length && !out.layoutFails.length && out.flows.every((f) => f[1]);
+  window.__titleCheck = out;
+  console.log('title check', JSON.stringify({ ok: out.ok, fuzz: out.fuzz, layoutCases: out.layoutCases, layoutFails: out.layoutFails.length, flows: out.flows }));
+  if (!out.ok) console.log('title check failures', JSON.stringify([...out.fuzzFails, ...out.layoutFails].slice(0, 12)));
+  resize();
+}
+
+addEventListener('resize', resize);
+resize();
+if (Q.get('check') === '1') runCheck();
+window.__title = { input, kit, audio, S, reset, TI, SW,
+  get crew() { return crew; }, get players() { return players; }, get node() { return S.node; }, get launched() { return S.launched; },
+  state: () => ({ owner: { ...crew.owner }, seats: players.map((p) => `${p.device.id}@${p.seat}:${p.roles.join('+')}`), ready: S.node ? S.node.st.ready.slice() : null,
+    game: S.node ? S.node.st.sel : null, counting: S.node ? S.node.st.countT : null, confirm: S.node ? !!S.node.st.confirm : null, text: S.node ? S.node.text : null,
+    msg: S.node && S.node.st.msg ? SW.PICK.plain(S.node.st.msg) : null, launched: S.launched, sounds: audio.log.slice(-8), problems: problems(crew, true) }) };
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

@@ -1,0 +1,521 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<link rel="icon" href="data:,">
+<title>Galaxia Crew: bindings and seats</title>
+<style>
+  :root { --bg: #070818; --card: #0e1230; --line: #232a5c; --dim: #8ea0cc; --label: #b9c7ee; --ink: #dfe6ff;
+          --helm: #5ad1ff; --weapons: #ff7a66; --eng: #ffd34d; --good: #8dffa8; --warn: #ff9a7a; }
+  * { box-sizing: border-box; }
+  body { margin: 0; padding: 22px 28px 40px; background: var(--bg); color: var(--ink);
+         font: 14px/1.4 "Arial Rounded MT Bold", "Nunito", "Varela Round", ui-rounded, "Trebuchet MS", system-ui, sans-serif; }
+  h1 { margin: 0; color: #ffd34d; font-size: 26px; }
+  h2 { margin: 26px 0 4px; font-size: 19px; color: #8fd0ff; }
+  h2 small, .sub { color: var(--dim); font-size: 13px; font-weight: 400; }
+  .top { display: flex; align-items: baseline; gap: 18px; flex-wrap: wrap; }
+  .badges { display: flex; gap: 8px; flex-wrap: wrap; margin: 10px 0 4px; }
+  .badge { padding: 3px 10px; border-radius: 12px; font-size: 13px; border: 1.5px solid; }
+  .ok { color: var(--good); border-color: rgba(141,255,168,.55); background: rgba(141,255,168,.08); }
+  .bad { color: var(--warn); border-color: rgba(255,154,122,.6); background: rgba(255,154,122,.1); }
+  .views a, .views span { color: #ffe27a; text-decoration: none; margin-right: 12px; font-size: 13px; }
+  .views span { color: var(--dim); }
+  .views a.on { color: #fff; border-bottom: 2px solid #ffe27a; }
+  .grid { display: grid; grid-template-columns: 150px repeat(3, minmax(0, 1fr)); gap: 8px; margin-top: 8px; }
+  .colhead { padding: 6px 12px; border-radius: 10px; background: #151a42; font-weight: 700; color: #fff; }
+  .colhead small { display: block; color: var(--dim); font-weight: 400; font-size: 12px; }
+  .rowhead { padding: 10px 10px; border-radius: 10px; background: #11163a; display: flex; flex-direction: column; gap: 4px; }
+  .rowhead b { font-size: 14px; color: #fff; }
+  .roles { display: flex; gap: 4px; flex-wrap: wrap; }
+  .pill { font-size: 11px; padding: 1px 7px; border-radius: 9px; color: #0a1024; font-weight: 700; }
+  .cell { background: var(--card); border: 1.5px solid var(--line); border-radius: 10px; padding: 8px 10px 6px; min-width: 0; }
+  .cell canvas, .wide canvas { display: block; }
+  .foot { color: var(--dim); font-size: 12px; margin-top: 2px; display: flex; justify-content: space-between; gap: 8px; }
+  .foot .tick { color: var(--good); }
+  .foot .cross { color: var(--warn); }
+  .wide { background: var(--card); border: 1.5px solid var(--line); border-radius: 12px; padding: 10px 12px; margin-top: 8px; overflow-x: auto; }
+  .panels { display: grid; grid-template-columns: 110px repeat(2, max-content); gap: 8px 14px; align-items: center; }
+  .panels .lab { color: var(--label); font-size: 12px; }
+  .crew { display: grid; grid-template-columns: 1fr; gap: 10px; }
+  .ops { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; margin: 6px 0; }
+  .ops button { font: inherit; font-size: 13px; color: #fff; background: #1b2256; border: 1.5px solid #3a4590; border-radius: 8px;
+                padding: 3px 10px; cursor: pointer; }
+  .ops button:hover { background: #26307a; }
+  .ops .sep { width: 1px; height: 20px; background: var(--line); margin: 0 4px; }
+  .result { color: #ffe27a; font-weight: 700; min-height: 20px; }
+  .hidden { display: none; }
+</style>
+</head>
+<body>
+<div class="top">
+  <h1>Bindings and seats</h1>
+  <span class="sub">src/bindings.js · src/seats.js · 70-ux 1.3 to 1.6, 2.2 · chips drawn with hudkit.js exactly as the dock draws them</span>
+</div>
+<div class="badges" id="badges"></div>
+<div class="views" id="views"></div>
+
+<section id="s-hints">
+  <h2>Hint lists <small>every device × station combination (70 1.6). Items with a coloured underline belong to that station; gold words need that tech fitted.</small></h2>
+  <div class="grid" id="hints"></div>
+</section>
+
+<section id="s-panels">
+  <h2>Dock panel chips <small>what each panel prints for its owner's device and layout (70 1.6 panel tables)</small></h2>
+  <div class="wide"><canvas id="panels"></canvas></div>
+</section>
+
+<section id="s-tokens">
+  <h2>Verb tokens <small>the chip a {token} in a message or coach card becomes (70 3.11), for a seat on that device holding that combination</small></h2>
+  <div class="wide"><canvas id="tokens"></canvas></div>
+</section>
+
+<section id="s-menu">
+  <h2>Menu verbs, joining and the rail <small>70 1.5, 2.4, 3.3 · per device, never merged on the swap screen</small></h2>
+  <div class="wide"><canvas id="menu"></canvas></div>
+</section>
+
+<section id="s-crew">
+  <h2>Crew playground <small>seats.js live: join, leave, take, rotate, deal; every line-up keeps one owner per station</small></h2>
+  <div class="wide">
+    <div class="ops" id="ops"></div>
+    <div class="result" id="result"></div>
+    <canvas id="crew"></canvas>
+  </div>
+</section>
+
+<script type="module">
+// Dev preview for src/bindings.js and src/seats.js (AW3). No game needed.
+// URL: ?view=all|hints|panels|tokens|menu|crew   &tech=long|mixed|none (fitted items: longest names, a mix, a stock ship)
+//      &solo=1 (one player: "add a player")   &devs=pad,kb1,kb2 (devices offered in the crew playground)
+//      &ops=join:pad,join:kb1,take:1:helm,rotate (script the playground; ops: join:<dev> leave:<seat> take:<seat>:<station>
+//           rotate deal lobby)
+// window.__bind = { B, S, crew, devs, op(str), problems, fuzz, ready } for shot.mjs evals.
+import * as B from '../src/bindings.js';
+import * as S from '../src/seats.js';
+import { HudKit, ROLE_COLOR, ROLE_NAME, SEAT_COLOR, COL } from '../src/render/hudkit.js';
+
+const Q = new URLSearchParams(location.search);
+const VIEW = Q.get('view') || 'all';
+const SOLO = Q.get('solo') === '1';
+const TECHS = {
+  long: { heavy: { id: 'dragonfire', mk: 3 }, defense: { id: 'aegis', mk: 2 }, drive: { id: 'ram', mk: 1 } },
+  mixed: { heavy: { id: 'swarm', mk: 1 }, defense: { id: 'nanostitch', mk: 2 }, drive: { id: 'blink', mk: 3 } },
+  none: { heavy: null, defense: null, drive: null },
+};
+const TECH_KEY = TECHS[Q.get('tech')] ? Q.get('tech') : 'long';
+const TECH = TECHS[TECH_KEY];
+const DPR = Math.min(2, devicePixelRatio || 1);
+const DEV_NAME = { pad: 'Controller', kb1: 'Keyboard 1', kb2: 'Keyboard 2' };
+const DEV_SUB = { pad: 'standard gamepad', kb1: 'WASD + mouse', kb2: 'arrow keys' };
+const GLYPH = { glyph: true };
+const LABEL = '#b9c7ee', GOLD = '#ffe27a', SWAPC = '#ffd34d';
+
+// ------------------------------------------------------------------ canvas helpers (HudKit at k = 1)
+const measureKit = new HudKit(document.createElement('canvas').getContext('2d'));
+measureKit.k = 1;
+function kitFor(cv, w, h) {
+  cv.width = Math.round(w * DPR); cv.height = Math.round(h * DPR);
+  cv.style.width = w + 'px'; cv.style.height = h + 'px';
+  const kit = new HudKit(cv.getContext('2d'));
+  kit.resize(w, h, DPR); kit.k = 1; kit.Wu = w; kit.Hu = h;
+  kit.begin();
+  return kit;
+}
+const chipsW = (kit, chips) => chips.reduce((s, ch) => s + kit.chipWidth(ch, GLYPH) + 4, 0);
+function drawChips(kit, chips, x, y, ring) {
+  for (const ch of chips) x += (ring ? kit.holdChip(ch, x, y, 0.62, GLYPH) : kit.chip(ch, x, y, GLYPH)) + 4;
+  return x;
+}
+
+// A hint strip: chip(s) then the word, items wrapped to W, a role-coloured underline under each item.
+const LH = 31, WS = 13;
+function layoutStrip(items, W) {
+  const L = [];
+  let x = 0, y = 0;
+  for (const it of items) {
+    const w = chipsW(measureKit, it.chips) + 2 + measureKit.measure(it.word, WS, 600);
+    if (x > 0 && x + w > W) { x = 0; y += LH; }
+    L.push({ it, x, y, w });
+    x += w + 20;
+  }
+  return { L, h: y + LH };
+}
+function drawStrip(kit, lay, ox, oy) {
+  const c = kit.ctx;
+  lay.L.forEach(({ it, x, y, w }, i) => {
+    const cy = oy + y + 13, x0 = ox + x;
+    const xx = drawChips(kit, it.chips, x0, cy, it.ring);
+    const col = it.key === 'crew' ? SWAPC : it.tech ? GOLD : LABEL;
+    kit.text(it.word, xx + 2, cy + 0.5, WS, col, 'left', 600);
+    if (it.role) { c.globalAlpha = 0.75; c.fillStyle = ROLE_COLOR[it.role]; c.fillRect(x0, cy + 13, w, 2); c.globalAlpha = 1; }
+    const nx = lay.L[i + 1];
+    if (nx && nx.y === y) kit.text('·', ox + x + w + 10, cy, 14, '#5b6694', 'center', 700);
+  });
+}
+
+// ------------------------------------------------------------------ badges and view links
+const problems = B.bindingProblems();
+function fuzz(n = 10000, seed = 5) {
+  let s = seed >>> 0;
+  const rnd = () => ((s = (Math.imul(s, 1664525) + 1013904223) >>> 0) / 4294967296);
+  let bad = 0;
+  for (const lobby of [false, true]) {
+    const c = S.makeCrew();
+    if (!lobby) S.join(c);
+    for (let i = 0; i < n; i++) {
+      const op = (rnd() * 5) | 0, seat = (rnd() * 3) | 0, st = S.STATIONS[(rnd() * 3) | 0];
+      if (op === 0) S.join(c, lobby); else if (op === 1) S.leave(c, seat, lobby); else if (op === 2) S.take(c, seat, st);
+      else if (op === 3) S.rotate(c); else S.deal(c);
+      if (S.problems(c, lobby)) bad++;
+    }
+  }
+  return bad;
+}
+const fuzzBad = fuzz();
+const badge = (ok, txt) => `<span class="badge ${ok ? 'ok' : 'bad'}">${ok ? '✓' : '✗'} ${txt}</span>`;
+document.getElementById('badges').innerHTML = [
+  badge(problems.length === 0, problems.length ? `${problems.length} binding problems: ${problems.slice(0, 3).join('; ')}` : '21 tables, no conflicts, every required verb bound'),
+  badge(fuzzBad === 0, `seats fuzz: 2 × 10,000 operations, ${fuzzBad} broken line-ups`),
+  badge(true, `tech: ${TECH_KEY}${SOLO ? ' · one player' : ''}`),
+].join('');
+const vlink = (v, t) => `<a href="?${new URLSearchParams({ ...Object.fromEntries(Q), view: v })}" class="${VIEW === v ? 'on' : ''}">${t}</a>`;
+const tlink = (t) => `<a href="?${new URLSearchParams({ ...Object.fromEntries(Q), tech: t })}" class="${TECH_KEY === t ? 'on' : ''}">${t}</a>`;
+document.getElementById('views').innerHTML = ['all', 'hints', 'panels', 'tokens', 'menu', 'crew'].map((v) => vlink(v, v)).join('') +
+  '<span>tech:</span>' + ['long', 'mixed', 'none'].map(tlink).join('') +
+  `<a href="?${new URLSearchParams({ ...Object.fromEntries(Q), solo: SOLO ? '0' : '1' })}">${SOLO ? 'crew' : 'solo'}</a>`;
+for (const id of ['hints', 'panels', 'tokens', 'menu', 'crew']) if (VIEW !== 'all' && VIEW !== id) document.getElementById('s-' + id).classList.add('hidden');
+
+// ------------------------------------------------------------------ hint lists
+const rolePills = (roles) => `<div class="roles">${roles.map((r) => `<span class="pill" style="background:${ROLE_COLOR[r]}">${ROLE_NAME[r]}</span>`).join('')}</div>`;
+function buildHints() {
+  const g = document.getElementById('hints');
+  let h = '<div></div>' + B.DEVICES.map((d) => `<div class="colhead">${DEV_NAME[d]}<small>${DEV_SUB[d]}</small></div>`).join('');
+  for (const c of B.COMBOS) {
+    h += `<div class="rowhead"><b>${B.COMBO_NAME[c]}</b>${rolePills(B.COMBO_ROLES[c])}</div>`;
+    for (const d of B.DEVICES) h += `<div class="cell" data-d="${d}" data-c="${c}"><canvas></canvas><div class="foot"></div></div>`;
+  }
+  g.innerHTML = h;
+}
+function drawHints() {
+  for (const cell of document.querySelectorAll('#hints .cell')) {
+    const d = cell.dataset.d, c = cell.dataset.c, t = B.BINDINGS[d][c];
+    const W = cell.clientWidth - 22;
+    const items = B.hintList(d, c, { tech: TECH, solo: SOLO });
+    const lay = layoutStrip(items, W);
+    const kit = kitFor(cell.querySelector('canvas'), W, lay.h + 4);
+    drawStrip(kit, lay, 0, 2);
+    const p = B.tableProblems(t);
+    const free = d === 'pad' ? (t.unused.length ? 'free: ' + [...new Set(t.unused.map((i) => B.chipLabel('pad', i)))].join(', ') : 'every button used')
+      : `${t.smart ? 'shared' : 'dedicated'} engineering` ;
+    cell.querySelector('.foot').innerHTML = `<span>${t.roles.includes('eng') || d === 'pad' ? free : 'one meaning per key'}</span>` +
+      (p.length ? `<span class="cross">✗ ${p.join('; ')}</span>` : '<span class="tick">✓ no conflicts</span>');
+  }
+}
+
+// ------------------------------------------------------------------ dock panel chips
+const PANEL_ROWS = [
+  ['helm', 'HELM', [['helm', 'no weapons'], ['pilotGunner', 'also weapons']]],
+  ['weapons', 'WEAPONS', [['weapons', 'no helm'], ['pilotGunner', 'also helm']]],
+  ['eng', 'ENGINEERING', [['eng', 'dedicated'], ['captain', 'shared']]],
+];
+function panelLines(role, p) {
+  // -> rows of [label, chips[], word, ring]
+  if (role === 'helm') return [
+    ['header', p.head ? [p.head[0]] : [], p.head ? p.head[1] : ''],
+    ['hint row', null, null, false, p.row],
+    ['WARP', [p.warp], 'warp map'], ['maneuver', [p.man], 'when a drive is fitted'], ['hail', [p.hail], 'prompt'],
+  ];
+  if (role === 'weapons') return [
+    ['header', p.head ? [p.head[0]] : [], p.head ? p.head[1] : '(the guns follow the arrows)'],
+    ['main gun', [p.fire], 'hold to fire'], ['heavy', [p.heavy], 'when a heavy is fitted'], ['target part', [p.sub], 'HULL > ENGINE > ...'],
+  ];
+  return [
+    ['header', p.head ? [p.head[0]] : [], p.head ? p.head[1] : '(no cursor)'],
+    ['power', p.keys || [], p.keys ? (p.cursor ? 'direct + cursor' : 'direct +1 per row') : 'cursor rows'],
+    ['cell', p.cell ? [p.cell] : ['►'], p.cell ? 'hold 0.5 s' : 'a cursor row: right burns', !!p.cell],
+    ['focus', p.focus, p.focus.length === 2 ? 'aft / fore' : 'cycle EVEN > FORE > AFT'],
+    ['repair', [p.repair], p.pick ? 'hold · pick shown' : 'hold · auto', true], ['gadget', [p.gadget], 'when a defense is fitted'],
+  ];
+}
+function drawPanels() {
+  const cv = document.getElementById('panels');
+  const colW = 314, pad = 10, rowH = 25, cx0 = 84;   // chips start 84u into a panel
+  const blockH = (role) => 34 + panelLines(role, B.panelChips('pad', 'captain')[role]).length * rowH + 2;
+  const avail = cv.parentElement.clientWidth - 26;
+  const wide = avail >= 6 * (colW + pad) - pad;
+  // cells: [x, y, role, device, combo, what]; heads: [text, x, y, color, icon]
+  const cells = [], heads = [];
+  let H = 0, W = 0;
+  if (wide) {   // stations as rows, devices side by side
+    W = 6 * (colW + pad) - pad;
+    B.DEVICES.forEach((d, i) => heads.push([DEV_NAME[d], i * 2 * (colW + pad) + colW + pad / 2, 12, '#fff', null, 2 * colW + pad]));
+    let y = 34;
+    for (const [role, name, layouts] of PANEL_ROWS) {
+      heads.push([name + ' panel', 24, y + 10.5, ROLE_COLOR[role], role]);
+      y += 26;
+      let x = 0;
+      for (const d of B.DEVICES) for (const [combo, what] of layouts) { cells.push([x, y, role, d, combo, what]); x += colW + pad; }
+      y += blockH(role) + 14;
+    }
+    H = y;
+  } else {      // one band per device: the three panels side by side, one row per layout
+    W = 3 * (colW + pad) - pad;
+    const bh = Math.max(...PANEL_ROWS.map(([r]) => blockH(r)));
+    let y = 0;
+    for (const d of B.DEVICES) {
+      heads.push([DEV_NAME[d], W / 2, y + 12, '#fff', null, W]);
+      y += 30;
+      for (let k = 0; k < 2; k++) {
+        PANEL_ROWS.forEach(([role, , layouts], j) => cells.push([j * (colW + pad), y, role, d, layouts[k][0], `${layouts[k][1]} · ${role === 'eng' ? 'ENGINEERING' : role.toUpperCase()}`]));
+        y += bh + 10;
+      }
+      y += 10;
+    }
+    H = y;
+  }
+  const kit = kitFor(cv, W, H), c = kit.ctx;
+  for (const [text, x, y, col, icon, span] of heads) {
+    if (icon) { kit.icon(icon, 10, y, 16, col); kit.text(text, x, y, 14, col, 'left', 700); continue; }
+    kit.text(text, x, y, 15, col, 'center', 700);
+    c.fillStyle = '#232a5c'; c.fillRect(x - span / 2 + 8, y + 12, span - 16, 1.5);
+  }
+  for (const [x, y, role, d, combo, what] of cells) {
+    const p = B.panelChips(d, combo)[role];
+    kit.panel(x, y, colW, blockH(role), ROLE_COLOR[role]);
+    kit.text(what, x + 10, y + 14, 12, COL.dim, 'left', 700);
+    let yy = y + 38;
+    for (const [label, chips, word, ring, row] of panelLines(role, p)) {
+      kit.text(label, x + 10, yy, 12, LABEL, 'left', 700);
+      if (row) {
+        let xx = x + cx0;
+        for (const [ch, w] of row) { xx = drawChips(kit, [ch], xx, yy, false) + 2; kit.text(w, xx, yy + 0.5, 12, '#fff', 'left', 600); xx += kit.measure(w, 12, 600) + 12; }
+      } else {
+        const xx = chips && chips.length ? drawChips(kit, chips, x + cx0, yy, ring) : x + cx0;
+        if (word) kit.text(word, xx + 2, yy + 0.5, 12, chips && chips.length ? '#fff' : COL.dim, 'left', 600);
+      }
+      yy += rowH;
+    }
+  }
+}
+
+// ------------------------------------------------------------------ verb tokens
+function drawTokens() {
+  const cv = document.getElementById('tokens');
+  const toks = B.TOKENS, lab = 190, rowH = 27;
+  const col = Math.max(62, Math.min(80, Math.floor((cv.parentElement.clientWidth - 28 - lab) / toks.length)));
+  const tight = col < 76;   // drop the braces in the column heads
+  const W = lab + toks.length * col, H = 40 + B.DEVICES.length * B.COMBOS.length * rowH + 8;
+  const kit = kitFor(cv, W, H), c = kit.ctx;
+  toks.forEach((t, i) => {
+    const role = { hail: 'helm', thrust: 'helm', brake: 'helm', maneuver: 'helm', warp: 'helm', fire: 'weapons', heavy: 'weapons', sub: 'weapons' }[t]
+      || (['power', 'repair', 'focusFore', 'focusAft', 'gadget', 'cell'].includes(t) ? 'eng' : null);
+    kit.text(tight ? t : `{${t}}`, lab + i * col + col / 2, 16, 12, role ? ROLE_COLOR[role] : SWAPC, 'center', 700);
+  });
+  let y = 40;
+  B.DEVICES.forEach((d, di) => {
+    B.COMBOS.forEach((cb, ci) => {
+      if (ci % 2 === 0) { c.fillStyle = 'rgba(255,255,255,0.03)'; c.fillRect(0, y - 2, W, rowH); }
+      if (ci === 0) kit.text(DEV_NAME[d], 8, y + 11, 13, '#fff', 'left', 700);
+      kit.text(B.COMBO_NAME[cb], 88, y + 11, 12, LABEL, 'left', 600);
+      toks.forEach((t, i) => {
+        const ch = B.tokenChips(d, cb, t);
+        const cx = lab + i * col + col / 2;
+        if (!ch) { kit.text('–', cx, y + 11, 12, '#3d4677', 'center', 600); return; }
+        const w = chipsW(kit, ch) - 4;
+        const ring = (t === 'repair') || (t === 'cell' && ch[0] !== 'D-pad');
+        drawChips(kit, ch, cx - w / 2, y + 11, ring);
+      });
+      y += rowH;
+    });
+    if (di < 2) { c.fillStyle = '#232a5c'; c.fillRect(0, y - 2, W, 1.5); }
+  });
+}
+
+// ------------------------------------------------------------------ menu verbs
+function drawMenu() {
+  const cv = document.getElementById('menu');
+  const cols = ['nav', 'ok', 'back', 'alt', 'alt2', 'prev', 'next', 'start', 'crew', 'join', 'leave'];
+  const head = { nav: 'move', ok: 'ok', back: 'back', alt: 'alt (rotate)', alt2: 'alt2', prev: 'prev', next: 'next', start: 'start', crew: 'swap', join: 'join', leave: 'hold: leave' };
+  const lab = 250, col = 84, rowH = 32;
+  const rows = [['pad', 'Controller'], ['kb1', 'Keyboard 1 (WASD + mouse)'], ['kb2', 'Keyboard 2 (arrow keys)'], ['global', 'Global keys (no device)'], ['borrow', 'Keyboard 1 while kb2 is out']];
+  const W = lab + cols.length * col, H = 36 + rows.length * rowH + 92;
+  const kit = kitFor(cv, W, H), c = kit.ctx;
+  cols.forEach((k, i) => kit.text(head[k], lab + i * col + col / 2, 14, 12, LABEL, 'center', 700));
+  let y = 38;
+  for (const [d, name] of rows) {
+    kit.text(name, 8, y + 10, 13, '#fff', 'left', 700);
+    cols.forEach((k, i) => {
+      const cx = lab + i * col + col / 2;
+      let chips = [];
+      if (d === 'borrow') {
+        const m = B.KB1_BORROW.menu;
+        if (k === 'nav') chips = ['Arrows']; else if (m[k]) chips = m[k].map((inp) => B.chipLabel('kb2', inp));
+      } else if (d === 'global') {
+        if (B.MENU_CHIPS.global[k]) chips = [B.MENU_CHIPS.global[k]];
+      } else if (k === 'join') chips = [B.JOIN[d].chip];
+      else if (k === 'leave') chips = [B.MENU_CHIPS[d].back];
+      else if (B.MENU_CHIPS[d][k]) chips = [B.MENU_CHIPS[d][k]];
+      if (!chips.length) { kit.text('–', cx, y + 10, 12, '#3d4677', 'center', 600); return; }
+      const w = chipsW(kit, chips) - 4;
+      drawChips(kit, chips, cx - w / 2, y + 10, k === 'leave');
+    });
+    if (d === 'borrow') {
+      const x0 = lab + 3 * col + 8;
+      c.fillStyle = 'rgba(14,18,48,1)'; c.fillRect(x0 - 4, y - 2, 4 * col, 24);
+      const xx = drawChips(kit, B.KB1_BORROW.flight.warp.map((i) => B.chipLabel('kb1', i)), x0, y + 10, false);
+      kit.text('also opens the warp map in flight', xx + 2, y + 10.5, 12, COL.dim, 'left', 600);
+    }
+    y += rowH;
+  }
+  // the rail (3.3): swap and pause chips per device type, and the device names of the bench
+  y += 14;
+  c.fillStyle = 'rgba(6,9,24,0.92)'; c.fillRect(0, y, W, 28);
+  kit.icon('swap', 18, y + 14, 16, SWAPC);
+  kit.text('SWAP STATIONS', 32, y + 14.5, 14, SWAPC, 'left', 700);
+  let x = 32 + kit.measure('SWAP STATIONS', 14, 700) + 10;
+  for (const d of B.DEVICES) x = drawChips(kit, [B.SWAP_CHIP[d]], x, y + 14) + 4;
+  x += 20;
+  kit.text('PAUSE', x, y + 14.5, 12, COL.dim, 'left', 700);
+  x += kit.measure('PAUSE', 12, 700) + 8;
+  for (const ch of [...new Set(B.DEVICES.map((d) => B.PAUSE_CHIP[d]))]) x = drawChips(kit, [ch], x, y + 14) + 4;
+  x += 26;
+  kit.text('bench:', x, y + 14.5, 12, COL.dim, 'left', 600);
+  x += 46;
+  for (const d of B.DEVICES) { kit.text(B.deviceLabel(d === 'pad' ? { type: 'pad', index: 0 } : d), x, y + 14.5, 13, LABEL, 'left', 600); x += kit.measure(B.deviceLabel(d === 'pad' ? { type: 'pad', index: 0 } : d), 13, 600) + 22; }
+  y += 44;
+  kit.text(`Holds: energy cell ${B.HOLD.cell} s · trigger safety ${B.HOLD.safety} s · leave the crew ${B.HOLD.leave} s · a back tap is under ${B.HOLD.backTap} s`, 8, y, 12, COL.dim, 'left', 600);
+}
+
+// ------------------------------------------------------------------ crew playground
+const DEV_OFFER = (Q.get('devs') || 'pad,kb1,kb2').split(',').filter((d) => B.DEVICES.includes(d));
+const crew = S.makeCrew();
+const devs = [null, null, null];   // device type per seat
+let lobby = false, result = '';
+const SEAT_NAME = ['P1●', 'P2▲', 'P3■'];
+const RN = { helm: 'HELM', weapons: 'WEAPONS', eng: 'ENGINEERING' };
+function lineup() {
+  const n = S.count(crew);
+  if (n === 0) return 'Join with up to 3 players. Controllers recommended!';
+  if (n === 1) return 'Solo captain: you run every station.';
+  if (n === 3) return 'One station each. Nice and tidy.';
+  return S.seats(crew).map((i) => `${SEAT_NAME[i]}: ${S.roles(crew, i).map((r) => RN[r]).join(' + ')}`).join('   ·   ');
+}
+function op(str) {
+  const done = apply(str);
+  drawCrew();
+  return done;
+}
+function apply(str) {
+  const [name, a, b] = str.split(':');
+  if (name === 'join') {
+    const d = B.DEVICES.includes(a) ? a : 'pad';
+    if (devs.includes(d) && d !== 'pad') { result = 'That keyboard is already aboard.'; return false; }
+    const i = S.join(crew, lobby);
+    if (i < 0) { result = 'The crew is full (three seats).'; return false; }
+    devs[i] = d;
+    result = `${SEAT_NAME[i]} joins the crew on ${S.roles(crew, i).map((r) => RN[r]).join(' + ')}!`;
+  } else if (name === 'leave') {
+    const r = S.leave(crew, +a, lobby);
+    if (!r) { result = crew.on[+a] ? 'Somebody has to fly this thing!' : 'Nobody sits in that seat.'; return false; }
+    devs[+a] = null;
+    result = `${SEAT_NAME[+a]} left.` + r.moved.map(([s, to]) => (to >= 0 ? ` ${SEAT_NAME[to]} takes ${RN[s]}.` : '')).join('');
+  } else if (name === 'take') {
+    const r = S.take(crew, +a, b);
+    if (!r) { result = crew.on[+a] ? 'That one is already yours. Pick a different station to trade for it.' : 'Join first, then pick a station.'; return false; }
+    result = `${SEAT_NAME[+a]} takes ${RN[b]}.` + (r.gave ? ` ${SEAT_NAME[r.from]} gets ${RN[r.gave]}.` : '');
+  } else if (name === 'rotate') {
+    if (!S.rotate(crew)) { result = 'Rotate needs two or more players.'; return false; }
+    result = 'Everybody shuffles along one seat!';
+  } else if (name === 'deal') { S.deal(crew); result = 'Dealt the usual line-up.'; }
+  else if (name === 'lobby') { lobby = !lobby; result = lobby ? 'Lobby mode: join and leave re-deal until somebody picks.' : 'Running game: joins take from the busiest seat.'; }
+  else return false;
+  return true;
+}
+function buildOps() {
+  const el = document.getElementById('ops');
+  let h = '';
+  for (const d of DEV_OFFER) h += `<button data-op="join:${d}">join ${DEV_NAME[d]}</button>`;
+  h += '<span class="sep"></span>';
+  for (let i = 0; i < 3; i++) h += `<button data-op="leave:${i}">P${i + 1} leaves</button>`;
+  h += '<span class="sep"></span>';
+  for (let i = 0; i < 3; i++) for (const s of S.STATIONS) h += `<button data-op="take:${i}:${s}">P${i + 1} takes ${s === 'eng' ? 'ENG' : RN[s]}</button>`;
+  h += '<span class="sep"></span><button data-op="rotate">rotate</button><button data-op="deal">deal</button><button data-op="lobby">lobby mode</button>';
+  el.innerHTML = h;
+  el.addEventListener('click', (e) => { const b = e.target.closest('button'); if (b) op(b.dataset.op); });
+}
+function drawCrew() {
+  const cv = document.getElementById('crew');
+  const W = Math.max(1100, cv.parentElement.clientWidth - 26);
+  document.getElementById('result').textContent = (result ? result + '   ' : '') + '· ' + lineup() + (lobby ? '   (lobby)' : '');
+  // three station cards in dock order, each with its owner token
+  const cardW = (W - 20) / 3, cardH = 92;
+  const seatsOn = S.seats(crew);
+  const strips = seatsOn.map((i) => {
+    const items = B.hintList(devs[i], S.roles(crew, i), { tech: TECH, solo: seatsOn.length === 1 });
+    return { i, lay: layoutStrip(items, W - 250) };
+  });
+  const lookH = 64;
+  const H = cardH + 18 + strips.reduce((s, st) => s + Math.max(st.lay.h, 56) + 30, 0) + lookH + 20;
+  const kit = kitFor(cv, W, H), c = kit.ctx;
+  S.STATIONS.forEach((s, k) => {
+    const x = k * (cardW + 10), o = crew.owner[s];
+    kit.panel(x, 0, cardW, cardH, ROLE_COLOR[s]);
+    kit.icon(s, x + 24, 24, 26, ROLE_COLOR[s]);
+    kit.text(RN[s], x + 46, 24, 20, ROLE_COLOR[s], 'left', 700);
+    const tx = x + 14, ty = 50;
+    if (o >= 0) {
+      c.beginPath(); c.roundRect(tx, ty, 190, 32, 16);
+      c.globalAlpha = 0.25; c.fillStyle = SEAT_COLOR[o]; c.fill(); c.globalAlpha = 1;
+      c.lineWidth = 2.5; c.strokeStyle = SEAT_COLOR[o]; c.stroke();
+      const w = kit.seatTag(o, tx + 8, ty + 16);
+      kit.text('HAS IT', tx + 16 + w, ty + 16.5, 14, '#fff', 'left', 700);
+      const ch = B.panelChips(devs[o], S.roles(crew, o))[s];
+      const head = ch && ch.head;
+      if (head) { const hw = kit.chipWidth(head[0], GLYPH); kit.chip(head[0], x + cardW - 14 - hw - kit.measure(head[1], 12, 600) - 6, ty + 16, GLYPH); kit.text(head[1], x + cardW - 14, ty + 16.5, 12, LABEL, 'right', 600); }
+    } else {
+      c.setLineDash([5, 4]); c.beginPath(); c.roundRect(tx, ty, 190, 32, 16); c.lineWidth = 1.5; c.strokeStyle = '#667196'; c.stroke(); c.setLineDash([]);
+      kit.text('nobody yet', tx + 95, ty + 16.5, 13, '#667196', 'center', 600);
+    }
+  });
+  let y = cardH + 18;
+  for (const { i, lay } of strips) {
+    const R = S.roles(crew, i);
+    kit.seatTag(i, 0, y + 13);
+    kit.text(B.deviceLabel(devs[i] === 'pad' ? { type: 'pad', index: i } : devs[i]), 70, y + 13.5, 13, LABEL, 'left', 600);
+    kit.text(B.COMBO_NAME[B.comboOf(R)], 0, y + 38, 13, '#fff', 'left', 700);
+    drawStrip(kit, lay, 250, y);
+    y += Math.max(lay.h, 56) + 30;
+  }
+  // the crew-wide token lookup the HUD would get after this swap
+  const look = B.chipLookup(crew, devs);
+  kit.text('chips for {tokens} in messages and coach cards, for this crew:', 0, y + 4, 12, COL.dim, 'left', 700);
+  let x = 0, yy = y + 30;
+  for (const t of B.TOKENS) {
+    const ch = look(t);
+    const w = kit.measure(`{${t}}`, 12, 600) + 4 + (ch ? chipsW(kit, ch) : 14) + 14;
+    if (x + w > W) { x = 0; yy += 28; }
+    kit.text(`{${t}}`, x, yy, 12, LABEL, 'left', 600);
+    const xx = x + kit.measure(`{${t}}`, 12, 600) + 4;
+    if (ch) drawChips(kit, ch, xx, yy, false); else kit.text('–', xx + 4, yy, 12, '#3d4677', 'left', 600);
+    x += w;
+  }
+  const p = S.problems(crew, lobby);
+  kit.text(p ? `✗ ${p}` : `✓ invariants hold (${S.count(crew)} aboard)`, W, y + 4, 12, p ? COL.warn : COL.good, 'right', 700);
+}
+
+// ------------------------------------------------------------------ boot
+buildHints();
+buildOps();
+for (const s of (Q.get('ops') || 'join:pad,join:kb1').split(',').filter(Boolean)) op(s);
+if (!Q.get('ops')) result = '';
+function drawAll() { drawHints(); drawPanels(); drawTokens(); drawMenu(); drawCrew(); }
+(document.fonts ? document.fonts.ready : Promise.resolve()).then(() => {
+  drawAll();
+  window.__bind.ready = true;
+});
+let rz = 0;
+addEventListener('resize', () => { clearTimeout(rz); rz = setTimeout(drawAll, 80); });
+window.__bind = { B, S, crew, devs, op, problems, fuzz: fuzzBad, ready: false };
+</script>
+</body>
+</html>

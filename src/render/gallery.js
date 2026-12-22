@@ -7,15 +7,34 @@
 //             camera with that renderer and never touches the game's scene graph. Mode `one` calls
 //             scene.renderPreview(rect, opts) when the scene has it, else drives its own ShipPreview (preview.js).
 //     hud     the HUD facade: ctx, W, H, k, begin(), outlined(str, x, y, size, color, align). Labels only.
-//     audio   handed to registered modes (range, fx, sfx); the static modes are silent.
+//     audio   the game's GameAudio (engine.js), an AudioRouter (its .audio is used), or nothing / a stub: the sound modes
+//             then make their own GameAudio, switched on by the first click or key (the gesture WebAudio needs).
 //     params  URLSearchParams, a query string or a plain object: gallery=<mode> plus the 50 §11 parameters
 //             (hull, item, line, faction, livery, emblem, crown, highlight, ghost, wipeTo, accent, cam, ppu, lod, lv, dmg,
 //             status, offline, thrust, fire, ready, gadget, maneuver, spin, sil, stats, anchors, t, bg, labels), plus
 //             gun, heavy, defense, drive (e.g. drive=ram3): that loadout on every ship of hulls, livery, matrix and one.
-//   registerGalleryMode(name, setup)   the effects team's hook for `range`, `fx` and `sfx` (and anything later):
-//             setup(ctx) -> { frame(dt), dispose() }, ctx = { THREE, renderer, scene, camera, hud, audio, q, stage }, where
-//             stage = { cache, addShip(item) -> ShipView, views }. After mode.frame(dt) the gallery renders ctx.scene
-//             with ctx.camera (the top camera framing the stage) and draws its labels.
+//   registerGalleryMode(name, setup)   the hook every non-static mode uses (range, fx and sfx are registered here):
+//             setup(ctx) -> { frame(dt), dispose(), overlay?(hud), labels?(hud), offsets?() -> { x, z, punch }, report?() },
+//             ctx = { THREE, renderer, scene, camera, hud, audio, q, st, stage, project(x, z) -> { x, y, z } (HUD px),
+//             setBounds({ cx, cz, w, h }), focus(cx, cz), setTitle(str) }, stage = { cache, addShip(item) -> ShipView,
+//             views, clear() }. Each frame the gallery places its camera on the bounds (st.ppu, or a fit), runs
+//             mode.frame(dt), renders ctx.scene with ctx.camera, then draws overlay (under the labels), its own labels and
+//             the mode's labels. offsets() nudges the camera (screen shake, kick, punch).
+//   Effect modes (60 6.11, 50 §11), loaded on demand with the effects stack (fx/index.js + fx/weapons.js), the sim and
+//   the audio, so the static modes never depend on them:
+//     range   a real sim world (newWorld(7), no campaign): the hull parked at (-13200, 0) heading +x with `item` at `mk`,
+//             dummy fighters of a rival fleet 300 u ahead and 200 u apart (astern for kegs, with one walking into the keg
+//             field), back 2 s after they pop; targets=1|3|5 (5 adds a bulwark and a frigate 500 u out). Guns hold fire;
+//             heavy, gadget and maneuver are pressed every cooldown + 1 s. team=enemy: the item on an AI frigate of its
+//             home faction (Mk I) hunting a parked Tri-Cannon. sound=1 routes the events through an AudioRouter.
+//             cycle=<s> steps through every weapon at Mk I and Mk III (cycleItems=all: all 17 items; a heavy gets at
+//             least 10 s and the kegs 12 s, so every blast, chain and implosion shows); speed=<x> runs the
+//             sim faster (time-lapse checks, up to 4). Keys: [ ] item,
+//             M mark, E team, Z zoom (0.5, 1.0, 1.6). Banner: item · mark · the events of the last 2 s.
+//     fx      id=<FX id>|all (page=<n>, eight to a page): every play() recipe on a loop, staged on gallery ship views
+//             (weapon ids get a firer on the left and a shielded target on the right). Keys: [ ] page (or id).
+//     sfx     the sound test: every recipe, loop, fanfare and mood, grouped as 60 §8, click (or arrows + Enter) to play;
+//             , and . (or a click on the bar) set the pitch.
 //   registerGreyPart(name, make)       adds a part to `grey` beside the built-in hull, rock and Q~ quad: make() ->
 //             THREE.Object3D whose top is flat #808080 at y = 0 (userData.tick(x, dt) if it must redraw each frame, as a
 //             frame quad does). The gallery places it in the row and reads its pixel back.
@@ -36,7 +55,7 @@ import { Bake, makeShipMaterials, disposeShipMaterials, disposeBaked, setTint, a
 import { SHARED as LIGHT, ToonLit, setView, CLEAR } from './light.js';
 import { HULL_RECIPES, buildShip } from './hulls.js';
 import { BUILDER, LIVERY } from './shipdata.js';
-import { ShipCache, ShipView, makeParams } from './shipview.js';
+import { ShipCache, ShipView, ShipLayer, makeParams } from './shipview.js';
 import { ShipPreview } from './preview.js';
 import { techItem } from './modules.js';
 import { FxQuads, SHAPE, uniformsFrom } from './fx/pools.js';
@@ -48,8 +67,10 @@ import { FACTIONS, FACTION_IDS } from '../sim/data.js';
 import { FONT } from './hudkit.js';
 
 export const GALLERY_MODES = Object.freeze(['hulls', 'npc', 'fleet', 'tech', 'marks', 'livery', 'matrix', 'one', 'grey']);
+export const EFFECT_MODES = Object.freeze(['range', 'fx', 'sfx']);
 const EXTRA = new Map(), GREY = new Map();
 export function registerGalleryMode(name, setup) { EXTRA.set(name, setup); }
+EXTRA.set('range', setupRange); EXTRA.set('fx', setupFx); EXTRA.set('sfx', setupSfx);
 export function registerGreyPart(name, make) { GREY.set(name, make); }
 
 const PLAYER = ['tricannon', 'rustbucket', 'men2', 'plush2', 'fantasy2', 'pirates2', 'men3', 'plush3', 'fantasy3', 'pirates3'];
@@ -453,13 +474,15 @@ export function runGallery(scene, hud, audio, params) {
   function buildExtra() {
     const setup = EXTRA.get(mode);
     bounds = { cx: 0, cz: 0, w: 1000, h: 560 };
-    if (!setup) {
-      notice = mode === 'range' || mode === 'fx' || mode === 'sfx'
-        ? `Coming soon! The sparkle crew is still building '${mode}'.`
-        : `No such gallery mode: ${mode}. Try ${GALLERY_MODES.join(', ')}.`;
-      return;
-    }
-    ext = setup({ THREE, renderer, scene: root, camera, hud, audio, q, stage: { cache, addShip, views } });
+    if (!setup) { notice = `No such gallery mode: ${mode}. Try ${GALLERY_MODES.concat(EFFECT_MODES).join(', ')}.`; return; }
+    const ctx = {
+      THREE, renderer, scene: root, camera, hud, audio, q, st, stage: { cache, addShip, views, clear: clearAll },
+      project(x, z) { return project(x, z); },
+      setBounds(B) { bounds = B; fitKey = -1; },
+      focus(cx, cz) { if (bounds) { bounds.cx = cx; bounds.cz = cz; } },
+      setTitle(s) { title = s || ''; },
+    };
+    try { ext = setup(ctx); } catch (e) { notice = `That mode tripped over: ${e.message}`; ext = null; }
   }
 
   // ---- camera
@@ -485,7 +508,8 @@ export function runGallery(scene, hud, audio, params) {
     const W = sz.x || 1280, H = sz.y || 720, k = Math.min(W / 1280, H / 720), Wu = W / k, Hu = H / k;
     if (camera.aspect !== W / H) { camera.aspect = W / H; camera.updateProjectionMatrix(); }
     const B = bounds || { cx: 0, cz: 0, w: 200, h: 200 };
-    const fx = B.cx + st.pan[0], fz = B.cz + st.pan[1];
+    const off = ext && ext.offsets ? ext.offsets() : null;   // screen shake, kick and punch from an effect mode
+    const fx = B.cx + st.pan[0] + (off ? off.x : 0), fz = B.cz + st.pan[1] + (off ? off.z : 0), punch = off ? 1 + off.punch : 1;
     if (fitKey !== W * 4096 + H + B.w + B.h) { fitKey = W * 4096 + H + B.w + B.h; ppuAuto = fitPpu(B, Wu, Hu, k); }
     const ppu = st.ppu || ppuAuto;
     if (kind === 'orbit') { // 40 degrees up, swinging 0.35 rad either side of the front (or still, facing the row: marks)
@@ -500,7 +524,7 @@ export function runGallery(scene, hud, audio, params) {
       camera.position.set(fx, h, fz + 0.001); camera.lookAt(fx, 0, fz);
       setView(camera, renderer, ppu * k);
     } else {
-      const h = Hu / ppu / 0.9989; // the game camera's pose (70 3.0)
+      const h = (Hu / ppu / 0.9989) * punch; // the game camera's pose (70 3.0)
       camera.position.set(fx, h, fz + 0.62 * h); camera.lookAt(fx, 0, fz);
       setView(camera, renderer, ppu * k);
     }
@@ -543,6 +567,7 @@ export function runGallery(scene, hud, audio, params) {
   function drawLabels() {
     if (!hud || !hud.ctx) return;
     hud.begin();
+    if (ext && ext.overlay) ext.overlay(hud);
     const col = st.sil ? INKY : LABEL, cx = hud.W / 2, k = hud.k;
     if (st.labels && kind !== 'stage') {
       for (const g of views) {
@@ -567,6 +592,7 @@ export function runGallery(scene, hud, audio, params) {
       hud.outlined(bad ? `Grey check FAILED: ${s}` : `Grey check: ${s}. All friends!`, cx, hud.H - 70 * k, 18, bad ? WARN : GOOD);
     }
     if (st.stats) hud.outlined(`${fmt(info.calls)} draw calls · ${fmt(info.tris)} triangles · ${views.length} ships · ppu ${(st.ppu || ppuAuto).toFixed(2)} · lod ${st.lod}`, cx, hud.H - 22 * k, 13, st.sil ? INKY : LABEL);
+    if (ext && ext.labels) ext.labels(hud);
   }
 
   // ---- keys
@@ -637,11 +663,610 @@ export function runGallery(scene, hud, audio, params) {
     const grey = {};
     for (const o of greys) grey[o.userData.grey.name] = o.userData.grey.val;
     const vals = Object.values(grey);
-    return {
+    return Object.assign({
       mode, ships: views.length, calls: info.calls, tris: info.tris, missing: views.filter((g) => g.missing).map((g) => g.it.model),
       over: views.filter((g) => g.over).map((g) => `${g.it.model}|${g.p.lod}|${g.tris}>${g.cap}`),
       grey, greyOk: vals.length > 0 && vals.every((v) => Math.abs(v - 128) <= 2), notice,
-    };
+    }, ext && ext.report ? ext.report() : null);
   }
   return { frame, dispose, report, mode, views, info, state: st };
+}
+
+// ================================================================ effect modes (60 6.11, 50 §11): range, fx, sfx
+const RANGE_ITEMS = ['plasma', 'disint', 'bubble', 'storm', 'scrap', 'singularity', 'swarm', 'dragonfire', 'kegs',
+  'aegis', 'nanostitch', 'plate', 'smoke', 'blink', 'springy', 'ram', 'boosters'];
+const WEAPON_ITEMS = RANGE_ITEMS.slice(0, 9);
+const RIVAL = { men: 'pirates', plush: 'men', fantasy: 'plush', pirates: 'fantasy' };
+const RANGE_G = [-13200, 0], ZOOMS = [0.5, 1.0, 1.6], STEP_DT = 1 / 60;
+const QUIET_EV = new Set(['msg', 'text', 'ui', 'ready', 'save', 'lockWarn']);
+const POOL_CAP = { 'P+': '4,500', 'P~': '1,350', 'Q+ over': '1,792', 'Q+ under': '512', 'Q~': '768', ribbons: '96', debris: '240', domes: '48', bolts: '20' };
+const FONT_SIZE_CALLOUT = 16;
+
+// The effects stack, the sim and the audio arrive only for the modes that need them.
+function loadFxStack() {
+  return Promise.all([import('./fx/index.js'), import('./fx/weapons.js'), import('./sky.js')])
+    .then(([fx, weapons, sky]) => { fx.registerFx(weapons); return { fx, weapons, sky }; });
+}
+function loadAudio() {
+  return Promise.all([import('../audio/engine.js'), import('../audio/router.js'), import('../audio/sfx.js'), import('../audio/music.js')])
+    .then(([engine, router, sfx, music]) => ({ engine, router, sfx, music }));
+}
+// the GameAudio inside whatever main handed over (an engine, a router, or a silent stub)
+const engineOf = (a) => (a && typeof a._tone === 'function' ? a : a && a.audio && typeof a.audio._tone === 'function' ? a.audio : null);
+// WebAudio needs a user gesture: the first click or key starts the engine. -> remove()
+function soundGate(get) {
+  if (typeof window === 'undefined') return () => {};
+  const on = () => { const e = get(); if (e && !e.ready()) e.start(); };
+  window.addEventListener('pointerdown', on, true); window.addEventListener('keydown', on, true);
+  return () => { window.removeEventListener('pointerdown', on, true); window.removeEventListener('keydown', on, true); };
+}
+// The effect modes' camera offsets: screenfx kick and punch plus a shake jitter hashed from a frame counter, so an
+// fxseed screenshot repeats (60 6.11; render randomness never uses Math.random)
+const jit = (n) => { const s = Math.sin(n * 12.9898 + 78.233) * 43758.5453; return s - Math.floor(s) - 0.5; };
+function shakeOffsets(R) {
+  R.fx.screen.cameraOffsets(R.so);
+  const n = (R.shakeN = (R.shakeN || 0) + 1);
+  R.off.x = R.so.kickX + jit(2 * n) * R.so.shake; R.off.z = R.so.kickY + jit(2 * n + 1) * R.so.shake; R.off.punch = R.so.punch;
+  return R.off;
+}
+function hudAlpha(hud, a, fn) { const c = hud.ctx, was = c.globalAlpha; c.globalAlpha = a; fn(); c.globalAlpha = was; }
+// floating comic callouts (60 5.1) for the effect modes: rise 30 px and fade over 1.2 s
+function drawCallouts(hud, list, now, project) {
+  for (let i = list.length - 1; i >= 0; i--) {
+    const c = list[i], age = now - c.t;
+    if (age > 1.2) { list.splice(i, 1); continue; }
+    const p = project(c.x, c.y);
+    hudAlpha(hud, Math.min(1, (1.2 - age) / 0.4), () => hud.outlined(c.str, p.x, p.y - (24 + 30 * age) * hud.k, FONT_SIZE_CALLOUT, c.colour));
+  }
+}
+function poolLines(hud, fx, prev, st) {   // live counts against capacity; a pool that skipped spawns in the last second in red
+  if (!st.stats || !fx) return;
+  const S = fx.stats(), k = hud.k, now = fx.time;
+  let y = 60 * k;
+  for (const key in S) {
+    const [n, cap, sk] = S[key], p = prev[key] || (prev[key] = { sk, t: now, last: 0 });
+    if (now - p.t >= 1) { p.last = sk - p.sk; p.sk = sk; p.t = now; }
+    const warn = p.last > 0;
+    hud.text(`${key.padEnd(9)} ${String(n).padStart(5)} / ${cap}`, 12 * k, y, 11, warn ? WARN : DIM, 'left', 600);
+    if (warn) hud.text(`Too many sparkles! ${key} is full (${POOL_CAP[key] || cap}), skipped ${p.last}`, 170 * k, y, 11, WARN, 'left', 700);
+    y += 14 * k;
+  }
+}
+
+// ---------------------------------------------------------------- range: every item working for real
+function setupRange(ctx) {
+  const { q, st, hud, stage } = ctx;
+  if (!q.has('ppu')) st.ppu = 1;
+  const want = q.get('item', 'plasma');
+  const S = {
+    item: TECH[want] ? want : null, unknown: TECH[want] ? '' : want, mk: clamp(q.num('mk', 1) | 0, 1, 3),
+    team: q.get('team') === 'enemy' ? 'enemy' : 'player', targets: [1, 3, 5].includes(q.num('targets', 3)) ? q.num('targets', 3) : 3,
+    hull: HULLS[q.get('hull')] ? q.get('hull') : 'tricannon', sound: q.on('sound'), music: q.on('music'),
+    cycle: Math.max(0, q.num('cycle', 0)), list: null, ci: 0, cycleT: 0, speed: clamp(q.num('speed', 1), 0.25, 4),
+  };
+  if (S.cycle > 0) {   // every weapon at Mk I and Mk III (cycleItems=all: all 17)
+    const items = q.get('cycleItems') === 'all' ? RANGE_ITEMS : WEAPON_ITEMS;
+    S.list = [];
+    for (const it of items) for (const mk of [1, 3]) S.list.push([it, mk]);
+    S.ci = Math.max(0, S.list.findIndex(([it, mk]) => it === S.item && mk === S.mk));
+    [S.item, S.mk] = S.list[S.ci];
+  }
+  const R = { M: null, W: null, fx: null, layer: null, sky: null, router: null, engine: engineOf(ctx.audio), ownEngine: false, err: '', loading: true,
+    dummies: [], attacker: null, controls: null, acc: 0, readyT: 0, pressT: -9, heavyT: 0, recent: [], counts: {}, callouts: [], pools: {},
+    cam: { focus: { x: RANGE_G[0], y: RANGE_G[1] }, pxPerUnit: 1 }, off: { x: 0, z: 0, punch: 0 }, so: { shake: 0, kickX: 0, kickY: 0, punch: 0 },
+    musicVol: 0, gate: null, view: { x: 0, y: 0, halfW: 640 }, sz: new THREE.Vector2(), walkT: 0 };
+  ctx.setTitle('');
+  ctx.setBounds({ cx: RANGE_G[0] + 150, cz: RANGE_G[1], w: 1000, h: 560 });
+
+  Promise.all([loadFxStack(), import('../sim/game.js'), import('../sim/scenarios.js'), import('../sim/enemies.js'), import('../sim/crew.js'),
+    import('../sim/ships.js'), import('../sim/world.js'), S.sound ? loadAudio() : null])
+    .then(([stack, game, scen, enemies, crew, ships, world, audioMods]) => {
+      if (R.disposed) return;
+      R.M = { stack, game, scen, enemies, crew, ships, world, audioMods };
+      if (audioMods) {
+        if (!R.engine) { R.engine = new audioMods.engine.GameAudio(); R.ownEngine = true; }
+        R.router = new audioMods.router.AudioRouter(R.engine);
+        R.musicVol = R.engine.musicVol;
+        if (!S.music) R.engine.setMusicVol(0);
+        R.gate = soundGate(() => R.engine);
+      }
+      const fxm = stack.fx;
+      R.layer = new ShipLayer(ctx.scene, { cache: stage.cache });
+      R.sky = new stack.sky.SkyLayer(ctx.scene);
+      R.fx = new fxm.FxLayer({ seed: q.num('fxseed', 1337), renderer: ctx.renderer, views: (id) => R.layer.view(id), cache: stage.cache,
+        onCallout: (str, x, y, colour) => R.callouts.push({ str, x, y, colour, t: R.fx ? R.fx.time : 0 }) });
+      ctx.scene.add(R.fx.root);
+      R.controls = crew.blankControls();
+      R.controls.eng.smart = true;
+      R.loading = false;
+      rebuild();
+    })
+    .catch((e) => { R.err = `The firing range tripped over: ${e.message}`; R.loading = false; });
+
+  const it = () => (S.item ? TECH[S.item] : null);
+  // time per item in the cycle: a heavy needs a cooldown, a flight and its blast (kegs: arm, a walker and the chain)
+  const slotOf = (id) => (TECH[id] && TECH[id].line === 'heavy' ? Math.max(S.cycle, id === 'kegs' ? 12 : 10) : S.cycle);
+  function park(s, x, y, a) { s.x = x; s.y = y; s.vx = 0; s.vy = 0; s.a = a; s.rawAim = a; if (s.ctl) s.ctl.aim = a; }
+  function rebuild() {
+    const M = R.M;
+    if (!M) return;
+    R.dummies.length = 0; R.attacker = null; R.recent.length = 0; R.counts = {}; R.readyT = 0; R.pressT = -9; R.walkT = 0; R.kegShift = 0; R.armT = -1;
+    if (!S.item) { R.W = null; R.layer.build(null); R.fx.build(null); return; }
+    try {
+      const W = (R.W = M.game.newWorld(7)), t = it(), rival = RIVAL[t.faction] || 'pirates', enemy = S.team === 'enemy';
+      M.scen.buildScenario(W, { kind: 'range', item: enemy ? 'plasma' : S.item, mk: S.mk, hull: enemy ? 'tricannon' : S.hull, level: 5, fleet: rival });
+      const p = W.player;
+      for (let i = W.ships.length - 1; i >= 0; i--) if (W.ships[i] !== p) M.world.removeShip(W, W.ships[i]);
+      park(p, RANGE_G[0], RANGE_G[1], 0);
+      if (enemy) spawnAttacker(); else layDummies(rival);
+      W.events.length = 0;
+      R.layer.build(W); R.fx.build(W);
+      if (R.router) R.router.reset();
+      R.err = '';
+    } catch (e) { R.err = `The firing range tripped over: ${e.message}`; R.W = null; }
+  }
+  function layDummies(rival) {
+    const astern = S.item === 'kegs', dir = astern ? -1 : 1, n = S.targets === 1 ? 1 : 3, G = RANGE_G;
+    for (let i = 0; i < n; i++) addDummy('fighter', rival, G[0] + dir * 300, G[1] + (i - (n - 1) / 2) * 200, i === (n - 1) / 2 && astern);
+    if (S.targets === 5) { addDummy('bulwark', rival, G[0] + dir * 500, G[1] - 230, false); addDummy('frigate', rival, G[0] + dir * 500, G[1] + 230, false); }
+  }
+  function addDummy(type, f, x, y, walker) {
+    const d = { type, f, hx: x, hy: y, ha: Math.atan2(RANGE_G[1] - y, RANGE_G[0] - x), id: -1, deadT: 0, walker };
+    spawnDummy(d); R.dummies.push(d);
+  }
+  function spawnDummy(d) {   // a dummy holds still and never fires
+    const s = R.M.enemies.spawnShip(R.W, d.type, d.f, 'E', d.hx, d.hy, 5, { a: d.ha, mode: 'park' });
+    s.ai = null; d.id = s.id; d.deadT = 0; d.bornT = R.W.t;
+  }
+  function spawnAttacker() {   // the item on an AI frigate of its home faction (Mk I), hunting the parked Tri-Cannon
+    const t = it(), fac = t.faction || 'men', M = R.M;
+    const s = M.enemies.spawnShip(R.W, 'frigate', fac, 'E', RANGE_G[0] + 480, RANGE_G[1] + 60, 8, { mode: 'hunt', a: Math.PI });
+    const tech = { gun: { id: 'plasma', mk: 1 }, heavy: null, defense: null, drive: null };
+    tech[t.line] = { id: S.item, mk: 1 };
+    s.tech = tech; M.ships.refreshStats(s); M.ships.readyAll(s);
+    R.attacker = { id: s.id, deadT: 0, heavyT: 0 };
+  }
+  function flameOf(W, s) { for (let i = 0; i < W.flames.length; i++) if (W.flames[i].owner === s.id) return true; return false; }
+  function readyFor(W, s, line) {
+    if (line === 'heavy') return !(s.heavy && s.heavy.cd > 0) && !flameOf(W, s);
+    const g = line === 'defense' ? s.gadget : s.maneuver;
+    if (!g || !(g.cooldown > 0) || g.charge < g.cooldown) return false;
+    return line === 'defense' ? !(s.overT > 0 || s.patchT > 0 || s.braceT > 0) : !(s.ramT > 0 || s.afterT > 0);
+  }
+  function aimTarget(W) {
+    if (R.attacker) return W.byId.get(R.attacker.id) || null;
+    let best = null;
+    for (let i = 0; i < R.dummies.length; i++) {
+      const s = W.byId.get(R.dummies[i].id);
+      if (s && s.alive && (!best || i === 1)) best = s;
+    }
+    return best;
+  }
+  function stepSim() {
+    const W = R.W, M = R.M, c = R.controls, p = W.player, t = it(), line = t.line, crew = S.team === 'player';
+    c.weapons.heavy = false; c.eng.gadget = false; c.helm.maneuver = false;
+    const tg = aimTarget(W);
+    if (tg && p) { c.weapons.ax = tg.x - p.x; c.weapons.ay = tg.y - p.y; }
+    c.weapons.fire = crew && line === 'gun';
+    if (crew && line !== 'gun' && p && p.alive) {   // press every cooldown + 1 s
+      R.readyT = readyFor(W, p, line) ? R.readyT + STEP_DT : 0;
+      if (R.readyT >= 1) {
+        R.readyT = 0; R.pressT = W.t;
+        if (line === 'heavy') c.weapons.heavy = true; else if (line === 'defense') c.eng.gadget = true; else c.helm.maneuver = true;
+        if (S.item === 'kegs') R.kegShift = ((R.kegShift || 0) + 1) % 4;   // the parked hull edges forward so its kegs lay a row
+      }
+    }
+    if (p) p.energy = 100;
+    if (!crew && R.attacker) {   // the AI uses the item on its own; a nudge if it has not for cooldown + 3 s
+      const a = W.byId.get(R.attacker.id);
+      if (a && a.alive && line !== 'gun' && readyFor(W, a, line)) {
+        if ((R.attacker.heavyT += STEP_DT) > 3) { R.attacker.heavyT = 0; if (line === 'heavy') a.ctl.heavy = true; else if (line === 'defense') a.ctl.gadget = true; else a.ctl.maneuver = true; }
+      } else R.attacker.heavyT = 0;
+    }
+    M.game.simStep(W, c, STEP_DT);
+    upkeep(W, p);
+  }
+  function upkeep(W, p) {
+    const k = Math.min(1, 3 * STEP_DT), wells = W.wells.length > 0;
+    let armed = 0;
+    for (let i = 0; i < W.kegs.length; i++) if (W.kegs[i].armed && !W.kegs[i].mine) armed++;
+    if (armed && R.armT < 0) R.armT = W.t;   // the first keg armed: its victim sets off 1.5 s later
+    for (const d of R.dummies) {
+      const s = W.byId.get(d.id);
+      if (!s || !s.alive) { if ((d.deadT += STEP_DT) >= 2) spawnDummy(d); continue; }
+      if (d.walker && (armed >= 3 || (armed >= 1 && W.t - Math.max(R.armT, d.bornT) > 1.5))) {   // the kegs' victim walks into the field
+        const tx = RANGE_G[0] - 60, ty = RANGE_G[1], dx = tx - s.x, dy = ty - s.y, dd = Math.hypot(dx, dy);
+        if (dd > 5) { s.x += (dx / dd) * 55 * STEP_DT; s.y += (dy / dd) * 55 * STEP_DT; s.a = Math.atan2(dy, dx); }
+        s.vx = 0; s.vy = 0;
+        continue;
+      }
+      if (s.flungT > 0 || wells) continue;
+      s.x += (d.hx - s.x) * k; s.y += (d.hy - s.y) * k; s.vx = 0; s.vy = 0;
+      s.a += Math.atan2(Math.sin(d.ha - s.a), Math.cos(d.ha - s.a)) * k;
+    }
+    if (!p) return;
+    if (!p.alive) { rebuild(); return; }
+    if (p.hp < 0.35 * p.maxHp) p.hp = 0.35 * p.maxHp;   // the parked hull never dies
+    const busy = p.ramT > 0 || p.afterT > 0 || p.flungT > 0 || W.t - R.pressT < 1.2 || wells;
+    if (!busy || S.item === 'kegs') {
+      const hx = RANGE_G[0] + (S.item === 'kegs' ? 75 * (R.kegShift || 0) : 0);
+      p.x += (hx - p.x) * k * 0.5; p.y += (RANGE_G[1] - p.y) * k; p.vx *= 1 - k; p.vy *= 1 - k;
+      p.a += Math.atan2(Math.sin(-p.a), Math.cos(-p.a)) * k;
+    }
+    if (R.attacker) {
+      const a = W.byId.get(R.attacker.id);
+      if (!a || !a.alive) { if ((R.attacker.deadT += STEP_DT) >= 2) spawnAttacker(); }
+    }
+  }
+  function setItem(i, mk) {
+    if (i != null) S.item = RANGE_ITEMS[(i + RANGE_ITEMS.length) % RANGE_ITEMS.length];
+    if (mk != null) S.mk = mk;
+    S.unknown = '';
+    rebuild();
+  }
+  function onKey(e) {
+    const c = e.code;
+    if (c === 'BracketRight' || c === 'BracketLeft') { const i = RANGE_ITEMS.indexOf(S.item); setItem((i < 0 ? 0 : i) + (c === 'BracketRight' ? 1 : -1), null); S.list = null; }
+    else if (c === 'KeyM') { setItem(null, (S.mk % 3) + 1); S.list = null; }
+    else if (c === 'KeyE') { S.team = S.team === 'enemy' ? 'player' : 'enemy'; rebuild(); }
+    else if (c === 'KeyZ') { const i = ZOOMS.indexOf(st.ppu); st.ppu = ZOOMS[(i + 1) % ZOOMS.length]; }
+    else return;
+    e.preventDefault();
+  }
+  if (typeof window !== 'undefined') window.addEventListener('keydown', onKey);
+
+  function frame(dt) {
+    const W = R.W, fx = R.fx;
+    if (!fx) return;
+    if (S.list && (S.cycleT += dt) >= slotOf(S.item)) {   // dev/weapons.html: the next weapon or mark
+      S.cycleT = 0; S.ci = (S.ci + 1) % S.list.length;
+      [S.item, S.mk] = S.list[S.ci];
+      rebuild();
+    }
+    let n = 0;
+    if (W) {
+      R.acc += dt * S.speed;
+      const most = Math.ceil(6 * S.speed);
+      try { while (R.acc >= STEP_DT && n < most) { R.acc -= STEP_DT; stepSim(); n++; } } catch (e) { R.err = `The sim tripped over: ${e.message}`; R.W = null; }
+      if (n === most) R.acc = 0;
+    }
+    const w = R.W;
+    if (w) {
+      const E = w.events;
+      for (let i = 0; i < E.length; i++) {
+        const ev = E[i];
+        R.layer.event(ev); fx.event(ev);
+        if (R.router) R.router.event(ev, w);
+        if (!QUIET_EV.has(ev.type)) { R.recent.push(ev.type, w.t); R.counts[ev.type] = (R.counts[ev.type] || 0) + 1; }
+      }
+      E.length = 0;
+      while (R.recent.length && w.t - R.recent[1] > 2) R.recent.splice(0, 2);
+    }
+    // the camera: the middle of the range, or between the parked hull and its attacker
+    let fxX = RANGE_G[0] + (S.item === 'kegs' ? -1 : 1) * (S.targets === 5 ? 250 : 150), fxY = RANGE_G[1];
+    if (w && R.attacker) { const a = w.byId.get(R.attacker.id), p = w.player; if (a && p) { fxX = (a.x + p.x) / 2; fxY = (a.y + p.y) / 2; } }
+    const cf = R.cam.focus, e2 = Math.min(1, dt * 3);
+    cf.x += (fxX - cf.x) * e2; cf.y += (fxY - cf.y) * e2;
+    ctx.focus(cf.x, cf.y);
+    ctx.renderer.getSize(R.sz);
+    const k = Math.min(R.sz.x / 1280, R.sz.y / 720) || 1;
+    R.cam.pxPerUnit = (st.ppu || 1) * k;
+    fx.setViewSize(R.sz.x, R.sz.y);
+    const simDt = n * STEP_DT;
+    R.layer.sync(w, simDt, dt, R.cam);
+    R.sky.sync(w, simDt, dt, R.cam);
+    fx.sync(w, simDt, dt, R.cam);
+    if (R.router && w) { R.view.x = cf.x; R.view.y = cf.y; R.view.halfW = R.sz.x / 2 / R.cam.pxPerUnit; R.router.frame(w, dt, R.view, 'play'); }
+  }
+  function offsets() { return R.fx ? shakeOffsets(R) : null; }
+  function overlay(h) { if (R.fx) R.fx.screen.draw(h.ctx, null, null); }
+  function labels(h) {
+    const k = h.k, cx = h.W / 2, t = it();
+    if (R.loading) { h.outlined('Setting up the firing range...', cx, h.H / 2, 22, HEAD); return; }
+    if (R.err) h.outlined(R.err, cx, h.H / 2, 18, WARN);
+    if (!t) { h.outlined(`Nothing to fire! Pick an item with [ and ].${S.unknown ? ` (${S.unknown}?)` : ''}`, cx, h.H / 2, 22, HEAD); return; }
+    const seen = [];
+    for (let i = 0; i < R.recent.length; i += 2) if (!seen.includes(R.recent[i])) seen.push(R.recent[i]);
+    const mkTxt = S.team === 'enemy' ? 'Mk I' : MK[S.mk - 1];
+    h.outlined(`${t.name} · ${mkTxt}${seen.length ? ' · ' + seen.slice(0, 9).join(', ') : ''}`, cx, 26 * k, 18, HEAD);
+    const sub = S.team === 'enemy' ? `On an AI ${FACTIONS[t.faction || 'men'].short} frigate, hunting a parked Tri-Cannon (hostile colours)`
+      : `${HULLS[S.hull].name} · ${S.targets} target${S.targets > 1 ? 's' : ''}${S.list ? ` · auto ${S.ci + 1} of ${S.list.length}` : ''}`;
+    h.outlined(sub, cx, 50 * k, 13, LABEL);
+    const by = h.H - (st.stats ? 44 : 18) * k;   // above the gallery's own stats line
+    h.outlined(`[ ] item · M mark · E team · Z zoom (ppu ${(st.ppu || 1).toFixed(1)})`, cx, by, 12, DIM);
+    if (R.engine && S.sound && !R.engine.ready()) h.outlined('Click anywhere to switch the sound on.', cx, by - 22 * k, 14, GOOD);
+    if (R.fx) drawCallouts(h, R.callouts, R.fx.time, ctx.project);
+    poolLines(h, R.fx, R.pools, st);
+  }
+  function dispose() {
+    R.disposed = true;
+    if (typeof window !== 'undefined') window.removeEventListener('keydown', onKey);
+    if (R.gate) R.gate();
+    if (R.router) R.router.reset();
+    if (R.engine) { if (R.ownEngine) R.engine.stop(); else R.engine.setMusicVol(R.musicVol); }
+    if (R.layer) R.layer.dispose();
+    if (R.sky) R.sky.dispose();
+    if (R.fx) R.fx.dispose();
+  }
+  function report() {
+    return { item: S.item, mk: S.mk, team: S.team, ready: !R.loading && !!R.W, err: R.err, events: R.counts,
+      pools: R.fx ? R.fx.stats() : null, ships: R.W ? R.W.ships.length : 0 };
+  }
+  return { frame, dispose, overlay, labels, offsets, report };
+}
+
+// ---------------------------------------------------------------- fx: every play() recipe on a loop
+const FX_SHIPISH = /^(shield|station|damage|hit|collision|ram|lastStand|boom\.(disint|bounty|crew)|status|reel|tele|focus|arc|gadget|maneuver|aegis|nanostitch|plate|smoke|blink|springy|boosters|overcharge|patchup|brace|boing|afterburn|ramspeed|invuln|flung|disabled|asleep|glitter|burn|bubbled|stun|jammed)/;
+const FX_SRC = { plasma: 'tricannon', disint: 'men2', bubble: 'plush2', storm: 'fantasy2', scrap: 'pirates2', singularity: 'men2', swarm: 'plush2', dragonfire: 'fantasy2', kegs: 'pirates2', mine: 'tricannon' };
+const FX_SOUND = [   // world and tech ids: the sound that goes with them in sound=1 (weapon ids use weapons.SOUND_OF)
+  [/^boom\.XS/, 'pop'], [/^boom\.(S|disint|bounty)/, 'boomS'], [/^boom\.(M|deathM)/, 'boom'], [/^boom\.(L|deathL|crew)/, 'boomL'],
+  [/^shield\.arcDown/, 'arcDown'], [/^shield\.arcUp/, 'arcUp'], [/^shield\.barrier/, 'barrier'], [/^shield/, 'shield'],
+  [/^station\.online/, 'stationOn'], [/^station/, 'stationOff'], [/^hit/, 'hit'], [/^collision\.boing/, 'springBump'], [/^collision/, 'collision'],
+  [/^crash\.rock/, 'rockBump'], [/^crash\.planet/, 'fluffBump'], [/^ram/, 'ram'], [/^bonk/, 'bonk'], [/^warp/, 'warp'], [/^incoming/, 'incoming'],
+  [/^lastStand/, 'lastStand'], [/^spark/, 'pop'], [/^mine\.boom/, 'mineBoom'],
+];
+function fxSoundOf(id, weapons) {
+  if (weapons.SOUND_OF[id]) return weapons.SOUND_OF[id];
+  for (const [re, name] of FX_SOUND) if (re.test(id)) return name;
+  return null;
+}
+function fakeShip(id, model, x, y, a, o) {
+  const A = ANCHORS[model];
+  return Object.assign({ id, model, x, y, a, vx: 0, vy: 0, radius: A ? A.R0 : 26, type: 'fighter', faction: 'men', team: 'E', cls: A ? A.cls || 0 : 1, alive: true,
+    hp: 100, maxHp: 100, shCap: 60, shFore: 34, shAft: 26, capFore: 34, capAft: 26, foreShare: 0.55, focus: 'even', thrusting: 0,
+    burnT: 0, stunT: 0, jamT: 0, overT: 0, ramT: 0, afterT: 0, braceT: 0, patchT: 0, invuln: 0, bubStage: 0, flungT: 0,
+    stations: ['helm', 'engine', 'reactor', 'guns', 'heavy'].map((k, i) => ({ id: k, lx: [12, -20, -8, 16, -4][i], ly: [0, 0, 0, 6, -6][i], offline: false, integ: 100 })),
+    tech: { gun: { id: 'plasma', mk: 1 }, heavy: null, defense: null, drive: null }, gun: { on: false, heat: 0 }, heavy: { cd: 0, cdMax: 0 },
+    gadget: { charge: 0, cooldown: 0, charges: 1, activeT: 0, activeMax: 5 }, maneuver: { charge: 0, cooldown: 0, charges: 1, activeT: 0, activeMax: 1 } }, o);
+}
+function setupFx(ctx) {
+  const { q, st, stage } = ctx;
+  const want = q.get('id', 'all'), all = want === 'all', mk = clamp(q.num('mk', 2) | 0, 1, 3);
+  const R = { M: null, fx: null, sky: null, engine: engineOf(ctx.audio), ownEngine: false, gate: null, err: '', loading: true, page: Math.max(0, q.num('page', 0) | 0),
+    id: want, cells: [], w: null, viewsById: new Map(), callouts: [], pools: {}, cam: { focus: { x: 0, y: 0 }, pxPerUnit: 1 }, loops: [], sz: new THREE.Vector2(),
+    off: { x: 0, z: 0, punch: 0 }, so: { shake: 0, kickX: 0, kickY: 0, punch: 0 } };
+  if (!all && !q.has('ppu')) st.ppu = 1;
+  ctx.setTitle('');
+  Promise.all([loadFxStack(), q.on('sound') ? loadAudio() : null]).then(([stack, audioMods]) => {
+    if (R.disposed) return;
+    R.M = { stack, audioMods };
+    if (audioMods) {
+      if (!R.engine) { R.engine = new audioMods.engine.GameAudio(); R.ownEngine = true; }
+      R.musicVol = R.engine.musicVol; R.engine.setMusicVol(0);
+      R.gate = soundGate(() => R.engine);
+    }
+    R.sky = new stack.sky.SkyLayer(ctx.scene);
+    R.fx = new stack.fx.FxLayer({ seed: q.num('fxseed', 1337), renderer: ctx.renderer, views: (id) => R.viewsById.get(id) || null, cache: stage.cache,
+      onCallout: (str, x, y, colour) => R.callouts.push({ str, x, y, colour, t: R.fx ? R.fx.time : 0 }) });
+    ctx.scene.add(R.fx.root);
+    R.loading = false;
+    build();
+  }).catch((e) => { R.err = `The sparkle stage tripped over: ${e.message}`; R.loading = false; });
+
+  function idsOnPage() {
+    const ids = R.M.stack.fx.FX_IDS;
+    if (all) return ids.slice(R.page * 8, R.page * 8 + 8);
+    return [R.id];
+  }
+  function pages() { return Math.max(1, Math.ceil(R.M.stack.fx.FX_IDS.length / 8)); }
+  function build() {
+    stage.clear();
+    R.viewsById.clear();
+    const beams = []; beams.n = 0;
+    const w = (R.w = { t: 0, ships: [], byId: new Map(), player: null, planets: [{ x: 99999, y: 99999, radius: 210, color: '#f2a65a' }], asteroids: [], props: [], bodies: [],
+      shots: [], bubbles: [], rockets: [], torps: [], wells: [], kegs: [], flames: [], puffs: [], clouds: [], decoys: [], beams, events: [] });
+    const ids = idsOnPage(), weapons = R.M.stack.weapons, known = R.M.stack.fx.FX_IDS;
+    R.cells = [];
+    const add = (model, x, y, a, o, tech) => {
+      const v = stage.addShip({ model, livery: o.faction || 'adv', emblem: !!o.emblem, x, z: y, a, type: o.type === 'player' ? undefined : o.type || 'fighter', tech: tech || {}, label: '' });
+      const g = stage.views[stage.views.length - 1], s = fakeShip(g.p.id, model, x, y, a, o);
+      w.ships.push(s); w.byId.set(s.id, s); R.viewsById.set(s.id, v);
+      return s;
+    };
+    ids.forEach((id, i) => {
+      const cx = all ? ((i % 4) - 1.5) * 560 : 0, cy = all ? (Math.floor(i / 4) - 0.5) * 470 : 0;
+      const cell = { id, x: cx, y: cy, t: 0.3 + i * 0.12, every: /\.(L|deathL|crew)|death|warp|incoming|heat|horizon|well|cone|chain|sticky|torpedo|swallow/.test(id) ? 3.8 : 2.6,
+        known: known.includes(id), src: null, tgt: null, ship: null };
+      if (weapons.WEAPON_FX_IDS.includes(id)) {
+        const tech = id.split('.')[0], fac = TECH[tech] ? TECH[tech].faction || 'adv' : 'adv', rival = RIVAL[fac] || 'pirates', line = TECH[tech] ? TECH[tech].line : 'gun';
+        cell.src = add(FX_SRC[tech] || 'tricannon', cx - 150, cy, 0, { team: 'P', isPlayer: true, faction: fac === 'adv' ? null : fac, type: 'player', shCap: 0 }, TECH[tech] ? { [line]: { id: tech, mk } } : {});
+        cell.tgt = add(`fighter_${rival}`, cx + 140, cy, Math.PI, { faction: rival, emblem: true });
+      } else if (FX_SHIPISH.test(id)) cell.ship = add('men2', cx, cy, 0.3 * (i - 4), { faction: 'men', type: 'frigate', emblem: true, hp: 50 });
+      R.cells.push(cell);
+    });
+    // the player for world.js's crew-only beats: the first firer, else a far-away stand-in
+    w.player = R.cells.find((c) => c.src) ? R.cells.find((c) => c.src).src : fakeShip(-7, 'tricannon', 99999, 99999, 0, { team: 'P', isPlayer: true });
+    if (all) ctx.setBounds({ cx: 0, cz: -20, w: 4 * 560 - 60, h: 2 * 470 + 60 }); else ctx.setBounds({ cx: 0, cz: 0, w: 760, h: 420 });
+    R.fx.build(w);
+  }
+  function play(c) {
+    const fx = R.fx;
+    if (!c.known) return;
+    const o = c.src ? { x: c.x, y: c.y, ship: c.src, target: c.tgt, player: true, mk }
+      : { x: c.x, y: c.y, a: 0.4, r: c.ship ? c.ship.radius : 30, ship: c.ship, other: c.ship, faction: 'men', player: false, target: { x: c.x + 200, y: c.y, vx: 0, vy: 0 }, dist: 300, mk };
+    if (c.tgt) { c.tgt.hp = c.tgt.maxHp; c.tgt.burnT = 0; c.tgt.bubStage = 0; c.tgt.shFore = c.tgt.capFore; c.tgt.shAft = c.tgt.capAft; }
+    fx.play(c.id, o);
+    const e = R.engine, name = e && e.ready() ? fxSoundOf(c.id, R.M.stack.weapons) : null;
+    if (!name) return;
+    if (name.startsWith('loop:')) { const l = name.slice(5); e.setLoop(l, 1); R.loops.push({ l, t: 1.6 }); } else e.sfx(name, 0.9);
+  }
+  function onKey(e) {
+    if (e.code !== 'BracketRight' && e.code !== 'BracketLeft') return;
+    const d = e.code === 'BracketRight' ? 1 : -1;
+    if (!R.M) return;
+    if (all) R.page = (R.page + d + pages()) % pages();
+    else { const ids = R.M.stack.fx.FX_IDS, i = ids.indexOf(R.id); R.id = ids[(Math.max(0, i) + d + ids.length) % ids.length]; }
+    build();
+    e.preventDefault();
+  }
+  if (typeof window !== 'undefined') window.addEventListener('keydown', onKey);
+  function frame(dt) {
+    const fx = R.fx, w = R.w;
+    if (!fx || !w) return;
+    const frozen = st.frozen && fx.time >= st.t0, d = frozen ? 0 : dt;
+    w.t += d;
+    for (const c of R.cells) if ((c.t -= d) <= 0) { c.t = c.every; play(c); }
+    for (let i = R.loops.length - 1; i >= 0; i--) { const L = R.loops[i]; if ((L.t -= dt) <= 0) { if (R.engine) R.engine.setLoop(L.l, 0); R.loops.splice(i, 1); } }
+    ctx.renderer.getSize(R.sz);
+    const k = Math.min(R.sz.x / 1280, R.sz.y / 720) || 1;
+    R.cam.focus.x = 0; R.cam.focus.y = 0; R.cam.pxPerUnit = (st.ppu || 0.5) * k;
+    fx.setViewSize(R.sz.x, R.sz.y);
+    w.events.length = 0;
+    R.sky.sync(w, d, d, R.cam);
+    fx.sync(w, d, d, R.cam);
+  }
+  function offsets() { return R.fx ? shakeOffsets(R) : null; }
+  function overlay(h) { if (R.fx) R.fx.screen.draw(h.ctx, null, null); }
+  function labels(h) {
+    const k = h.k, cx = h.W / 2;
+    if (R.loading) { h.outlined('Warming up the sparkles...', cx, h.H / 2, 22, HEAD); return; }
+    if (R.err) { h.outlined(R.err, cx, h.H / 2, 18, WARN); return; }
+    for (const c of R.cells) {
+      const p = ctx.project(c.x, c.y + (all ? 150 : 170));
+      h.outlined(c.known ? c.id : `No such sparkle: ${c.id}`, p.x, p.y, all ? 14 : 18, c.known ? LABEL : WARN);
+    }
+    h.outlined(all ? `Effects · page ${R.page + 1} of ${pages()} · [ and ] turn the page` : `Effect: ${R.id} · [ and ] for the next one`, cx, 24 * k, 17, HEAD);
+    if (R.engine && q.on('sound') && !R.engine.ready()) h.outlined('Click anywhere to switch the sound on.', cx, h.H - 40 * k, 14, GOOD);
+    drawCallouts(h, R.callouts, R.fx.time, ctx.project);
+    poolLines(h, R.fx, R.pools, st);
+  }
+  function dispose() {
+    R.disposed = true;
+    if (typeof window !== 'undefined') window.removeEventListener('keydown', onKey);
+    if (R.gate) R.gate();
+    if (R.engine) { for (const L of R.loops) R.engine.setLoop(L.l, 0); if (R.ownEngine) R.engine.stop(); else R.engine.setMusicVol(R.musicVol); }
+    if (R.sky) R.sky.dispose();
+    if (R.fx) R.fx.dispose();
+  }
+  function report() { return { ids: R.cells.map((c) => c.id), unknown: R.cells.filter((c) => !c.known).map((c) => c.id), page: R.page, pools: R.fx ? R.fx.stats() : null, ready: !R.loading && !R.err }; }
+  return { frame, dispose, overlay, labels, offsets, report };
+}
+
+// ---------------------------------------------------------------- sfx: the sound test
+const SFX_SHORT = { 'Main guns and heavy weapons': 'Guns and heavies', 'Gadgets, maneuvers and telegraphs': 'Gadgets and maneuvers',
+  'Shields, hull and status': 'Shields and hull', 'Explosions, collisions and the world': 'Booms and bumps',
+  'Missions, pickups, shops and crew screens': 'Missions and shops' };
+// a label cut to fit maxW px (an ellipsis when it must), in the font the HUD facade draws it with
+function fitText(c, str, maxW, px, weight) {
+  c.font = `${weight} ${Math.round(px)}px ${FONT}`;
+  if (c.measureText(str).width <= maxW) return str;
+  let s = str;
+  while (s.length > 2 && c.measureText(s + '…').width > maxW) s = s.slice(0, -1);
+  return s + '…';
+}
+function setupSfx(ctx) {
+  const { hud } = ctx;
+  const R = { engine: engineOf(ctx.audio), ownEngine: false, mods: null, err: '', groups: [], rects: [], sel: 0, pitch: 1, last: '', lastT: -9, on: new Set(),
+    arg: {}, gate: null, bar: null, t: 0, music: false, musicVol: 0.6 };
+  ctx.setTitle('');
+  loadAudio().then((mods) => {
+    if (R.disposed) return;
+    R.mods = mods;
+    if (!R.engine) { R.engine = new mods.engine.GameAudio(); R.ownEngine = true; }
+    R.musicVol = R.engine.musicVol || 0.6;
+    R.engine.setMusicVol(0);
+    const G = mods.sfx.SFX_GROUPS || { Sounds: mods.sfx.SFX_NAMES || [] };
+    for (const t in G) R.groups.push({ title: SFX_SHORT[t] || t, kind: 'sfx', names: G[t] });
+    R.groups.push({ title: 'Loops (click: on / off)', kind: 'loop', names: mods.engine.ENGINE_LOOPS });
+    R.groups.push({ title: 'Fanfares', kind: 'sting', names: mods.music.STING_NAMES });
+    R.groups.push({ title: 'Music moods', kind: 'mood', names: ['music off', ...mods.music.MOOD_NAMES] });
+  }).catch((e) => { R.err = `The sound box tripped over: ${e.message}`; });
+  const FACS = ['men', 'plush', 'fantasy', 'pirates'];
+  function play(g, name) {
+    const e = R.engine;
+    if (!e) return;
+    if (!e.ready()) e.start();
+    R.last = name; R.lastT = R.t;
+    if (g.kind === 'sfx') {
+      const A = R.mods.sfx.SFX_ARGS && R.mods.sfx.SFX_ARGS[name], i = (R.arg[name] = ((R.arg[name] ?? -1) + 1) % (A ? A.length : 1));
+      e.sfx(name, 1, R.pitch, 0, A ? A[i] : undefined);
+    } else if (g.kind === 'loop') {
+      const on = !R.on.has(name);
+      if (on) R.on.add(name); else R.on.delete(name);
+      e.setLoop(name, on ? 1 : 0, R.pitch);
+    } else if (g.kind === 'sting') {
+      const i = (R.arg[name] = ((R.arg[name] ?? -1) + 1) % 4);
+      e.sting(name, name === 'bossPhase' ? 2 + (i % 2) : FACS[i]);
+    } else if (name === 'music off') { R.music = false; e.setMusicVol(0); }
+    else { R.music = true; e.setMusicVol(R.musicVol); e.setMood(name); }
+  }
+  function layout(h) {   // columns that flow top to bottom: group heads, then a button per name
+    const k = h.k, top = 92 * k, bottom = h.H - 30 * k, gap = 8 * k, mx = 24 * k;
+    for (let cols = 8, rh = 17 * k; cols <= 12; cols++, rh *= 0.94) {   // more, shorter columns until it all fits
+      const cw = (h.W - 2 * mx) / cols;
+      let x = mx, y = top;
+      R.rects.length = 0;
+      for (const g of R.groups) {
+        if (y + rh * 2 > bottom) { x += cw; y = top; }
+        R.rects.push({ head: g.title, x, y, w: cw - 6 * k, h: rh });
+        y += rh + 2 * k;
+        for (const name of g.names) {
+          if (y + rh > bottom) { x += cw; y = top; }
+          R.rects.push({ g, name, x, y, w: cw - 6 * k, h: rh - 2 * k });
+          y += rh;
+        }
+        y += gap;
+      }
+      if (x + cw <= h.W - mx + 1) break;
+    }
+    R.bar = { x: h.W / 2 - 160 * k, y: 62 * k, w: 320 * k, h: 10 * k };
+  }
+  function hit(px, py) {
+    const b = R.bar;
+    if (b && px >= b.x - 6 && px <= b.x + b.w + 6 && py >= b.y - 8 && py <= b.y + b.h + 8) { R.pitch = Math.round((0.5 + 1.5 * clamp((px - b.x) / b.w, 0, 1)) * 20) / 20; return; }
+    for (let i = 0; i < R.rects.length; i++) {
+      const r = R.rects[i];
+      if (r.g && px >= r.x && px <= r.x + r.w && py >= r.y && py <= r.y + r.h) { R.sel = i; play(r.g, r.name); return; }
+    }
+  }
+  const onDown = (e) => hit(e.clientX, e.clientY);
+  function onKey(e) {
+    const c = e.code;
+    const items = R.rects;
+    if (!items.length) return;
+    const step = (d) => { let i = R.sel; do { i = (i + d + items.length) % items.length; } while (!items[i].g); R.sel = i; };
+    if (c === 'ArrowDown') step(1); else if (c === 'ArrowUp') step(-1);
+    else if (c === 'ArrowRight' || c === 'ArrowLeft') { const cur = items[R.sel]; let best = R.sel, bd = Infinity; for (let i = 0; i < items.length; i++) { const r = items[i]; if (!r.g || (c === 'ArrowRight' ? r.x <= cur.x + 1 : r.x >= cur.x - 1)) continue; const d = Math.abs(r.y - cur.y) + Math.abs(r.x - cur.x) * 0.2; if (d < bd) { bd = d; best = i; } } R.sel = best; }
+    else if (c === 'Enter' || c === 'Space') { const r = items[R.sel]; if (r && r.g) play(r.g, r.name); }
+    else if (e.key === ',' || e.key === '<' || c === 'Comma') R.pitch = Math.max(0.5, Math.round((R.pitch - 0.05) * 20) / 20);
+    else if (e.key === '.' || e.key === '>' || c === 'Period') R.pitch = Math.min(2, Math.round((R.pitch + 0.05) * 20) / 20);
+    else return;
+    e.preventDefault(); e.stopPropagation();
+  }
+  if (typeof window !== 'undefined') { window.addEventListener('pointerdown', onDown); window.addEventListener('keydown', onKey, true); }
+  function frame(dt) { R.t += dt; }
+  function labels(h) {
+    const k = h.k, cx = h.W / 2, c = h.ctx;
+    h.outlined('Sound test! Click a button, make a noise.', cx, 26 * k, 20, HEAD);
+    if (R.err) { h.outlined(R.err, cx, h.H / 2, 18, WARN); return; }
+    if (!R.groups.length) { h.outlined('Tuning the kazoos...', cx, h.H / 2, 18, LABEL); return; }
+    layout(h);
+    if (R.items0 == null) { R.items0 = 1; const i = R.rects.findIndex((r) => r.g); R.sel = Math.max(0, i); }
+    const b = R.bar;
+    c.save();
+    c.fillStyle = 'rgba(40,48,96,0.9)'; c.fillRect(b.x, b.y, b.w, b.h);
+    c.fillStyle = '#ffd34d'; c.fillRect(b.x, b.y, b.w * ((R.pitch - 0.5) / 1.5), b.h);
+    c.restore();
+    h.outlined(`Pitch × ${R.pitch.toFixed(2)}   (, and . or click the bar)`, cx, b.y - 10 * k, 12, LABEL);
+    for (let i = 0; i < R.rects.length; i++) {
+      const r = R.rects[i];
+      if (r.head) { h.text(fitText(c, r.head, r.w, 11 * k, 800), r.x, r.y + r.h / 2, 11, HEAD, 'left', 800); continue; }
+      const lit = R.last === r.name && R.t - R.lastT < 0.4, on = r.g.kind === 'loop' && R.on.has(r.name), sel = i === R.sel;
+      c.save();
+      c.fillStyle = on ? 'rgba(141,255,168,0.28)' : lit ? 'rgba(255,211,77,0.35)' : 'rgba(24,30,66,0.85)';
+      c.strokeStyle = sel ? '#ffd34d' : 'rgba(90,110,180,0.6)'; c.lineWidth = sel ? 2 : 1;
+      c.beginPath(); c.roundRect(r.x, r.y, r.w, r.h, 4 * k); c.fill(); c.stroke();
+      c.restore();
+      h.text(fitText(c, r.name, r.w - 10 * k, 10.5 * k, 600), r.x + 6 * k, r.y + r.h / 2 + 1, 10.5, on ? GOOD : LABEL, 'left', 600);
+    }
+    if (R.engine && !R.engine.ready()) h.outlined('Click anywhere to switch the sound on.', cx, h.H - 14 * k, 14, GOOD);
+    else if (R.last) h.outlined(`Playing: ${R.last}${R.music ? ` · music on` : ''}`, cx, h.H - 14 * k, 13, DIM);
+  }
+  function dispose() {
+    R.disposed = true;
+    if (typeof window !== 'undefined') { window.removeEventListener('pointerdown', onDown); window.removeEventListener('keydown', onKey, true); }
+    if (R.engine) { for (const n of R.on) R.engine.setLoop(n, 0); if (R.ownEngine) R.engine.stop(); else R.engine.setMusicVol(R.musicVol); }
+  }
+  function report() { return { groups: R.groups.map((g) => [g.title, g.names.length]), buttons: R.rects.filter((r) => r.g).length, ready: !!(R.engine && R.engine.ready()) }; }
+  return { frame, dispose, labels, report };
 }
