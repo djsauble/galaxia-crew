@@ -1,17 +1,19 @@
 // Reference fights and debug starts shared by the tests, the fight sweep and main.js's ?scenario= (90 8.9):
-// the reference loadouts (LOADOUT, 20 8.2), applyLoadout, and buildScenario for 'raid', 'finale' and 'range'.
-// 'tpl' (a mission template) arrives with the mission framework in phase 3.
+// the reference loadouts (LOADOUT, 20 8.2), applyLoadout, and buildScenario for 'raid', 'finale', 'range' and
+// 'tpl' (one mission template, accepted and ready to fly: tests/missions.mjs and ?scenario=tpl).
 import { TAU, clamp } from './util.js';
-import { FACTION_IDS, WAR_FACTIONS, LINES, SUN } from './data.js';
+import { FACTIONS, FACTION_IDS, WAR_FACTIONS, LINES, PLANETS, SUN, WORLD_R } from './data.js';
 import { bodyPosAt } from './core.js';
 import { HULLS } from './hulldata.js';
 import { TECH, TECH_GRID, techPrice, ordnanceCap } from './techdata.js';
-import { MT } from './missiondata.js';
+import { MT, MISSIONS } from './missiondata.js';
 import { REP } from './campdata.js';
 import { makeShip } from './ships.js';
 import { planetById, removeShip, clearTransients } from './world.js';
 import { spawnShip, spawnGroup, buildSquad } from './enemies.js';
-import { newCampaign, startCampaign, makePlayerShip, setRep } from './campaign.js';
+import { newCampaign, startCampaign, makePlayerShip, setRep, pledge } from './campaign.js';
+import { offersFor, acceptMission, reviveMission, storyInit } from './missions.js';
+import { missionAnchor } from './spawns.js';
 
 const KITS = ['men', 'plush', 'fantasy', 'pirates'];
 const FINALE_LEVEL = [5, 7, 8]; // the finale flown in a class 1 / 2 / 3 hull uses that level's row (20 8.2)
@@ -101,17 +103,22 @@ function quietPoint(w, out = { x: 0, y: 0 }) {
 
 // ---------------------------------------------------------------- scenarios
 
-// opts (numbers may come as strings from the URL): kind 'raid' | 'finale' | 'range'; level 1..8 (raid, range);
-// cls 1..3 (finale); kit 'men' | 'plush' | 'fantasy' | 'pirates'; fleet (the enemy faction); tech:
-//   'full' (default): the level's hull with Mk `mk` of the kit's item on all four lines, so every button works
-//   'ref':  exactly the 20 8.2 row (what the fight sweep measures)
+// opts (numbers may come as strings from the URL): kind 'raid' | 'finale' | 'range' | 'tpl'; level 1..8 (raid,
+// range, tpl); cls 1..3 (finale, and a story finale's hull class); kit 'men' | 'plush' | 'fantasy' | 'pirates';
+// fleet (the enemy faction); tech:
+//   'full' (default; 'ref' for tpl): the level's hull with Mk `mk` of the kit's item on all four lines
+//   'ref':  exactly the 20 8.2 row (what the sweeps measure)
 //   'none': the hull with nothing fitted
 // item + mk: just that item fitted (the firing range). hull: another player hull.
-// → { kind, level, cls, kit, fleet, tech, point, foes: [ids], allies: [ids], boss } or null for an unknown kind.
+// tpl: tpl (template id), legend (the legend variant, level 8), revive (a stripped instance to load instead of a
+// fresh offer, for the save tests). See tplScenario.
+// → { kind, level, cls, kit, fleet, tech, point, foes: [ids], allies: [ids], boss } (tpl adds tpl, planet, mission)
+//   or null for an unknown kind or template.
 export function buildScenario(w, opts = {}) {
   const o = readOpts(w, opts);
   if (o.kind === 'range') return range(w, o);
   if (o.kind === 'raid' || o.kind === 'finale') return fight(w, o);
+  if (o.kind === 'tpl') return tplScenario(w, o, opts);
   return null;
 }
 
@@ -126,7 +133,7 @@ function readOpts(w, opts) {
     kind, kit, fleet,
     level: clamp(Math.round(num(opts.level, 3)), 1, 8),
     cls: clamp(Math.round(num(opts.cls, 3)), 1, 3),
-    tech: opts.tech || 'full',
+    tech: opts.tech || (kind === 'tpl' ? 'ref' : 'full'),
     mk: clamp(Math.round(num(opts.mk, 1)), 1, 3),
     item: TECH[opts.item] ? opts.item : null,
     hull: HULLS[opts.hull] ? opts.hull : null,
@@ -176,7 +183,7 @@ function fight(w, o) {
     for (const s of spawnGroup(w, ['freighter', 'freighter'], o.fleet, 'E', P.x, P.y, L, { mode: 'patrol', home, homeR: 600, dmgMul: scrap, a: dir }, 180)) info.foes.push(s.id);
     return info;
   }
-  const f = MT.finaleClass[info.cls - 1];
+  const f = MT.finaleClass[info.cls - 1]; // the same class factor a story finale's spawns get (spawns.js)
   const mul = { hpMul: f, shieldMul: f, dmgMul: f, a: dir };
   const boss = spawnShip(w, 'flagship', o.fleet, 'E', P.x, P.y, L, { tag: 'boss', mode: 'guard', home, homeR: 300, ...mul });
   info.boss = boss.id; info.foes.push(boss.id);
@@ -210,4 +217,147 @@ function range(w, o) {
     info.foes.push(d.id);
   });
   return info;
+}
+
+// ---------------------------------------------------------------- one mission template (tests/missions.mjs, ?scenario=tpl)
+
+// The kit a template is flown with when none is given: the giving faction's, else the Men's.
+const planetFaction = (id) => (PLANETS.find((p) => p.id === id) || {}).faction;
+export const tplKit = (T) => (T.faction && KITS.includes(T.faction) ? T.faction : T.planet ? planetFaction(T.planet) : 'men');
+
+// The level a template is flown at: the given one inside its range, else its lowest. Story chapters: their level in
+// use (chapter 1: 4, chapter 2: 5; a finale: the level of the hull class's reference row, 20 8.2).
+function tplLevel(T, opts, cls, legend) {
+  if (legend) return 8;
+  if (T.story === 3 || T.finale) return FINALE_LEVEL[cls - 1];
+  const lo = T.story ? Math.max(T.levelMin || (T.story === 1 ? 4 : 5), 1) : (T.lv && T.lv[0]) || 1;
+  const hi = T.story ? 8 : (T.lv && T.lv[1]) || 8;
+  const n = Number(opts.level);
+  return opts.level != null && opts.level !== '' && Number.isFinite(n) ? clamp(Math.round(n), lo, hi) : lo;
+}
+
+// Planets that may give the template, the kit's own first.
+function giverPlanets(T, kit) {
+  let ids = PLANETS.map((p) => p.id);
+  if (T.planet) ids = [T.planet];
+  else if (T.faction) ids = FACTIONS[T.faction] ? [...FACTIONS[T.faction].planets] : ids;
+  else if (T.givers) ids = ids.filter((id) => T.givers.includes(planetFaction(id)));
+  return ids.sort((a, b) => (planetFaction(b) === kit) - (planetFaction(a) === kit));
+}
+
+// The template's offer, drawn the way the game draws it: boards from offersFor at the giving planets until the
+// template shows up (the cache and the recent-missions log are cleared between draws, so nothing excludes it).
+function forceOffer(w, T, planets, legend) {
+  const c = w.c;
+  // a legend is never a template already on the board, and a signature the crew has never flown always is
+  if (legend && c.missionBag) c.missionBag.mdone = { ...c.missionBag.mdone, [T.id]: 1 };
+  for (let i = 0; i < 600; i++) {
+    const pl = planetById(w, planets[i % planets.length]);
+    c.offers = {};
+    if (c.missionBag) c.missionBag.mlog = [];
+    const board = offersFor(w, pl) || [];
+    for (const o of board) if (o && !o.locked && o.tpl === T.id && !!o.legend === !!legend) { c.offers = {}; return { offer: o, planet: pl }; }
+  }
+  c.offers = {};
+  return null;
+}
+
+// The standing a run needs: nobody hostile, the giver at least at the template's tier; a story chapter pledges
+// the crew to its faction with the chapter before it done (and the story enemy `fleet` when given).
+function tplStanding(w, T, planets, fleet, legend) {
+  const c = w.c;
+  for (const f of FACTION_IDS) if (c.rep[f] < REP.neutral) setRep(w, f, REP.neutral, 'scenario', true);
+  if (T.story || legend) {
+    const f = T.story ? T.faction : planetFaction(planets[0]);
+    if (!c.ally) pledge(w, f, planetById(w, FACTIONS[f].planets[0]));
+    if (T.story) {
+      if (WAR_FACTIONS.includes(fleet) && fleet !== c.ally && c.story.enemy !== fleet) { c.story.enemy = fleet; c.story.rs = null; storyInit(w); }
+      c.story.chapter = T.story - 1; c.story.sideSince = 9;
+    }
+    if (legend) c.won = c.ally;
+    return;
+  }
+  const giver = planetFaction(planets[0]);
+  const need = T.minTier === 'FRIENDLY' ? REP.friendly : REP.neutral;
+  if (FACTIONS[giver] && c.rep[giver] < need) setRep(w, giver, need, 'scenario', true);
+}
+
+// A point dist short of (ax, ay), preferring the side facing (fx, fy), clear of the sun, the planets and the edge.
+const PS = { x: 0, y: 0 };
+function shortOf(w, ax, ay, fx, fy, dist) {
+  const a0 = Math.atan2(fy - ay, fx - ax);
+  let best = null, bestScore = -Infinity;
+  for (let i = 0; i < 24; i++) {
+    const a = a0 + (i % 2 ? 1 : -1) * Math.ceil(i / 2) * (TAU / 24);
+    const x = ax + Math.cos(a) * dist, y = ay + Math.sin(a) * dist, r = Math.hypot(x, y);
+    let score = Math.min(r - SUN.heatR - 1400, WORLD_R - 700 - r);
+    for (const p of w.planets) score = Math.min(score, Math.hypot(p.x - x, p.y - y) - p.radius - 700);
+    if (score > 0) { PS.x = x; PS.y = y; return PS; }
+    if (score > bestScore) { bestScore = score; best = a; }
+  }
+  PS.x = ax + Math.cos(best) * dist; PS.y = ay + Math.sin(best) * dist;
+  return PS;
+}
+
+// Parks the crew where a run starts: at the giver planet when the first stage starts at once or close by,
+// otherwise max(1900, arriveR + 600) short of the stage's anchor, at rest, nose on (30 7.1, v1 1900).
+const AP = { x: 0, y: 0, vx: 0, vy: 0 };
+function placeForStage(w, m, idx = m.stage) {
+  const T = MISSIONS[m.tpl], st = T && T.stages[idx], s = w.player;
+  if (!st || !s) return null;
+  let at = st.at;
+  for (let i = idx; at == null && i > 0; i--) at = T.stages[i - 1].at;
+  missionAnchor(w, m, at || 'giverPlanet', AP);
+  const arr = st.arriveR ?? MT.arriveR;
+  const D = Math.max(1900, arr + 600), d = Math.hypot(AP.x - s.x, AP.y - s.y);
+  if (arr === 0 || d <= D) return { x: AP.x, y: AP.y, moved: false };
+  const home = planetById(w, m.giverPlanet) || w.planets[0];
+  const P = shortOf(w, AP.x, AP.y, home.x, home.y, D);
+  const a = Math.atan2(AP.y - P.y, AP.x - P.x);
+  place(s, P.x, P.y, a);
+  return { x: AP.x, y: AP.y, moved: true };
+}
+
+// opts: tpl, level, kit, cls (a finale's hull class), fleet (the target or story enemy when there is a choice),
+// tech/hull/item/mk (as for fights; tech 'none' with hull 'tricannon' is the stock-hull run), legend, revive.
+function tplScenario(w, o, opts) {
+  const T = MISSIONS[opts.tpl || 'c_delivery'];
+  if (!T) return null;
+  const legend = !!opts.legend && !T.story;
+  const kit = KITS.includes(opts.kit) ? opts.kit : tplKit(T);
+  const planets = giverPlanets(T, kit);
+  if (!planets.length) return null;
+  const origin = planetFaction(planets[0]) === 'pirates' || kit === 'pirates' ? 'pirates' : 'adventurers';
+  if (!w.c || (w.c.origin !== origin && !w.c.missionsDone && !w.c.mission)) startCampaign(w, newCampaign(origin));
+  const c = w.c;
+  c.encT = 1e9; // no random encounters in a proof run
+  if (!c.missionBag) c.missionBag = { mlog: [], mdone: {} };
+  const L = tplLevel(T, opts, o.cls, legend);
+  tplStanding(w, T, planets, opts.fleet, legend);
+  const over = techFor({ ...o, kit }, L);
+  applyLoadout(w, c, L, kit, over);
+  c.missionsDone = Math.max(c.missionsDone || 0, L - 1, 1); // past the first-board rules and the target practice
+  const home = planetById(w, planets[0]);
+  if (home) makePlayerShip(w, home);
+  let m = null, planet = home;
+  if (opts.revive) {
+    m = reviveMission(w, typeof opts.revive === 'string' ? JSON.parse(opts.revive) : opts.revive);
+    if (!m) return null;
+    c.mission = m;
+    planet = planetById(w, m.giverPlanet) || home;
+  } else {
+    const got = forceOffer(w, T, planets, legend);
+    if (!got) return null;
+    planet = got.planet;
+    makePlayerShip(w, planet);
+    acceptMission(w, got.offer);
+    m = c.mission;
+    if (!m || m.tpl !== T.id) return null;
+    c.offers = {};
+  }
+  const at = placeForStage(w, m);
+  return {
+    kind: 'tpl', tpl: T.id, level: m.level ?? L, cls: HULLS[c.hull].cls, kit, fleet: m.target, tech: typeof o.tech === 'string' ? o.tech : 'custom',
+    point: at ? { x: at.x, y: at.y } : null, foes: [], allies: [], boss: null, planet: planet ? planet.id : null, mission: m, legend,
+  };
 }

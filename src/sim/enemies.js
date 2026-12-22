@@ -2,7 +2,7 @@
 import { TAU, clamp } from './util.js';
 import { FACTIONS } from './data.js';
 import { stationOf } from './core.js';
-import { ARCH, FLEET, LEVEL, THREAT, fleetTech } from './fleetdata.js';
+import { ARCH, FLEET, LEVEL, THREAT, AI_TECH, fleetTech } from './fleetdata.js';
 import { HULLS, partsOf } from './hulldata.js';
 import { MT, SQUADS } from './missiondata.js';
 import { makeShip } from './ships.js';
@@ -45,7 +45,7 @@ export function spawnShip(w, type, faction, team, x, y, level = 1, extra = {}) {
   const mode = extra.mode || (extra.asleep ? 'asleep' : extra.disabled ? 'disabled' : extra.sentry ? 'sentry'
     : extra.thief ? 'thief' : extra.hunter ? 'hunt' : 'patrol');
   const ai = A.ai ? makeAI(w, {
-    type, style, base, burst: A.ai.burst, err: A.ai.err * F.err, mode, x, y,
+    type, style, base, burst: A.ai.burst, err: A.ai.err * F.err, mode, x, y, level: L,
     home: extra.home || (mode === 'hunt' ? w.player : null), homeR: extra.homeR, dest: extra.dest, route: extra.route,
     speed: extra.speed, group: extra.group, dir: extra.dir, phase: extra.phase,
   }) : null;
@@ -83,7 +83,16 @@ export function spawnShip(w, type, faction, team, x, y, level = 1, extra = {}) {
   }
   // hunters are capped below the crew's top speed so engine power outruns them (30 2.1)
   if (extra.hunter && w.player && w.player.hull) s.vmax = Math.min(s.vmax, MT.hunterSpeed * w.player.hull.vmax);
-  if (type === 'flagship') initFlagship(s);
+  if (type === 'flagship') {
+    // the flagship's maneuver runs on its own cooldown (10 §7: Destiny 18 s, Big Hug 12, Mountain King 14, Kraken 15)
+    const k = AI_TECH.flagship[faction];
+    if (k && s.ai && s.tech.drive && s.maneuver.cooldown > 0) {
+      s.ai.manCd0 = k.manCd;
+      if (k.blinkDist) s.ai.blinkDist = k.blinkDist; // the Destiny's 500 u BLINK (gadgets.js jumps it, ai.js aims it)
+      s.maneuver.cooldown = k.manCd; s.maneuver.charge = k.manCd * s.maneuver.charges;
+    }
+    initFlagship(s); // after the starting hull and the cooldown: phase 3 shortens it
+  }
   return s;
 }
 

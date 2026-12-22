@@ -138,8 +138,6 @@ export function blankCampaign(originId) {
     tips: {}, flags: {},
     visits: {}, visitsTotal: 0, chat: {},
     stats: { goldEarned: 0, goldSpent: 0, tows: 0, v1Refund: 0 },
-    // phases 1 and 2 only: the v1 quest the crew holds (legacyquests.js) and its id counter
-    quest: null, qid: 1,
     // runtime only, never saved
     offers: {},
   };

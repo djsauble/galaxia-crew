@@ -3,6 +3,7 @@
 // ships, damage, collisions, weapons and gadgets can use them without an import cycle.
 import { clamp, angDiff } from './util.js';
 import { SUN, TUNE } from './data.js';
+import { MT } from './missiondata.js';
 
 export const DT = 1 / 60;
 
@@ -136,8 +137,9 @@ export const topSpeed = (s) => s.vmax * (0.7 + 0.3 * thrustMul(s));
 export const shieldPowerMul = (s) => 0.6 + 0.2 * s.power.shields; // capacity
 export const shieldRegenRate = (s) => (s.isPlayer ? s.shCapBase * (0.035 + 0.065 * s.power.shields) : 3 + 0.02 * s.shCap);
 export const shieldDelayFor = (s) => (s.isPlayer ? 3 - 0.5 * s.power.shields : 3);
-export const radarRange = (s) => 1300 + 600 * radarPips(s); // scope range
-export const lockRange = (s) => Math.min(2400, radarRange(s));
+// a mission cloud (30 2.5; complications.js keeps s.inCloud) halves the scope and caps the lock
+export const radarRange = (s) => (1300 + 600 * radarPips(s)) * (s.inCloud ? MT.cloudRadar : 1); // scope range
+export const lockRange = (s) => Math.min(2400, radarRange(s), s.inCloud ? MT.cloudLock : Infinity);
 export const warpRate = (s) => (1.5 + 1.5 * s.power.engines) * (s.pass ? s.pass.warpMul || 1 : 1); // % per second
 export const maneuverRate = (s) => (s.isPlayer ? 0.5 + 0.25 * s.power.engines : 1);
 export const gadgetRate = (s) => (s.isPlayer ? 0.5 + 0.25 * s.power.shields : 1);

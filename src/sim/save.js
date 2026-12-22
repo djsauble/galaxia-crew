@@ -10,7 +10,8 @@ import { stripMission } from './missions.js';
 
 const int = (x, dflt, lo, hi) => (Number.isFinite(x) ? clamp(Math.trunc(x), lo, hi) : dflt);
 const num = (x, dflt) => (Number.isFinite(x) ? x : dflt);
-const obj = (x) => (x && typeof x === 'object' && !Array.isArray(x) ? x : {});
+const isObj = (x) => !!x && typeof x === 'object' && !Array.isArray(x);
+const obj = (x) => (isObj(x) ? x : {});
 const fac = (x) => (typeof x === 'string' && Object.hasOwn(FACTIONS, x) ? x : null);
 const planet = (x, dflt) => (PLANETS.some((p) => p.id === x) ? x : dflt);
 const planetOfFaction = (x, f) => PLANETS.some((p) => p.id === x && p.faction === f);
@@ -18,8 +19,11 @@ const strOr = (x, max, dflt) => (typeof x === 'string' && x.length <= max ? x : 
 
 // ---------------------------------------------------------------- serialize / deserialize
 
+// The mission is saved rewound to its last checkpoint (30 1.10); the board cache is never saved (40 10.2).
 export function serialize(c) {
-  return JSON.stringify({ ...c, offers: {}, mission: c.mission ? stripMission(c.mission) : null, quest: questSave(c.quest) });
+  let mission = null;
+  try { mission = c.mission ? stripMission(c.mission) : null; } catch { mission = null; }
+  return JSON.stringify({ ...c, offers: {}, mission });
 }
 
 export function deserialize(str) {
@@ -116,7 +120,6 @@ export function sanitize(o) {
   c.visitsTotal = int(o.visitsTotal, 0, 0, 1e9);
   c.missionsDone = int(o.missionsDone, 0, 0, 9999);
   c.rank = int(o.rank, Math.min(8, c.missionsDone + 1), 1, 8);
-  c.qid = int(o.qid, 1, 1, 1e9);
 
   // 9 story
   const st = obj(o.story);
@@ -146,11 +149,13 @@ export function sanitize(o) {
   c.tips = flat(o.tips);
   c.flags = flat(o.flags);
 
-  // 11-12 the mission (revived by startCampaign), the framework's bag, the uid counter
-  c.mission = o.mission && typeof o.mission === 'object' && !Array.isArray(o.mission) ? o.mission : null;
+  // 11-12 the mission (revived or dropped by startCampaign), the framework's bag, the uid counter
+  c.mission = isObj(o.mission) ? o.mission : null;
+  // A save from the phase 1-2 builds may hold a v1-style quest. It becomes a mission nobody can revive, so
+  // startCampaign drops it and the crew hears the lost-paperwork line once.
+  if (!c.mission && isObj(o.quest)) c.mission = { v: 0, tpl: null, quest: strOr(o.quest.type, 20, null) };
   c.missionBag = bag(o.missionBag);
   c.mid = int(o.mid, 1, 1, 1e9);
-  c.quest = questLoad(o.quest);
   return c;
 }
 
@@ -164,44 +169,6 @@ function bag(x) {
   const md = obj(b.mdone);
   b.mdone = Object.values(md).every((n) => Number.isInteger(n) && n >= 0) ? md : {};
   return b;
-}
-
-// ---------------------------------------------------------------- the v1 quest a crew may hold in phases 1 and 2
-
-const QTYPES = ['raid', 'recon', 'battle', 'delivery', 'bounty', 'final'];
-const QSTR = ['title', 'brief', 'goal', 'cargo', 'captain'];
-
-// The saved part of a legacy quest: plain fields only, rewound to travel (v1 did the same).
-function questSave(q) {
-  if (!q) return null;
-  const o = { id: q.id, type: q.type, giver: q.giver, giverPlanet: q.giverPlanet, target: q.target, level: q.level, gold: q.gold };
-  for (const k of ['anchor', 'ox', 'oy', 'dest', ...QSTR]) if (q[k] != null) o[k] = q[k];
-  if (q.beacons) o.beacons = q.beacons.map((b) => ({ ox: b.ox, oy: b.oy, done: !!b.done }));
-  return o;
-}
-
-function questLoad(x) {
-  const q = obj(x);
-  if (!QTYPES.includes(q.type) || !fac(q.giver) || !fac(q.target) || !planet(q.giverPlanet, null)) return null;
-  const out = {
-    id: int(q.id, 1, 1, 1e9), type: q.type, giver: q.giver, giverPlanet: q.giverPlanet, target: q.target,
-    level: int(q.level, 1, 1, 8), gold: int(q.gold, 0, 0, 99999), state: 'travel', wave: 0,
-    bonusGold: 0, story: q.type === 'final' ? 3 : 0, locked: false,
-  };
-  for (const k of QSTR) out[k] = strOr(q[k], 400, '');
-  if (q.type === 'delivery') {
-    if (!planet(q.dest, null)) return null;
-    out.dest = q.dest;
-  } else {
-    if (!planet(q.anchor, null)) return null;
-    out.anchor = q.anchor;
-    out.ox = num(q.ox, 0); out.oy = num(q.oy, 0);
-  }
-  if (q.type === 'recon') {
-    if (!Array.isArray(q.beacons) || q.beacons.length !== 3) return null;
-    out.beacons = q.beacons.map((b) => ({ ox: num(obj(b).ox, 0), oy: num(obj(b).oy, 0), done: !!obj(b).done, prog: 0 }));
-  }
-  return out;
 }
 
 // ---------------------------------------------------------------- migrateV1 (40 10.6)

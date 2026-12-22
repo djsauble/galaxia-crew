@@ -32,6 +32,8 @@ export function blankControls() {
 const ROWS_DEDICATED = Object.freeze(['guns', 'engines', 'shields', 'radar', 'repair']);
 const ROWS_SMART = Object.freeze(['guns', 'engines', 'shields', 'radar', 'cell']);
 export const engRows = (s, smart) => (smart ? ROWS_SMART : ROWS_DEDICATED);
+// After a swap (70 2.6): the engineering cursor back to GUNS and the repair pick to AUTO.
+export function resetEngCursor(s) { if (s && s.eng) { s.eng.row = 'guns'; s.eng.pick = 'auto'; } }
 
 const PICKS_ALL = Object.freeze(['auto', 'hull', ...STATION_IDS]);
 const PICKS_NO_HEAVY = Object.freeze(['auto', 'hull', ...STATION_IDS.filter((id) => id !== 'heavy')]);

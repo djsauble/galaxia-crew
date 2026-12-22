@@ -1,5 +1,6 @@
-// Enemy presets: archetypes, fleet factors, level scaling, and which tech each fleet carries (20 §3, §4).
-// Pure data plus one pure function; spawnShip (enemies.js), the art's bake prewarm and the gallery read them.
+// Enemy presets: archetypes, fleet factors, level scaling, which tech each fleet carries (20 §3, §4), and how the AI
+// uses it (20 §5, 10 §7). Pure data plus one pure function; spawnShip (enemies.js), ai.js, the art's bake prewarm
+// and the gallery read them.
 import { TECH_GRID } from './techdata.js';
 
 const small = (type, o) => ({ type, model: 'small', cls: 0, structure: false, flags: {}, heavyMul: 1, ramMul: 1, ...o });
@@ -18,9 +19,13 @@ export const ARCH = {
     gun: 'plasma', heavy: 'none', dmgMul: 1, ai: { style: 'screen', burst: [1.0, 1.6], err: 0.15 }, bounty: 28, threat: 4 }),
   freighter: small('freighter', { radius: 38, K: 1, hp: 140, shield: 40, armor: 0.10, accel: 60, turn: 0.9, vmax: 120,
     gun: 'plasma', heavy: 'none', dmgMul: 0.8, ai: { style: 'haul', burst: [0.5, 2.2], err: 0.25 }, bounty: 30, threat: 1 }),
-  flagship: { type: 'flagship', model: 'class3', radius: 69.6, K: 4, cls: 3, hp: 2500, shield: 1000, armor: 0.15, accel: 85, turn: 1.3, vmax: 320,
+  // balance pass (90 9.6, 20 8.5 knobs 7 and 9, against v1's final): shields 1000 -> 500, nearer v1's Dreadnought
+  // (270 shields on 1020 hull), since AI shields regrow 3 + 2% of capacity a second and no class 1 gun outpaced
+  // 1000 (st_pir_3 in a class 1 hull: no win in 900 s, even for the ace bot); aim 0.10 -> 0.25, so the Men's ray
+  // aims about as loosely as v1's 0.14 (20 1.6 B) rather than 0.07 and no longer lands every burst on a small hull
+  flagship: { type: 'flagship', model: 'class3', radius: 69.6, K: 4, cls: 3, hp: 2500, shield: 500, armor: 0.15, accel: 85, turn: 1.3, vmax: 320,
     gun: 'faction', heavy: 'faction', dmgMul: 1.25, heavyMul: 0.3, ramMul: 0.3,
-    ai: { style: 'faction', burst: [1.6, 1.3], err: 0.10 }, bounty: 300, threat: 16, structure: false, flags: {} },
+    ai: { style: 'faction', burst: [1.6, 1.3], err: 0.25 }, bounty: 300, threat: 16, structure: false, flags: {} },
   turret: { type: 'turret', model: 'turret', radius: 22, K: 1, cls: 0, hp: 80, shield: 50, armor: 0.10, accel: 0, turn: 1.6, vmax: 0,
     gun: 'faction', heavy: 'none', dmgMul: 1, heavyMul: 1, ramMul: 1,
     ai: { style: 'track', burst: [1.1, 1.4], err: 0.10 }, bounty: 12, threat: 2, structure: true, flags: { oneArc: 1, aimLine: 1 } },
@@ -78,9 +83,45 @@ export function fleetTech(type, faction, level, captain = false) {
   return out;
 }
 
+// How AI ships use their tech (20 5.3, 5.6, 5.8; 10 §7). The items' own AI numbers (telegraph lengths, ram and
+// dragonfire triggers, keg rules, cooldowns) are TECH[id].ai; these are the gates and triggers around them.
+// Distances in sim units, times in seconds.
+export const AI_TECH = {
+  grace: 5, // no heavy, trick or ram this long after a ship first acquires the crew
+  tokenHold: [4, 3], // the heavy token is held this long after the weapon fires: level 6 and below, then above
+  heavyR: { singularity: [250, 800], swarm: [300, 1100] }, // centre-distance window (dragonfire, kegs: TECH ai)
+  blinkNear: 250, // a crew rocket, torpedo or keg blast this close makes a Men frigate blink...
+  lowHull: 0.5, // ...as does its hull below this fraction
+  boingR: 220, // a Plushie frigate BOINGs the crew this close (hull to hull)
+  captain: { at: 0.5, hold: 1, offMul: 0.8 }, // temper: below half hull, 1 s of no fire, then shorter pauses
+  gadget: { overArc: 0.25, patchHull: 0.5, patchStations: 2, braceLost: 0.15, braceSecs: 3, smokeHull: 0.6 },
+  boss: {
+    at: [0.7, 0.35], // hull fractions that start phases 2 and 3
+    stagger: 2.5, offMul: [1, 0.85, 0.65], range3: 0.75, man3: 0.7, // phase 3: closes in, maneuver x 0.7
+    focusEvery: 2, foreCone: 70 * Math.PI / 180, aftCone: 110 * Math.PI / 180, // shield focus tracking (10 1.9, D23)
+    flank: 1, // the Destiny blinks to put its nose back on a crew that has sat off its nose this long
+  },
+  // flagship maneuvers: own cooldowns; the Destiny's BLINK is 500 u (enemies.js puts it in s.ai.blinkDist, which
+  // ai.js aims and gadgets.js jumps), the Big Hug BOINGs the crew within 260 u
+  flagship: { men: { manCd: 18, blinkDist: 500 }, plush: { manCd: 12, boingR: 260 }, fantasy: { manCd: 14 }, pirates: { manCd: 15 } },
+};
+
+// What AI ships say (20 5.8). A name-plated line reads `{name}: "{line}"`. Lines for everyone: 120 characters at most.
+export const AI_LINES = {
+  captain: { men: 'Hmph. Recalculating.', _: 'Right. No more Mister Nice Captain!' },
+  reeling: 'The flagship is reeling! Everything you have, NOW!',
+  reelFloat: "IT'S REELING!",
+  bark: { // entering phase 2, entering phase 3
+    men: ['Adjusting the schedule. You are now item one.', 'This is NOT in the plan! Deploy everything!'],
+    plush: ['No more Mister Fluffy!', 'GROUP HUG! EVERYBODY! NOW!'],
+    fantasy: ['A fine blow! Now taste the dragon!', 'For glory! RAMMING SPEED! Again! AGAIN!'],
+    pirates: ['Right. Break out the good barrels.', 'Smoke! Kegs! Everything! And somebody guard the gold!'],
+  },
+};
+
 // Static tables are frozen all the way down (90 §2).
 const deepFreeze = (o) => {
   for (const v of Object.values(o)) if (v && typeof v === 'object' && !Object.isFrozen(v)) deepFreeze(v);
   return Object.freeze(o);
 };
-for (const t of [ARCH, FLEET, LEVEL, FLEET_TECH, THREAT]) deepFreeze(t);
+for (const t of [ARCH, FLEET, LEVEL, FLEET_TECH, THREAT, AI_TECH, AI_LINES]) deepFreeze(t);

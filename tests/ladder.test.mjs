@@ -1,6 +1,9 @@
 // The class ladder (20 1.6 E: a stock class N+1 hull beats a fully Mk III class N hull, measured on the hull and
-// its guns only) and the danger index rules (20 8.4 rules 1 to 3). Run: node tests/ladder.test.mjs
-// One-off check at gate 2 (D34): node tests/ladder.test.mjs --calibrate reproduces 20 8.4's P tables within 0.05.
+// its guns only), the danger index rules (20 8.4 rules 1 to 3, on 20 8.4's P with the reach and heat corrections:
+// tests/balance.mjs dangerIndex) and the helping hand (30 1.9: a notch of ease never makes a ship hit harder).
+// Run: node tests/ladder.test.mjs
+// One-off check at gate 2 (D34): node tests/ladder.test.mjs --calibrate reproduces 20 8.4's P tables within 0.05
+// with the formula as 20 8.4 wrote it (dangerIndexV1) and the tables it was written for (MT.scrap all 1).
 import { test, assert } from './lib/harness.mjs';
 import { rangeWorld, target, QUIET } from './lib/worlds.mjs';
 import { simStep, DT } from '../src/sim/game.js';
@@ -10,8 +13,10 @@ import { spawnShip } from '../src/sim/enemies.js';
 import { makeBot, botControls } from '../src/sim/bots.js';
 import { HULLS } from '../src/sim/hulldata.js';
 import { techMk } from '../src/sim/techdata.js';
-import { MT } from '../src/sim/missiondata.js';
-import { KITS, FINALE_LEVEL, raidIndex, finaleIndex, finaleFleets, finaleFight, dangerIndex } from './balance.mjs';
+import { MT, MISSIONS, SQUADS } from '../src/sim/missiondata.js';
+import { LEVEL, THREAT } from '../src/sim/fleetdata.js';
+import { lvl } from '../src/sim/util.js';
+import { KITS, FINALE_LEVEL, raidIndex, finaleIndex, finaleFleets, finaleFight, dangerIndexV1 } from './balance.mjs';
 
 const CLASS1 = ['tricannon', 'rustbucket'];
 const CLASS2 = ['men2', 'plush2', 'fantasy2', 'pirates2'];
@@ -156,15 +161,71 @@ test('danger index rule 1: with MT.scrap at 1 no ordinary level scores above 1.2
   for (let L = 1; L <= 8; L++) { const P = raidIndex(L).mean; assert.ok(P <= 1.2, `raid L${L} P ${P.toFixed(3)}`); }
 });
 
+// As flown: the raid with MT.scrap on its damage (P is linear in the enemy's damage, so this is P × MT.scrap).
 test('danger index rule 2: nothing ordinary is tougher than the final (P × MT.scrap ≤ 1.30)', () => {
   for (let L = 1; L <= 8; L++) {
-    const P = raidIndex(L).mean * MT.scrap[L - 1];
+    const P = raidIndex(L, true).mean;
+    assert.ok(Math.abs(P - raidIndex(L).mean * MT.scrap[L - 1]) < 1e-9, `raid L${L}: as flown is P × MT.scrap`);
     assert.ok(P <= 1.3, `raid L${L} as flown ${P.toFixed(3)}`);
   }
 });
 
 test('danger index rule 3: the finale scores 1.2 to 1.5 in every hull class', () => {
   for (const cls of [1, 2, 3]) { const P = finaleIndex(cls).mean; assert.ok(P >= 1.2 && P <= 1.5, `finale class ${cls} P ${P.toFixed(3)}`); }
+});
+
+// ---------------------------------------------------------------- the helping hand (30 1.9)
+
+// Each notch of ease spawns a mission's ships one effective level lower. That must never make one of them hit
+// harder, nor bring more of them: the level ladder times MT.scrap climbs with the level, and so does each hostile
+// spawn's own damage (its dmgMul × LEVEL.dmg × MT.scrap, or × MT.finaleClass in a finale) and its size (the threat
+// of its squad row, or its count). A spawn written as level-gated variants (minL / maxL) is compared across its
+// variants, so a variant swap cannot hide a step down.
+const isFoe = (o, ally) => (!ally && (o.squad || o.ship || o.types || o.struct) && o.team !== 'P' && o.team !== 'N') || !!o.sentry;
+const GATES = new Set(['minL', 'maxL', 'dmgMul', 'hpMul', 'shieldMul', 'say', 'squad', 'n']);
+const slotOf = (sp) => JSON.stringify(Object.keys(sp).sort().filter((k) => !GATES.has(k)).map((k) => [k, sp[k]]));
+function foeSpecs(v, path, out, ally = false) {
+  if (Array.isArray(v)) { v.forEach((x) => foeSpecs(x, path, out, ally)); return out; }
+  if (!v || typeof v !== 'object') return out;
+  const al = ally || v.type === 'allies';
+  if (isFoe(v, al)) out.push({ sp: v, slot: `${path}|${slotOf(v)}` });
+  for (const [k, x] of Object.entries(v)) if (k !== 'say' && x && typeof x === 'object') foeSpecs(x, `${path}.${k}`, out, al);
+  return out;
+}
+const okAt = (sp, L) => (sp.minL == null || L >= sp.minL) && (sp.maxL == null || L <= sp.maxL);
+const specMul = (sp) => (typeof sp.dmgMul === 'string' ? MT[sp.dmgMul] : sp.dmgMul ?? 1);
+const rowThreat = (types) => types.reduce((a, t) => a + (THREAT[t] || 1), 0);
+// The size of a spawn at effective level L: its squad row's threat ([shape, delta]: row L + delta), or its count.
+function specSize(sp, L) {
+  const sq = sp.squad;
+  if (Array.isArray(sq) && SQUADS[sq[0]]) { const k = Math.min(8, L + (sq[1] | 0)); return k <= 0 ? 0 : rowThreat(SQUADS[sq[0]][k - 1]); }
+  if (Array.isArray(sq)) return rowThreat(sq);
+  if (Array.isArray(sp.n) && sp.n.length === 8) return lvl(sp.n, L);
+  return Number.isFinite(sp.n) ? sp.n : 1;
+}
+
+test('helping hand: one notch of ease never makes a hostile spawn hit harder or bring more (30 1.9)', () => {
+  const bad = [];
+  for (let L = 2; L <= 8; L++) {
+    const lo = lvl(LEVEL.dmg, L - 1) * lvl(MT.scrap, L - 1), hi = lvl(LEVEL.dmg, L) * lvl(MT.scrap, L);
+    if (lo > hi + 1e-9) bad.push(`LEVEL.dmg × MT.scrap: L${L - 1} ${lo.toFixed(3)} > L${L} ${hi.toFixed(3)}`);
+  }
+  for (const T of Object.values(MISSIONS)) {
+    const k = (L) => lvl(LEVEL.dmg, L) * (T.finale ? 1 : lvl(MT.scrap, L));
+    const slots = {};
+    T.stages.forEach((st, i) => { for (const f of foeSpecs([st.spawn, st.respawn, st.comps], `${i}`, [])) (slots[f.slot] = slots[f.slot] || []).push(f.sp); });
+    for (const [slot, specs] of Object.entries(slots)) {
+      for (const sp of specs) assert.ok(Number.isFinite(specMul(sp)) && specMul(sp) > 0, `${T.id}: dmgMul ${JSON.stringify(sp.dmgMul)}`);
+      const at = (L) => Math.max(0, ...specs.filter((sp) => okAt(sp, L)).map((sp) => specMul(sp) * k(L)));
+      const size = (L) => Math.max(0, ...specs.filter((sp) => okAt(sp, L)).map((sp) => specSize(sp, L)));
+      for (let L = 2; L <= 8; L++) {
+        const a = at(L - 1), b = at(L);
+        if (a > 0 && b > 0 && a > b + 1e-9) bad.push(`${T.id} ${slot.slice(0, 60)}: damage L${L - 1} ${a.toFixed(2)} > L${L} ${b.toFixed(2)}`);
+        if (b > 0 && size(L - 1) > size(L)) bad.push(`${T.id} ${slot.slice(0, 60)}: size L${L - 1} ${size(L - 1)} > L${L} ${size(L)}`);
+      }
+    }
+  }
+  assert.deepEqual(bad, []);
 });
 
 // ---------------------------------------------------------------- one-off calibration (D34)
@@ -181,13 +242,13 @@ if (process.argv.includes('--calibrate')) {
     assert.ok(MT.scrap.every((v) => v === 1), 'MT.scrap has moved off 1: the tables no longer apply');
     const off = [], near = (got, want, what) => { if (!(Math.abs(got - want) <= 0.05)) off.push(`${what}: ${got.toFixed(3)} vs ${want}`); };
     for (let L = 1; L <= 8; L++) {
-      const r = raidIndex(L);
+      const r = raidIndex(L, false, dangerIndexV1);
       near(r.mean, TABLE.raid[L - 1], `raid L${L}`);
       near(r.min, TABLE.range[L - 1][0], `raid L${L} lowest pairing`);
       near(r.max, TABLE.range[L - 1][1], `raid L${L} highest pairing`);
     }
     for (const cls of [3, 2, 1]) {
-      const f = finaleIndex(cls), [mean, men, plush, fantasy] = TABLE.finale[cls];
+      const f = finaleIndex(cls, dangerIndexV1), [mean, men, plush, fantasy] = TABLE.finale[cls];
       near(f.mean, mean, `finale class ${cls}`);
       near(f.byFleet.men, men, `finale class ${cls} vs men`);
       near(f.byFleet.plush, plush, `finale class ${cls} vs plush`);
@@ -195,7 +256,7 @@ if (process.argv.includes('--calibrate')) {
     }
     for (const cls of [3, 2]) {
       const ps = [];
-      for (const kit of KITS) for (const fleet of finaleFleets(kit)) ps.push(dangerIndex(finaleFight(cls, fleet, kit), { hull: `${kit}${cls}`, tech: {} }));
+      for (const kit of KITS) for (const fleet of finaleFleets(kit)) ps.push(dangerIndexV1(finaleFight(cls, fleet, kit), { hull: `${kit}${cls}`, tech: {} }));
       near(ps.reduce((a, b) => a + b, 0) / ps.length, TABLE.stock[cls], `finale in a stock class ${cls} hull (L${FINALE_LEVEL[cls - 1]})`);
     }
     assert.deepEqual(off, []);

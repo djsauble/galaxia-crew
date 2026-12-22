@@ -1,13 +1,17 @@
-// Saves (40 §10, 90 10.4): every v1 fixture through the migration, the constructed cases of 40 10.7 (minus the
-// mission-framework parts, which arrive in phase 3), and v2 round trips. Run: node tests/save.test.mjs [--full]
+// Saves (40 §10, 90 10.4): every v1 fixture through the migration (full tier: 60 s of autopilot and a menu walk),
+// the constructed cases of 40 10.7 including the mission parts (mid-story round trip, lost paperwork), and v2
+// round trips. Run: node tests/save.test.mjs [--full]
 import { readFileSync } from 'node:fs';
 import { test, assert, FULL } from './lib/harness.mjs';
 import { freshWorld as fresh, runSteps } from './lib/worlds.mjs';
-import { newWorld, loadGame } from '../src/sim/game.js';
+import { newWorld, loadGame, simStep, DT } from '../src/sim/game.js';
 import { serialize, deserialize, sanitize, migrateV1 } from '../src/sim/save.js';
 import { newCampaign, missionLevel, pledge, startCampaign, win } from '../src/sim/campaign.js';
-import { hubNode } from '../src/sim/dialogs.js';
-import { mkQuest } from '../src/sim/legacyquests.js';
+import { offersFor, acceptMission } from '../src/sim/missions.js';
+import { MISSIONS } from '../src/sim/missiondata.js';
+import { hubNode, walk } from '../src/sim/dialogs.js';
+import { makeAutopilot, autopilotStep } from '../src/sim/autopilot.js';
+import { applyLoadout } from '../src/sim/scenarios.js';
 import { planetById } from '../src/sim/world.js';
 import { HULLS } from '../src/sim/hulldata.js';
 import { TECH } from '../src/sim/techdata.js';
@@ -64,11 +68,39 @@ function checkShape(c, label) {
 
 // ---------------------------------------------------------------- v1 fixtures (90 10.4)
 
+// The autopilot flies (and drives every dialog, the welcome node included) for secs of sim time.
+function autopilotRun(w, secs, seed = 7) {
+  const ap = makeAutopilot({ seed });
+  for (let i = 0, idle = 0, n = Math.round(secs / DT); i < n;) {
+    const ctl = autopilotStep(w, ap, DT);
+    w.events.length = 0;
+    if (ctl) { simStep(w, ctl, DT); i++; idle = 0; } else assert.ok(++idle < 500, 'the autopilot stalled in a dialog');
+  }
+  return ap;
+}
+
+// Every node reachable from the hub at the crew's planet, to depth 3, opened without a throw; each passes the
+// basics of the 90 7.1 contract.
+function menuWalk(w, label, depth = 3) {
+  const pl = planetById(w, w.c.lastPlanet);
+  const visit = (path) => {
+    w.dialog = hubNode(w, pl);
+    if (!walk(w, path) || !w.dialog) return;
+    const d = w.dialog, keys = d.options.map((o) => o.key);
+    assert.equal(new Set(keys).size, keys.length, `${label} ${path.join('>')}: unique keys`);
+    assert.ok(d.back != null && d.options[d.back], `${label} ${path.join('>')}: a no-change exit`);
+    assert.doesNotThrow(() => JSON.parse(JSON.stringify(d.data)), `${label} ${path.join('>')}: data is plain JSON`);
+    if (path.length < depth) for (const o of d.options) if (!o.disabled) visit([...path, o.key]);
+  };
+  visit([]);
+  w.dialog = null;
+}
+
 test('the 28 v1 fixtures are all here', () => {
   assert.equal(Object.keys(FIXTURES).length, 28);
 });
 
-test(`every v1 fixture migrates, loads and flies for ${FULL ? 60 : 10} s`, () => {
+test(`every v1 fixture migrates, loads and flies for ${FULL ? '60 s of autopilot, then a menu walk' : '10 s'}`, () => {
   for (const [name, str] of Object.entries(FIXTURES)) {
     const o = JSON.parse(str);
     const w = newWorld(7);
@@ -81,9 +113,11 @@ test(`every v1 fixture migrates, loads and flies for ${FULL ? 60 : 10} s`, () =>
     assert.equal(c.stats.v1Refund, v1Refund(o), `${name}: refund`);
     assert.ok(w.player && w.player.alive, `${name} has no ship`);
     assert.equal(c.flags.migrated, 1, `${name}: migrated`);
-    runSteps(w, FULL ? 60 : 10);
+    if (FULL) autopilotRun(w, 60); else runSteps(w, 10);
     assert.equal(c.flags.migrated, 2, `${name}: the welcome node opened (D26)`);
     for (const k of ['x', 'y', 'hp']) assert.ok(Number.isFinite(w.player[k]), `${name}: ${k}`);
+    checkShape(c, `${name} after flying`);
+    if (FULL) menuWalk(w, name);
   }
 });
 
@@ -125,7 +159,7 @@ test('40 10.7 case 3: a v1 save mid-quest, for every v1 quest type', () => {
     const w = newWorld(5);
     const c = loadGame(w, JSON.stringify(v1));
     assert.equal(c.mission, null, type);
-    assert.equal(c.quest, null, type);
+    assert.ok(!('quest' in c) && !('qid' in c), `${type}: the v2 save shape has no quest (40 10.2)`);
     assert.equal(c.flags.lostPaperwork, 1, type);
     runSteps(w, 2);
   }
@@ -214,21 +248,69 @@ test('deserialize(serialize(c)) deep-equals sanitize(c) in every allegiance stat
   }
 });
 
-test('a held legacy quest survives a round trip and comes back travelling', () => {
-  const w = fresh('adventurers', 8);
-  const c = w.c;
-  for (const type of ['raid', 'recon', 'battle', 'delivery', 'bounty']) {
-    c.quest = mkQuest(w, type, planetById(w, 'hopperion'), 2);
-    c.quest.state = 'active'; c.quest.wave = 2;
-    const back = deserialize(serialize(c));
-    assert.equal(back.quest.type, type);
-    assert.equal(back.quest.state, 'travel');
-    assert.equal(back.quest.title, c.quest.title);
-    const w2 = newWorld(8);
-    startCampaign(w2, back);
-    runSteps(w2, 1);
-    assert.equal(back.quest.type, type, 'still held after loading');
-  }
+// ---------------------------------------------------------------- the mission parts (40 10.3, 10.7 case 7; 30 1.10)
+
+test('40 10.7 case 7: a mid-story round trip (Fantasy ally, chapter 2 held at its second checkpoint)', () => {
+  const w = fresh('adventurers', 11);
+  const c = w.c, griz = planetById(w, 'grizzelda');
+  c.encT = 1e9;
+  c.rep.fantasy = 55; c.doneBy.fantasy = 4; c.missionsDone = 9;
+  pledge(w, 'fantasy', griz);
+  applyLoadout(w, c, 7, 'fantasy'); // rank 7 in a Longship
+  assert.equal(c.hull, 'fantasy2');
+  c.story.chapter = 1; c.story.sideSince = 2; // what opens chapter 2 (STORY_GAP)
+  c.offers = {};
+  const offer = offersFor(w, griz).find((o) => o.story === 2 && !o.locked);
+  assert.ok(offer, 'chapter 2 is on the ally\'s board');
+  acceptMission(w, offer);
+  const m = c.mission;
+  assert.ok(m && m.story === 2, 'chapter 2 held');
+  const stages = MISSIONS[m.tpl].stages;
+  const cp = stages.findIndex((s, i) => i > 0 && s.checkpoint);
+  assert.ok(cp > 0 && cp < stages.length - 1, `${m.tpl} has a second checkpoint before its last stage`);
+  m.stage = cp + 1; m.cp = cp; // reached the second checkpoint and pressed on past it
+  // the case's numbers: one side mission since chapter 1, three templates in the log, two in the done counts
+  c.story.sideSince = 1;
+  c.missionBag.mlog = ['c_patrol', 'c_convoy', m.tpl];
+  c.missionBag.mdone = { st_fan_1: 1, c_patrol: 1 };
+  const before = JSON.parse(JSON.stringify({ story: c.story, rank: c.rank, bag: c.missionBag }));
+
+  const str = serialize(c);
+  assert.equal(JSON.parse(str).mission.stage, cp, 'saved rewound to the checkpoint');
+  assert.ok(!('rt' in JSON.parse(str).mission), 'no runtime part in the save');
+  const back = deserialize(str);
+  const w2 = newWorld(11);
+  startCampaign(w2, back);
+  assert.deepEqual(back.story, before.story, 'chapter, sideSince, enemy, rs and dockAng unchanged');
+  assert.equal(back.rank, 7);
+  assert.equal(missionLevel(back), 7);
+  assert.deepEqual(back.missionBag.mlog, before.bag.mlog);
+  assert.deepEqual(back.missionBag.mdone, before.bag.mdone);
+  assert.ok(back.mission && back.mission.rt, 'the mission is live again');
+  assert.equal(back.mission.uid, m.uid);
+  assert.equal(back.mission.tpl, m.tpl);
+  assert.equal(back.mission.stage, cp, 'at its checkpoint');
+  assert.equal(back.mission.cp, cp);
+  assert.ok(!back.flags.lostPaperwork, 'nothing was lost');
+  runSteps(w2, 2);
+  assert.ok(back.mission, 'still held after flying a little');
+  // and a second save of the revived mission is the same mission at the same checkpoint
+  const again = JSON.parse(serialize(back)).mission, first = JSON.parse(str).mission;
+  for (const k of ['uid', 'tpl', 'seed', 'stage', 'cp', 'story', 'giver', 'target', 'level', 'gold', 'vars']) assert.deepEqual(again[k], first[k], k);
+});
+
+test('a phase 1-2 save holding a v1-style quest loads with the lost-paperwork line, once', () => {
+  const o = JSON.parse(serialize(newCampaign('adventurers')));
+  o.quest = { id: 3, type: 'raid', giver: 'plush', giverPlanet: 'hopperion', target: 'pirates', level: 2, gold: 90, anchor: 'hopperion', ox: 500, oy: 0, title: 'Raid' };
+  const back = deserialize(JSON.stringify(o));
+  assert.ok(back.mission, 'kept for startCampaign to judge');
+  assert.deepEqual(sanitize(back), back, 'sanitize stays idempotent');
+  const w = newWorld(4);
+  startCampaign(w, back);
+  assert.equal(back.mission, null);
+  assert.equal(back.flags.lostPaperwork, 1);
+  assert.equal(w.events.filter((e) => e.type === 'msg' && /lost your paperwork/.test(e.text)).length, 1, 'the line, once');
+  assert.equal(deserialize(serialize(back)).mission, null, 'the next save is clean');
 });
 
 test('the hull fraction of the ship being flown is saved', () => {
@@ -262,6 +344,10 @@ test('40 10.7 case 8: damaged v2 saves load, the rank is rebuilt, a bad mission 
     if (label === 'bag 7') assert.deepEqual(back.missionBag, { mlog: [], mdone: {} }, label);
     const w = newWorld(4);
     startCampaign(w, back);
+    if (label === 'rs nowhere') {
+      const rs = PLANETS.find((p) => p.id === back.story.rs);
+      assert.ok(rs && rs.faction === back.story.enemy, 'storyInit refilled the enemy dock');
+    }
     if (label === 'bad mission') {
       assert.equal(back.mission, null);
       assert.equal(back.flags.lostPaperwork, 1);

@@ -179,7 +179,8 @@ export function useManeuver(w, s) {
   const ev = {};
   let dur = 0;
   if (id === 'blink') {
-    if (!blinkDest(w, s, s.ctl?.heading ?? s.a, n.dist, BD)) return deny(w, s, 'maneuver', 'blocked');
+    // an AI kit may jump further (the Destiny's 500 u, 10 §7: enemies.js sets s.ai.blinkDist)
+    if (!blinkDest(w, s, s.ctl?.heading ?? s.a, s.ai?.blinkDist || n.dist, BD)) return deny(w, s, 'maneuver', 'blocked');
     ev.fromX = s.x; ev.fromY = s.y;
     s.x = BD.x; s.y = BD.y;
     ev.toX = s.x; ev.toY = s.y;

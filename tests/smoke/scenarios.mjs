@@ -2,7 +2,10 @@
 // A scenario: { name, url (query string, '' = the title screen), size ('WxH'), pads (fake gamepads), steps }.
 // Steps are shot.mjs steps, plus { check: 'js expression', label } which must evaluate to true,
 // and { shot: 'file.png' } which is saved under tests/smoke/out/<phase>/.
+// Waits are page-side polls ({ until } through ui.mjs's portable(): software-rendered frames are slow, so a fixed wait
+// can miss a press or a launch); p4 and p5 are the wiring phase's runs from tests/smoke/ui.mjs.
 import { readFileSync } from 'node:fs';
+import { SCENARIOS as UI, portable, portableScenario } from './ui.mjs';
 
 const FIXTURES = JSON.parse(readFileSync(new URL('../fixtures/v1-saves.json', import.meta.url), 'utf8'));
 const V1 = FIXTURES['adventurers-s5-q6']; // a mid-campaign v1 save with upgrades to refund
@@ -14,7 +17,7 @@ const P0 = [
     url: '',
     steps: [
       { wait: 2500 },
-      { check: "window.__game && window.__game.mode === 'lobby'", label: 'title screen is up' },
+      { check: "window.__game && window.__game.mode === 'title'", label: 'title screen is up' },
       { shot: 'title.png' },
     ],
   },
@@ -52,46 +55,46 @@ const P1 = [
     // A v1 save planted under the v1 key; the reload's readSave migrates it, writes v2 and keeps the backup.
     name: 'v1-migrate',
     url: '',
-    steps: [
-      { wait: 2000 },
+    steps: portable([
+      { until: `${G} && ${G}.mode === 'title'`, label: 'the title is up' },
       { eval: `(localStorage.setItem('galaxia-crew-save-v1', ${JSON.stringify(V1)}), setTimeout(() => location.reload(), 50), true)` },
-      { wait: 3500 },
+      { wait: 1500 },
+      { until: `window.__game && ${G}.mode === 'title' && !!${G}.titleNode`, timeout: 20000, label: 'the title after the reload' },
       { check: "!!localStorage.getItem('galaxia-crew-save-v2')", label: 'v2 key written' },
       { check: "JSON.parse(localStorage.getItem('galaxia-crew-save-v2')).v === 2", label: 'v2 save has v: 2' },
       { check: "localStorage.getItem('galaxia-crew-save-v1') === null", label: 'v1 key removed' },
       { check: "!!localStorage.getItem('galaxia-crew-save-v1-backup')", label: 'v1 backup kept' },
       { check: `!!${G}.lobby.save`, label: 'CONTINUE is offered' },
-      { key: 'Space' }, // kb1 joins
-      { wait: 400 },
+      { keyTap: 'Space' }, { until: `${G}.players.length === 1`, label: 'kb1 joins' },
       { shot: 'v1-title.png' },
-      { key: 'Space' }, // CONTINUE (the first row)
-      { wait: 2500 },
-      { check: `${G}.mode === 'play' && ${G}.world.c.flags.migrated >= 1`, label: 'the migrated game starts' },
+      { keyTap: 'Space' }, // ready: the crew of one launches on CONTINUE (the first row)
+      { until: `${G}.mode === 'play' && ${G}.world.c.flags.migrated >= 1`, timeout: 20000, label: 'the migrated game starts' },
       { eval: `(() => { const w = ${G}.world; return { gold: w.c.gold, hull: w.c.hull, dialog: w.dialog && w.dialog.id, migrated: w.c.flags.migrated }; })()` },
-      { check: `${G}.world.dialog && ${G}.world.dialog.id === 'welcome'`, label: 'the welcome node opens' },
+      { until: `${G}.world.dialog && ${G}.world.dialog.id === 'welcome'`, timeout: 20000, label: 'the welcome node opens' },
       { shot: 'v1-welcome.png' },
-    ],
+    ]),
   },
   {
-    // Three fake pads press A on the title, then pad 0 launches.
+    // Three fake pads press A on the title to join, then A again to ready; everyone ready launches.
     name: 'three-pads',
     url: '',
     pads: 3,
-    steps: [
-      { wait: 2000 },
-      { pad: [0, 'a'] }, { wait: 300 },
-      { pad: [1, 'a'] }, { wait: 300 },
-      { pad: [2, 'a'] }, { wait: 400 },
-      { check: `${G}.players.length === 3`, label: 'three pads joined' },
+    steps: portable([
+      { until: `${G} && ${G}.mode === 'title' && !!${G}.titleNode`, label: 'the title is up' },
+      { padTap: [0, 'a'] }, { until: `${G}.players.length === 1`, label: 'pad 0 joins' },
+      { padTap: [1, 'a'] }, { until: `${G}.players.length === 2`, label: 'pad 1 joins' },
+      { padTap: [2, 'a'] }, { until: `${G}.players.length === 3`, label: 'three pads joined' },
       { shot: 'three-pads-title.png' },
-      { pad: [0, 'a'] }, { wait: 2500 },
-      { check: `${G}.mode === 'play' && ${G}.players.length === 3`, label: 'launched with a crew of three' },
+      { padTap: [0, 'a'] }, { padTap: [1, 'a'] }, { padTap: [2, 'a'] },
+      { until: `${G}.mode === 'play' && ${G}.players.length === 3`, timeout: 20000, label: 'launched with a crew of three' },
       { check: `${G}.players.map((p) => p.roles.join('+')).join(',') === 'helm,weapons,eng'`, label: 'one station each' },
       { check: "!!localStorage.getItem('galaxia-crew-save-v2')", label: 'the launch saved under the v2 key' },
-      { stick: [0, 'l', 0, -1] }, { padDown: [0, 'rt'] }, { wait: 1500 }, { padUp: [0, 'rt'] }, { stick: [0, 'l', 0, 0] },
-      { check: `Math.hypot(${G}.world.player.vx, ${G}.world.player.vy) > 5`, label: 'the helm flies the ship' },
+      { until: `${G}.roleCardsT <= 0`, timeout: 20000, label: 'the role cards end' },
+      { stick: [0, 'l', 0, -1] }, { padDown: [0, 'rt'] },
+      { until: `Math.hypot(${G}.world.player.vx, ${G}.world.player.vy) > 5`, timeout: 10000, label: 'the helm flies the ship' },
+      { padUp: [0, 'rt'] }, { stick: [0, 'l', 0, 0] },
       { shot: 'three-pads-play.png' },
-    ],
+    ]),
   },
 ];
 
@@ -137,17 +140,15 @@ const P2 = [
     // The same range with a keyboard captain: the warp map opens on T and refuses with a reason.
     name: 'range-warpmap',
     url: '?scenario=range&item=storm&mk=1&seed=5',
-    steps: [
-      { wait: 4000 },
+    steps: portable([
+      { until: `${G}.mode === 'play' && ${G}.world.t > 3`, timeout: 30000, label: 'the range runs' },
       { eval: `(${G}.world.player.warp = 100, true)` }, // what 33 s of charging would give
-      { wait: 1500 },
-      { check: `${G}.world.player.warp >= 100 && ${G}.world.t > 3`, label: 'warp is full' },
-      { key: 'KeyT' }, { wait: 600 },
-      { check: `${G}.warpOpen === true`, label: 'the warp map opens' },
+      { until: `${G}.world.player.warp >= 100`, label: 'warp is full' },
+      { keyTap: 'KeyT' }, { until: `${G}.warpOpen === true`, label: 'the warp map opens' },
+      { wait: 600 }, { check: `${G}.warpOpen === true`, label: 'and stays open with hostiles close (70 6.6)' },
       { shot: 'range-warpmap.png' },
-      { key: 'KeyT' }, { wait: 400 },
-      { check: `${G}.warpOpen === false && ${G}.mode === 'play'`, label: 'and closes' },
-    ],
+      { keyTap: 'KeyT' }, { until: `${G}.warpOpen === false && ${G}.mode === 'play'`, label: 'and closes' },
+    ]),
   },
   {
     // An origin the game does not know falls back instead of stopping the page before it starts.
@@ -160,4 +161,48 @@ const P2 = [
   },
 ];
 
-export const SCENARIOS = { p0: P0, p1: P1, p2: P2 };
+// Phase 3 (90 10.7): the autopilot plays the campaign through the mission framework and the planet menus, and a
+// stealth template's hint reaches SNEAK. Page-side watchers record what happens between the coarse waits.
+const WATCH_SNEAK = `(window.__smk = { verbs: {} }, setInterval(() => { const m = ${G}.world.c && ${G}.world.c.mission, h = m && m.rt && m.rt.hint; if (h && h.verb) window.__smk.verbs[h.verb] = (window.__smk.verbs[h.verb] || 0) + 1; }, 100), true)`;
+const CAMP = `(() => { const w = ${G}.world, c = w.c, e = ${G}.stats.events; return { t: Math.round(c.time), done: c.missionsDone, won: c.won, ally: c.ally, chapter: c.story && c.story.chapter, missionDone: e.missionDone || 0, dock: e.dock || 0, gold: c.gold, hull: c.hull, mission: c.mission && c.mission.tpl, dialog: w.dialog && w.dialog.id, forced: ${G}.bot && ${G}.bot.forced }; })()`;
+
+const P3 = [
+  {
+    name: 'auto3-campaign',
+    url: '?auto=3&speed=4&seed=5',
+    steps: [
+      { wait: 300000 },
+      { eval: CAMP },
+      { shot: 'auto3-campaign-5min.png' },
+      { wait: 300000 },
+      { eval: CAMP },
+      { check: `${G}.mode === 'play' && ${G}.world.c.time > 600`, label: 'the campaign ran for over 10 sim minutes' },
+      { check: `${G}.world.c.missionsDone >= 2 && (${G}.stats.events.missionDone || 0) >= 2`, label: 'at least two missions completed' },
+      { check: `(${G}.stats.events.dock || 0) >= 2 && ${G}.world.c.visitsTotal >= 2`, label: 'the autopilot reached a planet menu and left it again' },
+      { check: `${G}.bot && ${G}.bot.forced === 0`, label: 'no dialog had to be forced shut' },
+      { shot: 'auto3-campaign.png' },
+    ],
+  },
+  {
+    name: 'tpl-men-quiet',
+    url: '?scenario=tpl&tpl=men_quiet&auto=1&seed=5',
+    steps: [
+      { wait: 1500 },
+      { eval: WATCH_SNEAK },
+      { check: `!!(${G}.world.c && ${G}.world.c.mission && ${G}.world.c.mission.tpl === 'men_quiet')`, label: 'men_quiet is held' },
+      { wait: 60000 },
+      { eval: `(() => { const m = ${G}.world.c.mission; return { verbs: window.__smk.verbs, stage: m && m.stage, state: m && m.rt && m.rt.state, alarm: m && m.alarm }; })()` },
+      { check: '(window.__smk.verbs.SNEAK || 0) > 0', label: 'the hint shows SNEAK' },
+      { shot: 'tpl-men-quiet.png' },
+    ],
+  },
+];
+
+// p4 (90 10.7): the title with 1 to 3 pads at both sizes, the autopilot runs, the other HUD sizes, ship size, the
+// finale's draw calls and the galleries. p5: p4 plus the scripted walks (planet screens, swap routes, pause and warp
+// map, the warp map over hostiles, the flows) and the v1 save.
+const P4_RUN = /^(title-|auto|hud-|ship-size|finale-|gallery-)/;
+const P4 = UI.filter((sc) => P4_RUN.test(sc.name)).map(portableScenario);
+const P5 = [...P4, ...UI.filter((sc) => !P4_RUN.test(sc.name)).map(portableScenario)];
+
+export const SCENARIOS = { p0: P0, p1: P1, p2: P2, p3: P3, p4: P4, p5: P5 };

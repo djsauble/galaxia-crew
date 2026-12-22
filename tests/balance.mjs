@@ -2,16 +2,19 @@
 // core (once per hull class) around a crew with the 20 8.2 loadout, flown by the bot crew until one side is gone or
 // 300 s pass. Prints first-try win, lowest hull, time, heavy / gadget / maneuver uses per minute and the main
 // source of hull damage, and flags a fitted button never pressed or one source over half the damage (90 10.6).
-// Also exports dangerIndex, the design check of 20 8.4, for tests/ladder.test.mjs.
+// Also exports dangerIndex, the design check of 20 8.4 that tests/ladder.test.mjs asserts, dangerIndexV1 (its
+// one-off calibration, D34) and dangerModel (a printed diagnostic). Fights run in a pool of worker threads.
 // Usage: node tests/balance.mjs [--seeds N] [--skills kid,ok,ace] [--kits men,plush,fantasy,pirates]
 //                               [--levels 1,2,...] [--no-raid] [--no-finale] [--index]
+import { isMainThread, parentPort, workerData, Worker } from 'node:worker_threads';
+import { availableParallelism } from 'node:os';
 import { newWorld, simStep, DT } from '../src/sim/game.js';
 import { buildScenario, LOADOUT } from '../src/sim/scenarios.js';
 import { makeBot, botControls } from '../src/sim/bots.js';
 import { buildSquad } from '../src/sim/enemies.js';
 import { ARCH, FLEET, LEVEL, fleetTech } from '../src/sim/fleetdata.js';
 import { HULLS } from '../src/sim/hulldata.js';
-import { techMk } from '../src/sim/techdata.js';
+import { TECH, techMk } from '../src/sim/techdata.js';
 import { MT } from '../src/sim/missiondata.js';
 import { TUNE, FACTION_IDS, WAR_FACTIONS } from '../src/sim/data.js';
 import { lvl, clamp } from '../src/sim/util.js';
@@ -50,14 +53,33 @@ export function runFight({ kind = 'raid', level = 1, cls = 3, kit = 'men', fleet
 }
 
 // Every seed of one row (level or finale class × kit × skill), the fleet turning over with the seed.
-export function sweepRow({ kind, level, cls, kit, skill, seeds }) {
+export function rowFights({ kind, level, cls, kit, skill, seeds }) {
   const fleets = kind === 'finale' ? finaleFleets(kit) : raidFleets(kit);
-  const rows = [];
-  for (let i = 0; i < seeds; i++) {
-    const seed = 1000 + i * 7 + (kind === 'finale' ? 20 + cls : level);
-    rows.push(runFight({ kind, level, cls, kit, fleet: fleets[i % fleets.length], skill, seed }));
-  }
-  return rows;
+  const out = [];
+  for (let i = 0; i < seeds; i++) out.push({ kind, level, cls, kit, fleet: fleets[i % fleets.length], skill, seed: 1000 + i * 7 + (kind === 'finale' ? 20 + cls : level) });
+  return out;
+}
+export const sweepRow = (row) => rowFights(row).map((f) => runFight(f));
+
+// Fights in a pool of worker threads (each fight is deterministic on its own); results in task order.
+async function runPool(tasks) {
+  const n = Math.max(1, Math.min(tasks.length, (availableParallelism ? availableParallelism() : 4) - 1, 8));
+  const results = new Array(tasks.length);
+  const one = (f) => { const r = runFight(f); return { win: r.win, dead: r.dead, t: r.t, minHp: r.minHp, uses: r.uses, tally: r.tally, tech: r.tech }; };
+  if (n <= 1 || process.env.BALANCE_SERIAL) { tasks.forEach((f, i) => { results[i] = one(f); }); return results; }
+  let next = 0;
+  await Promise.all(Array.from({ length: n }, () => new Promise((resolve, reject) => {
+    const wk = new Worker(new URL(import.meta.url), { workerData: { fightWorker: true } });
+    let cur = -1;
+    const feed = () => { if (next >= tasks.length) { wk.terminate(); resolve(); return; } cur = next++; wk.postMessage(tasks[cur]); };
+    wk.on('message', (r) => { results[cur] = r; feed(); });
+    wk.on('error', reject);
+    feed();
+  })));
+  return results;
+}
+if (!isMainThread && workerData && workerData.fightWorker) {
+  parentPort.on('message', (f) => { const r = runFight(f); parentPort.postMessage({ win: r.win, dead: r.dead, t: r.t, minHp: r.minHp, uses: r.uses, tally: r.tally, tech: r.tech }); });
 }
 
 function summary(rows) {
@@ -89,6 +111,12 @@ function summary(rows) {
 export const AIGUN = Object.freeze({ plasma: 24, disint: 26, bubble: 12.5, storm: 11, scrap: 26 });
 export const CREWGUN = Object.freeze({ plasma: 24, disint: 26, bubble: 25, storm: 22, scrap: 39 });
 const HEAVY = 4.25, HEAVY_CD = { frigate: 1.6, flagship: 1.25 };
+// The two blind spots of the crew's gun the balance pass corrects (90 9.6), and nothing else: a gun that cannot
+// reach the fleet's fighting distance only bites (reach / distance)² of the time (the Men kite at 520 and the
+// Scrap Cannon reaches 380), and the ray heats up as it holds on (× 1.3, 10 4.2). ai.js RANGE; crew Mk I reach.
+const STYLE_R = Object.freeze({ kite: 520, mob: 320, hitrun: 300, strafe: 380, screen: 380 });
+const REACH = Object.freeze({ plasma: 950, disint: 620, bubble: 700, storm: 520, scrap: 380 });
+const HEAT = 1.3;
 
 // One enemy (or allied) ship as spawnShip builds it (20 3.1): { type, faction, level, captain, hpMul, shieldMul, dmgMul }.
 export function shipOdds(f) {
@@ -100,30 +128,83 @@ export function shipOdds(f) {
   const dmgMul = A.dmgMul * F.dmg * dm * (f.dmgMul || 1);
   const tech = fleetTech(f.type, f.faction, L, !!f.captain);
   const duty = A.ai ? A.ai.burst[0] / (A.ai.burst[0] + A.ai.burst[1]) : 0;
-  const gun = tech.gun && A.gun !== 'none' ? AIGUN[tech.gun.id] * A.K * TUNE.aiDmgMul * dmgMul * duty : 0;
+  const gid = tech.gun && A.gun !== 'none' ? tech.gun.id : null;
+  const gun = gid ? AIGUN[gid] * A.K * TUNE.aiDmgMul * dmgMul * duty : 0;
   const heavy = tech.heavy ? (HEAVY * A.K * TUNE.aiHeavyMul * (A.heavyMul || 1) * dmgMul) / (HEAVY_CD[f.type] || 1.6) : 0;
-  return { E: shCapBase + maxHp / (1 - armor), gun, heavy };
+  const style = A.ai ? (A.ai.style === 'faction' ? F.style : A.ai.style) : null;
+  return { E: shCapBase + maxHp / (1 - armor), gun, heavy, gid, maxHp, sh: shCapBase, armor, err: A.ai ? A.ai.err * F.err : 0, style };
 }
 
-// fight = { foes: [ship], allies: [ship] }, loadout = { hull, tech } (a LOADOUT row).
-export function dangerIndex(fight, loadout) {
-  let D = 0, E = 0, big = 0;
-  for (const f of fight.foes) { const o = shipOdds(f); D += o.gun; E += o.E; big = Math.max(big, o.heavy); }
+function p84(fight, loadout, fixed) {
+  let D = 0, E = 0, big = 0, far = 0;
+  for (const f of fight.foes) { const o = shipOdds(f); D += o.gun; E += o.E; big = Math.max(big, o.heavy); far = Math.max(far, STYLE_R[o.style] || 0); }
   D += big;
   const h = HULLS[loadout.hull], t = loadout.tech;
   const def = t.defense ? techMk(t.defense.id, t.defense.mk || 1) : null;
   const hit = Math.min(1, (0.9 * h.radius) / 58.8) / (def && def.id === 'smoke' ? def.aimErrMul : 1);
-  const gun = t.gun ? CREWGUN[t.gun.id] : 0;
-  let Dc = Math.max(h.fan ? 36 : 24, gun) * h.K * h.gunMul + (t.heavy ? HEAVY * h.K : 0);
+  const gid = t.gun ? t.gun.id : 'plasma';
+  let gun = Math.max(h.fan ? 36 : 24, t.gun ? CREWGUN[gid] * (fixed && gid === 'disint' ? HEAT : 1) : 0);
+  if (fixed && REACH[gid] < far) gun *= (REACH[gid] / far) ** 2;
+  let Dc = gun * h.K * h.gunMul + (t.heavy ? HEAVY * h.K : 0);
   const aegis = def && def.id === 'aegis' ? def.shieldMul : 1, plate = def && def.id === 'plate' ? def : null;
   let Ec = h.shield * aegis + (h.hp * (plate ? plate.hullMul : 1)) / (1 - h.armor - (plate ? plate.armor : 0));
   for (const f of fight.allies || []) { const o = shipOdds(f); Dc += 0.3 * o.gun; Ec += 0.3 * o.E; }
   return (D * E * hit) / (Dc * Ec);
 }
+// fight = { foes: [ship], allies: [ship] }, loadout = { hull, tech } (a LOADOUT row). dangerIndex is what rules 1
+// to 3 check; dangerIndexV1 is the formula exactly as 20 8.4 wrote it, for its one-off calibration (D34).
+export const dangerIndex = (fight, loadout) => p84(fight, loadout, true);
+export const dangerIndexV1 = (fight, loadout) => p84(fight, loadout, false);
 
-// The raid: std(L) with the fleet's substitutions plus two freighters, all at level L (MT.scrap not applied).
-export function raidFight(L, fleet) {
-  const foes = [...buildSquad('std', L, fleet), 'freighter', 'freighter'].map((type) => ({ type, faction: fleet, level: L }));
+// A diagnostic only (printed, never asserted): the same ratio with each side measured more the way v2 plays it
+// (shields first then hull at each gun's vsShield / vsHull and armor, the crew's shield regen off the enemy's
+// shield damage, half each enemy's regen off the crew's, each enemy gun's chance to land from its aim error).
+// It reads about 1 where the fight sweep's ok bot ends a fight near 0.3 hull; the rules stay on 20 8.4's P.
+const AIM = Object.freeze({ plasma: 1, disint: 0.8, bubble: 1, storm: 1, scrap: 1 }); // ai.js GUN errMul
+const BIG = Object.freeze({ bubble: 20 }); // a bubble's radius widens the target
+const vs = (id) => TECH[id] || TECH.plasma;
+export function dangerModel(fight, loadout) {
+  const h = HULLS[loadout.hull], t = loadout.tech;
+  const def = t.defense ? techMk(t.defense.id, t.defense.mk || 1) : null;
+  const smoke = def && def.id === 'smoke' ? def.aimErrMul : 1;
+  const aegis = def && def.id === 'aegis' ? def.shieldMul : 1, plate = def && def.id === 'plate' ? def : null;
+  const sp = h.pips >= 7 ? 3 : 2; // the bot's fight preset (20 9.2)
+  const crewSh = h.shield * aegis * (0.6 + 0.2 * sp), crewRegen = h.shield * aegis * (0.035 + 0.065 * sp);
+  const crewHull = h.hp * (plate ? plate.hullMul : 1), crewArmor = Math.min(0.6, h.armor + (plate ? plate.armor : 0));
+  const foes = fight.foes.map(shipOdds);
+  let Dsh = 0, Dh = 0, big = 0, far = 0;
+  for (const o of foes) {
+    if (o.gid) {
+      const G = vs(o.gid);
+      const hit = o.gid === 'storm' ? 1 : Math.min(1, (0.9 * (h.radius + (BIG[o.gid] || 0))) / 420 / Math.max(0.01, o.err * AIM[o.gid] * smoke));
+      Dsh += o.gun * hit * G.vsShield; Dh += o.gun * hit * G.vsHull * (1 - crewArmor * (1 - G.pierce));
+    }
+    big = Math.max(big, o.heavy);
+    far = Math.max(far, STYLE_R[o.style] || 0);
+  }
+  Dsh += big; Dh += big;
+  const gid = (t.gun && t.gun.id) || 'plasma', C = vs(gid);
+  let dc = (gid === 'plasma' ? (h.fan ? 36 : 24) : Math.max(h.fan ? 36 : 24, CREWGUN[gid])) * h.K * h.gunMul;
+  if (gid === 'disint') dc *= HEAT;
+  if (REACH[gid] < far) dc *= (REACH[gid] / far) ** 2;
+  const dHeavy = t.heavy ? HEAVY * h.K : 0;
+  let aD = 0, aE = 0;
+  for (const f of fight.allies || []) { const o = shipOdds(f); aD += 0.3 * o.gun; aE += 0.3 * o.E; }
+  let Tkill = 0;
+  for (const o of foes) {
+    const onSh = dc * C.vsShield + dHeavy + aD, onHull = dc * C.vsHull * (1 - o.armor * (1 - C.pierce)) + dHeavy + aD;
+    Tkill += o.sh / Math.max(0.2 * onSh, onSh - 0.5 * (3 + 0.02 * o.sh)) + o.maxHp / onHull;
+  }
+  const onSh = Dsh - crewRegen;
+  const Tdie = crewSh / Math.max(0.05 * Dsh, onSh) + crewHull / Math.max(1e-3, Dh) + aE / Math.max(1e-3, 0.5 * (Dsh + Dh));
+  return (0.5 * Tkill) / Tdie;
+}
+
+// The raid: std(L) with the fleet's substitutions plus two freighters, all at level L; flown: with MT.scrap on
+// their damage, as missions spawn them.
+export function raidFight(L, fleet, flown = false) {
+  const scrap = flown ? MT.scrap[L - 1] : 1;
+  const foes = [...buildSquad('std', L, fleet), 'freighter', 'freighter'].map((type) => ({ type, faction: fleet, level: L, dmgMul: scrap }));
   return { foes, allies: [] };
 }
 
@@ -136,17 +217,17 @@ export function finaleFight(cls, fleet, kit) {
   return { foes, allies };
 }
 
-// Means over the four kits and the fleets each can meet (20 8.4).
-export function raidIndex(L) {
+// Means over the four kits and the fleets each can meet (20 8.4). index: dangerIndex or dangerIndexV1.
+export function raidIndex(L, flown = false, index = dangerIndex) {
   const ps = [];
-  for (const kit of KITS) for (const fleet of raidFleets(kit)) ps.push(dangerIndex(raidFight(L, fleet), LOADOUT[L][kit]));
+  for (const kit of KITS) for (const fleet of raidFleets(kit)) ps.push(index(raidFight(L, fleet, flown), LOADOUT[L][kit]));
   return { mean: ps.reduce((a, b) => a + b, 0) / ps.length, min: Math.min(...ps), max: Math.max(...ps) };
 }
-export function finaleIndex(cls) {
+export function finaleIndex(cls, index = dangerIndex) {
   const all = [], by = { men: [], plush: [], fantasy: [] };
   for (const kit of KITS) {
     for (const fleet of finaleFleets(kit)) {
-      const p = dangerIndex(finaleFight(cls, fleet, kit), LOADOUT[FINALE_LEVEL[cls - 1]][kit]);
+      const p = index(finaleFight(cls, fleet, kit), LOADOUT[FINALE_LEVEL[cls - 1]][kit]);
       all.push(p); by[fleet].push(p);
     }
   }
@@ -162,18 +243,18 @@ function arg(name, def) {
 }
 
 function printIndex() {
-  console.log('danger index (20 8.4), MT.scrap applied to the raid:');
+  console.log('danger index (20 8.4 with the reach and heat corrections; [the formula as written]; {diagnostic model}):');
   for (let L = 1; L <= 8; L++) {
-    const r = raidIndex(L);
-    console.log(`  raid L${L}  P ${r.mean.toFixed(2)}  (${r.min.toFixed(2)}–${r.max.toFixed(2)})  as flown ${(r.mean * MT.scrap[L - 1]).toFixed(2)}`);
+    const r = raidIndex(L), f = raidIndex(L, true), v = raidIndex(L, false, dangerIndexV1), d = raidIndex(L, true, dangerModel);
+    console.log(`  raid L${L}  P ${r.mean.toFixed(2)}  (${r.min.toFixed(2)}–${r.max.toFixed(2)})  as flown (MT.scrap ${MT.scrap[L - 1]}) ${f.mean.toFixed(2)}  [${v.mean.toFixed(2)}]  {${d.mean.toFixed(2)}}`);
   }
   for (const cls of [3, 2, 1]) {
-    const f = finaleIndex(cls), b = f.byFleet;
-    console.log(`  finale class ${cls} (L${FINALE_LEVEL[cls - 1]})  P ${f.mean.toFixed(2)}  men ${b.men.toFixed(2)} plush ${b.plush.toFixed(2)} fantasy ${b.fantasy.toFixed(2)}`);
+    const f = finaleIndex(cls), b = f.byFleet, v = finaleIndex(cls, dangerIndexV1), d = finaleIndex(cls, dangerModel);
+    console.log(`  finale class ${cls} (L${FINALE_LEVEL[cls - 1]})  P ${f.mean.toFixed(2)}  men ${b.men.toFixed(2)} plush ${b.plush.toFixed(2)} fantasy ${b.fantasy.toFixed(2)}  [${v.mean.toFixed(2)}]  {${d.mean.toFixed(2)}}`);
   }
 }
 
-if (isMain(import.meta.url)) {
+if (isMainThread && isMain(import.meta.url)) {
   const seeds = Number(arg('--seeds', 12));
   const skills = arg('--skills', SKILL_IDS.join(',')).split(',');
   const kits = arg('--kits', KITS.join(',')).split(',');
@@ -186,16 +267,27 @@ if (isMain(import.meta.url)) {
     const rowsOf = [];
     if (!process.argv.includes('--no-raid')) for (const level of levels) rowsOf.push({ kind: 'raid', level, name: `raid L${level}` });
     if (!process.argv.includes('--no-finale')) for (const cls of [1, 2, 3]) rowsOf.push({ kind: 'finale', cls, level: FINALE_LEVEL[cls - 1], name: `finale c${cls}` });
-    let fights = 0;
-    for (const row of rowsOf) {
-      for (const kit of kits) {
-        for (const skill of skills) {
-          const s = summary(sweepRow({ ...row, kit, skill, seeds }));
-          fights += seeds;
-          const pm = s.perMin;
-          console.log(`${row.name.padEnd(11)} ${kit.padEnd(8)} ${skill.padEnd(5)} ${String(Math.round(s.win * 100)).padStart(4)}%  ${s.minHp.toFixed(2)}  ${String(Math.round(s.t)).padStart(4)}s  ${pm.heavy.toFixed(1).padStart(6)}  ${pm.gadget.toFixed(1).padStart(7)}  ${pm.maneuver.toFixed(1).padStart(9)}   ${s.top.padEnd(27)} ${s.flags.join(', ')}`);
-        }
-      }
+    const rows = [];
+    for (const row of rowsOf) for (const kit of kits) for (const skill of skills) rows.push({ ...row, kit, skill, seeds });
+    const tasks = rows.flatMap((r) => rowFights(r));
+    const res = await runPool(tasks);
+    const fights = res.length;
+    rows.forEach((row, i) => {
+      const s = summary(res.slice(i * seeds, (i + 1) * seeds));
+      const pm = s.perMin;
+      console.log(`${row.name.padEnd(11)} ${row.kit.padEnd(8)} ${row.skill.padEnd(5)} ${String(Math.round(s.win * 100)).padStart(4)}%  ${s.minHp.toFixed(2)}  ${String(Math.round(s.t)).padStart(4)}s  ${pm.heavy.toFixed(1).padStart(6)}  ${pm.gadget.toFixed(1).padStart(7)}  ${pm.maneuver.toFixed(1).padStart(9)}   ${s.top.padEnd(27)} ${s.flags.join(', ')}`);
+    });
+    // 20 8.2: each level's mean over the kits, and its worst kit
+    console.log('\nper fight and skill, mean over the kits (worst kit):');
+    const by = new Map();
+    rows.forEach((row, i) => {
+      const s = summary(res.slice(i * seeds, (i + 1) * seeds)), key = `${row.name} ${row.skill}`;
+      if (!by.has(key)) by.set(key, []);
+      by.get(key).push({ kit: row.kit, win: s.win, hull: s.minHp });
+    });
+    for (const [key, ks] of by) {
+      const m = (k) => ks.reduce((a, x) => a + x[k], 0) / ks.length, lo = (k) => ks.reduce((a, x) => (x[k] < a[k] ? x : a));
+      console.log(`  ${key.padEnd(18)} win ${String(Math.round(m('win') * 100)).padStart(3)}% (${lo('win').kit} ${Math.round(lo('win').win * 100)}%)  hull ${m('hull').toFixed(2)} (${lo('hull').kit} ${lo('hull').hull.toFixed(2)})`);
     }
     console.log(`\nbalance: ${fights} fights in ${Math.round((Date.now() - t0) / 1000)} s`);
   }
