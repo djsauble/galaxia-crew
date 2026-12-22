@@ -14,14 +14,14 @@
 <canvas id="bg"></canvas>
 <canvas id="hud"></canvas>
 <script type="module">
-// Preview of the HUD frame (src/render/hudframe.js) and the world overlays (src/render/overlays.js) with fake world
+// Preview of the HUD frame (src/render/hud.js) and the world overlays (src/render/overlays.js) with fake world
 // state, a fake 2D backdrop and the real one-camera projection (70 3.0: fov 46, pose (fx, h, fy + 0.62 h), the 49u
 // view offset). Parameters:
 //   scene=fight|escort|stealth|calm|done|stage|dead   players=1|2|3   ppu=0.5..1.6   hints=0   freeze=<seconds> (fixed clock)
 //   fx=1 (route screenfx.js through the HUD)   selftest=1 (random states through a second Hud, see window.__selftest)
 // window.__hud is the Hud; window.__check() reports reserved-rectangle overlaps (70 11.4) and other sanity checks.
 import * as THREE from '../vendor/three.module.min.js';
-import { Hud } from '../src/render/hudframe.js';
+import { Hud } from '../src/render/hud.js';
 import { PLANETS, FACTIONS } from '../src/sim/data.js';
 import { partsOf } from '../src/sim/hulldata.js';
 

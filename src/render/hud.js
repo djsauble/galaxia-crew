@@ -1,1013 +1,1222 @@
-// 2D overlay: per-station HUDs, radar, markers, messages, drawn on a canvas above the WebGL view (the v1 layout,
-// reading the v2 ship: fore/aft shields, armor, the main gun and heavy boxes, maneuver and gadget readouts, the
-// five engineering rows and the station strip, statuses). Keeps v1's primitive facade for menus.js.
-import { FACTIONS, POWER, SUN, WORLD_R, STATION_IDS } from '../sim/data.js';
-import { radarRange, gunsRegen, gunsDmgMul, thrustMul, topSpeed, shieldRegenRate, warpRate, pathSeconds } from '../sim/ships.js';
-import { radarPips, isThreat } from '../sim/core.js';
-import { predictPath } from '../sim/world.js';
-import { gunReach } from '../sim/weapons.js';
-import { engRows, SUB_LABEL, powerDonor } from '../sim/crew.js';
-import { tierOf, rationCap, cellCap, canHail, warpBlocked } from '../sim/campaign.js';
-import { TECH, ordnanceCap, FOCUS_SHARE } from '../sim/techdata.js';
+// The in-flight HUD (70 §3, §8; 90 8.5): one HUD canvas over the one shared WebGL view, for 1, 2 and 3 players.
+//
+// export class Hud, RESERVED (the names of the 70 3.3 reserved rectangles), and FONT, ROLE_COLOR, ROLE_NAME (hudkit.js's)
+//   new Hud(canvas)      one per HUD canvas. Owns this.kit (HudKit, also handed to the screens as frame.kit),
+//                        this.overlays (overlays.js) and this.dockView (dock.js).
+//   resize(W, H, dpr)    CSS size. Computes k, Wu, Hu, D (dock top), Hf (free view height) and the 70 3.3 rects:
+//                        this.R (u), this.rects (CSS px, the reserved rectangles of the 11.4 overlap check),
+//                        this.dock = { helm, weapons, eng } (CSS px, for screenfx.draw) and this.viewPx.
+//   event(ev[, w])       the HUD's event intake (90 §6). Every event also goes to the overlays and the dock.
+//   draw(fr)             once per rendered frame, after the world (70 3.1): clear; world overlays (clipped to the free
+//                        view); screenfx.draw(ctx, dock); shared blocks (status block, radar, under-bar slot, stack lane,
+//                        alert lane, prompt lane); the dock (panels, tabs, rail); role lanes and coach cards; the top bar.
+//                        Ages every HUD timer by fr.dt and leaves the context in CSS px (transform = dpr), so screens
+//                        drawn afterwards keep v1's coordinates. Each block is drawn on its own: one that throws (a
+//                        half-built hint while the mission sim lands) is skipped and noted in hud.errors, the rest draw.
+//   reset()              forget messages, banners, floats and callouts (new game, load, quit to title)
+//   say(text, tone, role, verb)   a crew message (3.11), as the sim's msg event
+//   floatText(x, y, str, color)   a float text at a world point (FxLayer's onCallout)
+//   hit(px, py)          'swap' | 'pause' | null: the rail item under a CSS-px point (mouse clicks on the dock rail)
+//   overlaps(out = [])   the reserved rectangles of 70 3.3 that intersect ('a/b' names; empty = 11.4 passes)
+//   errors               the last few draw errors ('block: message'), for smoke checks
+//   v1 facade (kept until every screen draws with the kit; CSS px positions, sizes in u): ctx, k, W, H, begin(), text,
+//                        outlined, panel, bar, wrap, fit, msgs, update(dt) (a no-op: draw ages everything).
+//
+// fr (built by main.js each frame; read-only; every field is optional and the HUD fills the gaps itself):
+//   w            the world: w.player, w.ships, w.planets, w.sun, w.asteroids, w.lock, w.c, w.nearPlanet,
+//                w.hostilesNear, w.kegs, w.rockets, w.byId, w.t
+//   dt, time     render seconds (dt 0 freezes every HUD timer)
+//   project      (x, y, h, out) => out { x, y, ok }, CSS px (scene.project); or scene (its project is used)
+//   hint         missionHint(w) or null (missing: the HUD asks missionHint itself)
+//   view         allegianceView(w.c) or null (missing: the HUD keeps its own copy, refreshed on rep / pledge events)
+//   predictPath  (w, s, secs, steps, out) => { n, hit } (world.js); canHail (bool); warpBlocked (fn or string)
+//   caps         { rations, cells, ordnance } for the hull being flown (default: rationCap, cellCap, ordnanceCap)
+//   crew         the seat model (seats.js) and devs [device type per seat]: owner tags on the dock, key chips per
+//                owner device (bindings.js). Or owner { helm, weapons, eng } -> seat, or players (G.players:
+//                [{ device, seat, roles }]) from which both are derived. Default: one pad captain.
+//   chips(token) -> [chip labels] for the device of the seat holding that verb's station, or null (bindings.js
+//                chipLookup). Missing: built here from crew + devs and rebuilt when either changes; null: no chips.
+//   players      seated players: G.players or a count 1 to 3 (message routing, the nudge, ADD A PLAYER)
+//   opts         { hints, reminders } (pause menu)      screenfx   { draw(ctx, dock, view) } (screenfx.js)
+//   hold         crewControls().hold { cell, safeFire, safeHeavy }      toast   null | { text, chip } (rail)
+//   radarPips, powerDonor, topSpeed, maneuverRate, gadgetRate   the sim's readers (default: the sim's own)
+// Edge arrows step aside for the lanes that were busy at the end of the previous frame (one-frame lag, by design).
+// No allocation in the steady state: message layouts are built once per message, strings for numbers are cached.
+import { HudKit, FONT, COL, ROLE_COLOR, ROLE_NAME, ROLE_ICON, TONE_COLOR, TIER_COLOR, TIMER_COLOR, STATUS_COLOR, FACTION_COLOR, hullColor } from './hudkit.js';
+import { Overlays } from './overlays.js';
+import { Dock } from './dock.js';
+import { FACTIONS, FACTION_IDS } from '../sim/data.js';
+import { FOCUS_SHARE, TECH, ordnanceCap } from '../sim/techdata.js';
 import { HULLS } from '../sim/hulldata.js';
-import { localToWorld } from '../sim/util.js';
-import { hintsFor, keyFor, fillVerbs, verbRole } from '../input.js';
+import { radarPips, radarRange, isThreat, topSpeed, maneuverRate, gadgetRate } from '../sim/core.js';
+import { predictPath } from '../sim/world.js';
+import { powerDonor } from '../sim/crew.js';
+import { allegianceView, canHail, warpBlocked, rationCap, cellCap } from '../sim/campaign.js';
+import { missionHint } from '../sim/missions.js';
+import { chipLookup, devType } from '../bindings.js';
 
-export const FONT = '"Arial Rounded MT Bold","Nunito","Varela Round",ui-rounded,"Trebuchet MS",system-ui,sans-serif';
-export const ROLE_COLOR = { helm: '#5ad1ff', weapons: '#ff7a66', eng: '#ffd34d' };
-export const ROLE_NAME = { helm: 'HELM', weapons: 'WEAPONS', eng: 'ENGINEERING' };
-const TONE = { info: '#cfe3ff', warn: '#ff9a7a', good: '#8dffa8', quest: '#ffe27a' };
-const TEAM_COL = { E: '#ff5a4a', P: '#7dff8a', N: '#aab3c5' };
-const SHIELD = '#5ac8ff';
-const STATUS_COL = { burn: '#ff8a3d', bubbled: '#9fe8ff', stun: '#fff27a', jammed: '#c7a6ff' };
-const TEXT_KIND = { gold: '#ffd34d', status: '#fff27a', verb: '#ffffff', perk: '#ffb3ec', callout: '#ffffff' };
-const ST_SHORT = { helm: 'HELM', engine: 'ENG', reactor: 'REAC', guns: 'GUN', heavy: 'HVY' };
-const ST_NAME = { helm: 'HELM', engine: 'ENGINE', reactor: 'REACTOR', guns: 'MAIN GUN', heavy: 'HEAVY' };
-const MANEUVER_SHOUT = { blink: 'BLINK!', boing: 'BOING!', ramspeed: 'RAMMING SPEED!', afterburn: 'AFTERBURN!' };
-const GADGET_SHOUT = { overcharge: 'OVERCHARGE!', patchup: 'PATCH-UP!', brace: 'BRACE!', smokescreen: 'SMOKESCREEN!' };
-const PICK_LABEL = { auto: 'AUTO', hull: 'HULL', helm: 'HELM', engine: 'ENGINE', reactor: 'REACTOR', guns: 'MAIN GUN', heavy: 'HEAVY' };
-const ROW_LABEL = { guns: 'GUNS', engines: 'ENGINES', shields: 'SHIELDS', radar: 'RADAR', repair: 'REPAIR', cell: 'CELL' };
-const FOCI = ['aft', 'even', 'fore'];
-const O1 = { x: 0, y: 0, ok: false }, O2 = { x: 0, y: 0, ok: false }, LW = { x: 0, y: 0 };
+export { FONT, ROLE_COLOR, ROLE_NAME };
 
-const finite = (v, d = 0) => (Number.isFinite(v) ? v : d);
-const techOf = (s, line) => (s.tech && s.tech[line]) || null;
-const techName = (id) => (TECH[id] && (TECH[id].short || TECH[id].name)) || String(id || '').toUpperCase();
-const stId = (st) => st.id;
-const stationById = (s, id) => (s.stations || []).find((q) => q.id === id || q.kind === id);
-function statusList(s, out) {
-  out.length = 0;
-  if (s.burnT > 0) out.push(['burn', 'BURNING', s.burnT]);
-  if (s.bubN > 0.05) out.push(['bubbled', (s.bubStage ?? Math.floor(Math.min(3, s.bubN))) >= 3 ? 'TRAPPED' : 'BUBBLED', s.bubT || 0]);
-  if ((s.stunT ?? s.stun ?? 0) > 0) out.push(['stun', 'STUNNED', s.stunT ?? s.stun]);
-  if (s.jamT > 0) out.push(['jammed', 'JAMMED', s.jamT]);
-  return out;
-}
-// The largest an arc can be (the focused share of total capacity), so bar length is real strength (70 3.4).
-function arcScale(s) {
-  const cap = s.shCap ?? s.maxShield ?? 0;
-  return Math.max(1, s.oneArc ? cap : cap * 0.8);
-}
-function arcs(s) {
-  if (s.shFore == null) { const f = s.maxShield ? s.shield : 0; return { fore: f / 2, aft: f / 2, capF: (s.maxShield || 0) / 2, capA: (s.maxShield || 0) / 2 }; }
-  return { fore: s.shFore, aft: s.oneArc ? 0 : s.shAft || 0, capF: s.capFore ?? 0, capA: s.oneArc ? 0 : s.capAft ?? 0 };
-}
-// The objective point: the mission hint (v2) or the legacy quest (phases 1 and 2).
-export function objectivePoint(w, hint) {
-  if (hint && hint.point) return hint.point;
-  const q = w.c && w.c.quest;
-  if (!q) return null;
-  const planet = (id) => w.planets.find((p) => p.id === id);
-  if (q.type === 'delivery') return planet(q.dest) || null;
-  const a = planet(q.anchor);
-  if (!a) return null;
-  if (q.type === 'recon' && q.beacons) {
-    const b = q.beacons.find((k) => !k.done);
-    return b ? { x: a.x + b.ox, y: a.y + b.oy } : { x: a.x, y: a.y };
-  }
-  return { x: a.x + (q.ox || 0), y: a.y + (q.oy || 0) };
-}
+const TAU = Math.PI * 2;
+const NODASH = [], DASH45 = [4, 5];
+const FILL = { fill: true }, HOLLOW = { hollow: true }, LW26 = { lw: 2.6 };
+const clamp = (v, a, b) => (v < a ? a : v > b ? b : v);
+const fin = (v, d = 0) => (typeof v === 'number' && Number.isFinite(v) ? v : d);
+const TONE_ICON = { info: 'info', warn: 'warn', good: 'tick', quest: 'diamond' };
+const LANE_OF = { helm: 'helm', weapons: 'weapons', eng: 'eng' };
+const TOKEN = /\{(hail|thrust|brake|maneuver|warp|fire|heavy|sub|power|repair|focusFore|focusAft|gadget|cell|crew)\}/g;
+const USES_ORD = { singularity: 1, swarm: 1, kegs: 1 };   // fallback while TECH lacks usesOrdnance
+const STATUS_WORD = { burn: 'BURNING', bubbled: 'BUBBLED', stun: 'STUNNED', jammed: 'JAMMED' };
+const SHIELD_DOWN = { fore: 'FORE SHIELD DOWN!', aft: 'AFT SHIELD DOWN!' };
+const BOOST_ICON = { stuffing: 'pillow', wingman: 'sword', overclock: 'ringBolt', fed: 'cookieStar', glitter: 'sparkle', insured: 'umbrella' };
+const VIEW_EVENTS = { rep: 1, repTier: 1, pledge: 1, homePort: 1, trophy: 1, dock: 1, lastStand: 1, missionDone: 1, respawn: 1, warp: 1 };
+// Top-down silhouettes for the status block's mini ship (100 grid, nose +x, y down = starboard).
+const SIL = {
+  tri: [48, 0, 12, -9, -2, -40, -20, -42, -16, -12, -40, -10, -40, 10, -16, 12, -20, 42, -2, 40, 12, 9],
+  rust: [42, -6, 40, 9, 18, 15, -10, 24, -36, 20, -44, 5, -38, -15, -12, -24, 16, -15],
+  men: [52, 0, -6, -12, -30, -44, -40, -40, -28, -10, -44, -6, -44, 6, -28, 10, -40, 40, -30, 44, -6, 12],
+  plush: [42, 0, 36, -20, 18, -33, -6, -37, -28, -30, -42, -14, -42, 14, -28, 30, -6, 37, 18, 33, 36, 20],
+  fantasy: [52, 0, 38, -10, -26, -17, -46, -12, -40, 0, -46, 12, -26, 17, 38, 10],
+  pirates: [46, 0, 28, -14, -4, -18, -20, -32, -42, -27, -36, -8, -46, 0, -36, 8, -42, 27, -20, 32, -4, 18, 28, 14],
+};
+const SIL_OF = { tricannon: 'tri', rustbucket: 'rust', men2: 'men', men3: 'men', plush2: 'plush', plush3: 'plush', fantasy2: 'fantasy', fantasy3: 'fantasy', pirates2: 'pirates', pirates3: 'pirates' };
+const R0 = () => ({ x: 0, y: 0, w: 0, h: 0 });
+// The reserved rectangles of 70 3.3 (the 11.4 check: no two may intersect). Tabs sit on the panels' top edges.
+export const RESERVED = Object.freeze(['top', 'status', 'radar', 'under', 'stack', 'alert', 'prompt', 'laneHelm', 'laneWeapons', 'laneEng', 'helm', 'weapons', 'eng', 'rail']);
+const DEV_CODE = { pad: 1, kb1: 2, kb2: 3 };
+const DEF_OPTS = Object.freeze({ hints: true, reminders: true });
+const DARK_CHIP = Object.freeze({ fill: 'rgba(10,15,36,0.88)' });
 
 export class Hud {
   constructor(canvas) {
     this.cv = canvas; this.ctx = canvas.getContext('2d');
-    this.msgs = []; this.texts = []; this.alerts = []; this.banners = [];
-    this.flashT = { heavy: 0, gadget: 0, maneuver: 0 }; this.shakeT = { heavy: 0, gadget: 0, maneuver: 0, gun: 0 };
-    this.pathBuf = new Float32Array(2 * 160); this.pathN = 0; this.pathHit = null; this.pathTick = 0;
-    this._st = [];
+    this.kit = new HudKit(this.ctx);
+    this.k = 1; this.W = 1280; this.H = 720; this.dpr = 1; this.Wu = 1280; this.Hu = 720; this.D = 570; this.Hf = 518;
+    this.R = {}; this.rects = {}; this.blocks = [];
+    for (const n of ['top', 'status', 'radar', 'under', 'stack', 'alert', 'prompt', 'free', 'arrows', 'helm', 'weapons', 'eng', 'rail', 'laneHelm', 'laneWeapons', 'laneEng', 'tabHelm', 'tabWeapons', 'tabEng']) { this.R[n] = R0(); this.rects[n] = R0(); }
+    this.dock = { helm: R0(), weapons: R0(), eng: R0() }; this.viewPx = R0();
+    this.w = null; this.fr = null;
+    this.msgs = [];                       // every crew message and coach card, in arrival order (lanes are derived)
+    this.banners = [];                    // queue; the first one shows
+    this.repFloats = [];                  // { f, d, s, t }
+    this.chipFlash = { men: 0, plush: 0, fantasy: 0, pirates: 0 };
+    this.arcDownT = { fore: 0, aft: 0 };
+    this.flare = 0; this.spotted = 0; this.pillowPop = 0;
+    this.nudge = null;                    // { t } waiting for a calm moment (70 2.8)
+    this.dead = false;
+    this.alertCount = 0; this.promptOn = false;
+    this.errors = []; this._errN = 0;
+    this.showBoxes = typeof location !== 'undefined' && /[?&]hudboxes=1\b/.test(location.search || '');   // 90 8.9 (STRETCH)
+    this.overlays = new Overlays(this);
+    this.dockView = new Dock(this.kit);
+    // the normalised frame every block, the overlays and the dock read (one object, refilled each frame)
+    this.F = {
+      w: null, dt: 0, time: 0, t: 0, project: null, hint: null, view: null, predictPath: null, canHail: false, warpBlocked: null,
+      caps: null, chips: null, players: 1, n: 1, opts: DEF_OPTS, screenfx: null, crew: null, owner: null, devs: null,
+      hold: null, toast: null, radarPips, powerDonor: donorOf, topSpeed, maneuverRate, gadgetRate,
+    };
+    this._owner = { helm: 0, weapons: 0, eng: 0 }; this._devs = [null, null, null];
+    this._crew = { on: [false, false, false], owner: this._owner };   // the seats as this frame sees them
+    this._chipSig = -1; this._chipFn = null; this._chips = null;
+    this._caps = { rations: 10, cells: 3, ordnance: 8 };
+    this._view = null; this._viewC = null; this._viewT = -9; this._viewDirty = true;
+    this._scene = null; this._proj = (x, y, h, out) => this._scene.project(x, y, h, out);
+    this._str = new Map();
+    this.resize(1280, 720, 1);
   }
 
-  resize(w, h, dpr) {
-    this.cv.width = Math.round(w * dpr); this.cv.height = Math.round(h * dpr);
-    this.W = w; this.H = h; this.dpr = dpr;
-    this.k = Math.max(0.62, Math.min(2.2, Math.min(w / 1280, h / 720)));
+  // ------------------------------------------------------------ layout (70 0.1, 3.3)
+
+  resize(W, H, dpr = 1) {
+    if (this.cv.width !== Math.round(W * dpr) || this.cv.height !== Math.round(H * dpr)) { this.cv.width = Math.round(W * dpr); this.cv.height = Math.round(H * dpr); }
+    this.kit.resize(W, H, dpr);
+    this.W = W; this.H = H; this.dpr = dpr; this.k = this.kit.k;
+    const Wu = this.Wu = this.kit.Wu, Hu = this.Hu = this.kit.Hu;
+    const D = this.D = Hu - 150, Hf = this.Hf = Hu - 202, cx = Wu / 2, x0 = cx - 630;
+    const set = (n, x, y, w, h) => { const r = this.R[n]; r.x = x; r.y = y; r.w = w; r.h = h; };
+    set('top', 0, 0, Wu, 52);
+    set('status', 10, 62, 292, this.R.status.h > 100 ? 120 : 100);
+    set('radar', Wu - 152, 68, 136, 156);
+    set('under', cx - 220, 58, 440, 28);
+    set('stack', cx - 310, 90, 620, 98);
+    set('alert', cx - 310, 192, 620, 40);
+    set('prompt', cx - 200, 52 + 0.69 * Hf - 15, 400, 30);
+    set('free', 0, 52, Wu, Hf);
+    set('arrows', 34, 52 + 34, Wu - 68, Hf - 84);
+    set('helm', x0, D + 2, 300, 122);
+    set('weapons', x0 + 310, D + 2, 440, 122);
+    set('eng', x0 + 760, D + 2, 500, 122);
+    set('rail', 0, Hu - 24, Wu, 24);
+    set('laneHelm', x0, D - 122, 300, 96); set('laneWeapons', x0 + 310, D - 122, 440, 96); set('laneEng', x0 + 760, D - 122, 500, 96);
+    set('tabHelm', x0 + 8, D - 22, 284, 24); set('tabWeapons', x0 + 318, D - 22, 424, 24); set('tabEng', x0 + 768, D - 22, 484, 24);
+    this.syncRects();
+    this.viewPx.w = W; this.viewPx.h = H;
+    this.lanes = { stack: this.R.stack, helm: this.R.laneHelm, weapons: this.R.laneWeapons, eng: this.R.laneEng };
+    this.dockView?.resize();
+    this._sweep = null;
   }
+  syncRects() {
+    const k = this.k;
+    for (const n in this.R) { const a = this.R[n], b = this.rects[n]; b.x = a.x * k; b.y = a.y * k; b.w = a.w * k; b.h = a.h * k; }
+    for (const n of ['helm', 'weapons', 'eng']) Object.assign(this.dock[n], this.rects[n]);
+  }
+
+  // 70 11.4: pairs of reserved rectangles that intersect (CSS px, half a pixel of slack).
+  overlaps(out = []) {
+    out.length = 0;
+    const R = this.rects;
+    for (let i = 0; i < RESERVED.length; i++) for (let j = i + 1; j < RESERVED.length; j++) {
+      const a = R[RESERVED[i]], b = R[RESERVED[j]];
+      if (a.x < b.x + b.w - 0.5 && b.x < a.x + a.w - 0.5 && a.y < b.y + b.h - 0.5 && b.y < a.y + a.h - 0.5) out.push(`${RESERVED[i]}/${RESERVED[j]}`);
+    }
+    return out;
+  }
+
+  // The rail item under a CSS-px point: 'swap' (SWAP STATIONS / ADD A PLAYER), 'pause', or null.
+  hit(px, py) {
+    const k = this.k, x = px / k, y = py / k, h = this.dockView && this.dockView.hot;
+    if (!h) return null;
+    for (const name of ['swap', 'pause']) { const r = h[name]; if (r.w > 0 && x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h) return name; }
+    return null;
+  }
+
+  // ------------------------------------------------------------ v1 facade (CSS px, sizes in u)
 
   begin() {
     const c = this.ctx;
     c.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
     c.clearRect(0, 0, this.W, this.H);
-    c.textBaseline = 'middle';
-    c.globalAlpha = 1;
+    c.textBaseline = 'middle'; c.globalAlpha = 1; c.setLineDash(NODASH);
+  }
+  text(str, x, y, size, color = '#fff', align = 'left', weight = 600) { this.kit.text(str, x, y, size * this.k, color, align, weight); }
+  outlined(str, x, y, size, color, align = 'center') { this.kit.outlined(str, x, y, size * this.k, color, align, 700); }
+  panel(x, y, w, h, color = '#5ad1ff', alpha = 0.78) { this.kit.panel(x, y, w, h, color, alpha); }
+  bar(x, y, w, h, frac, color, bg) { this.kit.bar(x, y, w, h, frac, color, bg); }
+  wrap(str, x, y, maxW, size, color, align = 'left', lh = 1.3) { return this.kit.wrap(str, x, y, maxW, size * this.k, color, align, lh); }
+  fit(str, maxW, size, weight = 700) { return this.kit.fit(str, maxW, size * this.k, weight); }
+  say(text, tone = 'info', role = 'all', verb = null) { this.addMsg(text, tone, role, verb, null); }
+  floatText(x, y, str, color) { if (str) this.overlays.call(String(str), null, x, y, color || '#ffffff', 16, 1.6, 'float'); }
+  update() {}
+
+  reset() {
+    this.msgs.length = 0; this.banners.length = 0; this.repFloats.length = 0;
+    this.arcDownT.fore = this.arcDownT.aft = 0; this.flare = 0; this.spotted = 0; this.pillowPop = 0;
+    this.nudge = null; this.dead = false; this._viewDirty = true;
+    for (const f of FACTION_IDS) this.chipFlash[f] = 0;
+    this.overlays.event(RESET_EV);
+  }
+  // A different world is being drawn (new game, load, quit and start again): drop the old world's state, but keep the
+  // lines said since the last frame (main says "Welcome aboard!" before the first frame of the new world).
+  newWorld() {
+    const keep = this.msgs.filter((m) => !m.vis && m.t === 0);
+    this.reset();
+    for (const m of keep) this.msgs.push(m);
   }
 
-  // ---- primitives (menus.js draws with these)
-  text(str, x, y, size, color = '#fff', align = 'left', weight = 600) {
-    const c = this.ctx;
-    c.font = `${weight} ${Math.round(size * this.k)}px ${FONT}`;
-    c.textAlign = align; c.fillStyle = color;
-    c.fillText(str, x, y);
-  }
-  outlined(str, x, y, size, color, align = 'center') {
-    const c = this.ctx;
-    c.font = `700 ${Math.round(size * this.k)}px ${FONT}`;
-    c.textAlign = align; c.lineWidth = 3 * this.k; c.strokeStyle = 'rgba(5,8,22,0.85)'; c.lineJoin = 'round';
-    c.strokeText(str, x, y); c.fillStyle = color; c.fillText(str, x, y);
-  }
-  panel(x, y, w, h, color = '#5ad1ff', alpha = 0.78) {
-    const c = this.ctx;
-    c.beginPath(); c.roundRect(x, y, w, h, 8 * this.k);
-    c.fillStyle = `rgba(10,15,36,${alpha})`; c.fill();
-    c.lineWidth = 1.5 * this.k; c.strokeStyle = color; c.globalAlpha = 0.7; c.stroke(); c.globalAlpha = 1;
-  }
-  bar(x, y, w, h, frac, color, bg = 'rgba(255,255,255,0.12)') {
-    const c = this.ctx;
-    c.beginPath(); c.roundRect(x, y, w, h, h / 2); c.fillStyle = bg; c.fill();
-    const f = Math.max(0, Math.min(1, finite(frac)));
-    if (f > 0.01) { c.beginPath(); c.roundRect(x, y, Math.max(h, w * f), h, h / 2); c.fillStyle = color; c.fill(); }
-  }
-  // A bar with a word on it (70 0.5 wordBar, simplified).
-  wordBar(x, y, w, h, frac, color, word, wordColor = null) {
-    this.bar(x, y, w, h, frac, color);
-    if (!word) return;
-    const tx = x + w / 2, ty = y + h / 2 + 0.5, size = Math.min(10, h / this.k * 0.75);
-    if (wordColor) { this.text(word, tx, ty, size, wordColor, 'center', 700); return; }
-    // dark where the fill is under the word, light over the empty part (a draining bar crosses the word)
-    const f = Math.max(0, Math.min(1, finite(frac))), fx = f > 0.01 ? x + Math.max(h, w * f) : x, c = this.ctx;
-    if (fx > x) { c.save(); c.beginPath(); c.rect(x, y - h, fx - x, 3 * h); c.clip(); this.text(word, tx, ty, size, '#0a1024', 'center', 700); c.restore(); }
-    if (fx < x + w) { c.save(); c.beginPath(); c.rect(fx, y - h, x + w - fx, 3 * h); c.clip(); this.text(word, tx, ty, size, '#e8f0ff', 'center', 700); c.restore(); }
-  }
-  wrap(str, x, y, maxW, size, color, align = 'left', lh = 1.3) {
-    const c = this.ctx;
-    c.font = `600 ${Math.round(size * this.k)}px ${FONT}`;
-    c.textAlign = align; c.fillStyle = color;
-    let yy = y;
-    for (const para of String(str).split('\n')) {
-      let line = '';
-      for (const word of para.split(' ')) {
-        const t = line ? line + ' ' + word : word;
-        if (c.measureText(t).width > maxW && line) { c.fillText(line, x, yy); yy += size * this.k * lh; line = word; } else line = t;
-      }
-      c.fillText(line, x, yy); yy += size * this.k * lh;
-    }
-    return yy;
-  }
-  fit(str, maxW, size, weight = 700) {
-    const c = this.ctx;
-    c.font = `${weight} ${Math.round(size * this.k)}px ${FONT}`;
-    if (c.measureText(str).width <= maxW) return str;
-    let s = str;
-    while (s.length > 3 && c.measureText(s + '…').width > maxW) s = s.slice(0, -1);
-    return s + '…';
-  }
-
-  say(text, tone = 'info', role = 'all', verb = null) {
-    if (!text) return;
-    if (this.msgs.some((m) => m.text === text && m.t < 2)) return;
-    this.msgs.push({ text: String(text), tone, role, verb, t: 0, life: Math.max(5.5, 2.5 + 0.06 * String(text).length) });
-    if (this.msgs.length > 12) this.msgs.shift();
-  }
-  floatText(x, y, str, color, size = 14, life = 1.6) { this.texts.push({ x, y, str, color: color || '#ffffff', size, life, t: 0 }); }
-  alert(text, secs = 2) {
-    const a = this.alerts.find((q) => q.text === text);
-    if (a) a.t = secs; else this.alerts.push({ text, t: secs });
-  }
-  banner(lines, secs) { this.banners.push({ lines, t: 0, life: secs }); if (this.banners.length > 4) this.banners.shift(); }
-
-  update(dt) {
-    for (const m of this.msgs) m.t += dt;
-    this.msgs = this.msgs.filter((m) => m.t < m.life);
-    for (const t of this.texts) t.t += dt;
-    this.texts = this.texts.filter((t) => t.t < t.life);
-    for (const a of this.alerts) a.t -= dt;
-    this.alerts = this.alerts.filter((a) => a.t > 0);
-    if (this.banners.length) { this.banners[0].t += dt; if (this.banners[0].t > this.banners[0].life) this.banners.shift(); }
-    for (const k in this.flashT) this.flashT[k] = Math.max(0, this.flashT[k] - dt);
-    for (const k in this.shakeT) this.shakeT[k] = Math.max(0, this.shakeT[k] - dt);
-  }
-
-  // ------------------------------------------------------------ event intake (90 §6: the HUD's consumers)
+  // ------------------------------------------------------------ events (90 §6)
 
   event(ev, w) {
-    const p = w && w.player;
-    const mine = ev.player === true || (p && (ev.ship === p || ev.a === p || ev.b === p));
+    if (w) this.w = w;
     switch (ev.type) {
-      case 'msg': this.say(ev.text, ev.tone, ev.role || 'all', ev.verb || null); break;
-      case 'tip': this.say(ev.text, 'quest', ev.role || 'all', ev.verb || null); break;
-      case 'text': this.floatText(ev.x, ev.y, ev.str, ev.color || TEXT_KIND[ev.kind] || '#ffffff'); break;
-      case 'arcDown': if (mine) this.alert(ev.arc === 'aft' ? 'AFT SHIELD DOWN!' : 'FORE SHIELD DOWN!', 2); break;
-      case 'collision':
-        if (ev.boing) this.floatText(ev.x, ev.y, 'BOUNCE!', '#9fe8ff', 16, 1.2);
-        else if (mine || ev.a === p || ev.b === p) {
-          const ours = ev.a === p ? ev.dmgA : ev.dmgB;
-          this.floatText(ev.x, ev.y, `COLLISION -${Math.round(finite(ours))}`, '#ffb347', 16, 1.2);
-        }
+      case 'msg': this.addMsg(ev.text, ev.tone || 'info', ev.role || 'all', ev.verb || null, null); break;
+      case 'tip': this.addMsg(ev.text, 'info', ev.role || 'all', ev.verb || null, ev.key || 'tip'); break;
+      case 'tipDone':   // a shown card flashes a tick and Nice! for 0.6 s; one still waiting just goes
+        for (let i = this.msgs.length - 1; i >= 0; i--) { const m = this.msgs[i]; if (m.coach && m.key === ev.key && !m.done) { if (m.vis) m.done = 0.6; else this.msgs.splice(i, 1); } }
+        if (ev.key === 'swap') this.nudge = null;   // the swap screen opened: a nudge still waiting for calm is done too
         break;
-      case 'crash': // soft contacts carry hard: false and dmg 0; Springy crashes carry boing
-        if (!mine) break;
-        if (ev.boing) this.floatText(ev.x, ev.y, 'BOUNCE!', '#9fe8ff', 16, 1.2);
-        else if (ev.hard && finite(ev.dmg) > 0) this.floatText(ev.x, ev.y, `CRASH -${Math.round(finite(ev.dmg))}`, '#ffb347', 16, 1.2);
-        break;
-      case 'bonk': this.floatText(ev.x, ev.y, 'BONK!', '#ffffff', 16, 1.2); break;
-      case 'ram':
-        if (ev.rammer === p || ev.byPlayer) this.floatText(ev.x, ev.y, `RAM! -${Math.round(finite(ev.dmg))}`, '#ffffff', 28, 1.3);
-        else if (ev.victim === p) this.floatText(ev.x, ev.y, `RAMMED! -${Math.round(finite(ev.dmg))}`, '#ff5a4a', 22, 1.3);
-        break;
-      case 'maneuver': if (mine && p) this.floatText(p.x, p.y, MANEUVER_SHOUT[ev.id] || 'WHOOSH!', '#5ad1ff', 22, 1.2); break;
-      case 'gadget': if (mine && p) this.floatText(p.x, p.y, GADGET_SHOUT[ev.id] || 'GADGET!', '#ffd34d', 22, 1.2); break;
-      case 'ready': if (ev.player !== false && this.flashT[ev.what] != null) this.flashT[ev.what] = 0.5; break;
-      case 'denied': if (ev.player !== false) { const k = ev.what === 'gun' || ev.what === 'main' ? 'gun' : ev.what; if (this.shakeT[k] != null) this.shakeT[k] = 0.3; } break;
-      case 'missionStage': if (ev.verb || ev.id) this.banner([[`STAGE ${(ev.idx ?? 0) + 1}`, 14, '#b9c7ee'], [String(ev.verb || ev.id).toUpperCase(), 24, '#ffe27a']], 2.2); break;
-      case 'bonus': this.banner([[ev.won ? `BONUS! +${ev.gold || 0} gold: ${ev.text || ''}` : 'Bonus missed.', ev.won ? 18 : 16, ev.won ? '#8dffa8' : '#8ea0cc']], 1.8); break;
-      case 'missionDone': this.banner([['MISSION COMPLETE!', 34, '#8dffa8'], [`+${ev.gold || 0} gold`, 16, '#ffd34d']], 3.5); break;
-      case 'yield': if (ev.ship) this.floatText(ev.ship.x, ev.ship.y, 'WE GIVE UP!', '#ffffff', 16, 1.6); break;
-      case 'bossPhase': if (ev.ship) this.floatText(ev.ship.x, ev.ship.y, "IT'S REELING!", '#ffe27a', 22, 1.6); break;
-      case 'lastStand': if (p) this.floatText(p.x, p.y, 'EMERGENCY STUFFING!', '#ffb3ec', 20, 1.6); break;
-      default: break;
+      case 'nudge': if (ev.name === 'swap') this.nudge = { t: 0 }; break;
+      case 'rep': { const d = Math.round(fin(ev.delta)); if (d && this.chipFlash[ev.faction] !== undefined) this.repFloats.push({ f: ev.faction, d, s: d > 0 ? `+${d}` : `${d}`, t: 0 }); } if (this.repFloats.length > 8) this.repFloats.shift(); break;
+      case 'repTier': if (this.chipFlash[ev.faction] !== undefined) this.chipFlash[ev.faction] = 0.4; break;
+      case 'missionStage': this.dropStages(); this.banner({ kind: 'stage', idx: ev.idx, verb: typeof ev.verb === 'string' ? ev.verb : '', life: 2.2 }); break;
+      case 'bonus': this.banner({ kind: 'bonus', won: !!ev.won, text: ev.text || '', gold: fin(ev.gold), life: 1.8 }); break;
+      case 'missionDone': this.dropStages(); this.banner({ kind: 'done', gold: fin(ev.gold), giver: ev.giver, repUp: ev.repUp !== false && fin(ev.repGiver, 1) > 0, bonusWon: !!ev.bonusWon, life: 3.5 }); break;
+      case 'missionFail': this.dropStages(); this.banner({ kind: 'fail', life: 2.2 }); break;
+      case 'wave': if (ev.n) this.banner({ kind: 'wave', n: ev.n, of: ev.of || ev.n, life: 1.6 }); break;
+      case 'arcDown': if (ev.player) this.arcDownT[ev.arc === 'aft' ? 'aft' : 'fore'] = 2; break;
+      case 'arcUp': if (ev.player) this.arcDownT[ev.arc === 'aft' ? 'aft' : 'fore'] = 0; break;
+      case 'alarm': this.spotted = 1.5; break;
+      case 'flareWarn': this.flare = fin(ev.secs, 5) || 5; break;
+      case 'flare': this.flare = 0; break;
+      case 'lastStand': this.pillowPop = 0.5; break;
+      case 'playerDead': this.dead = true; break;
+      case 'respawn': this.dead = false; this.arcDownT.fore = this.arcDownT.aft = 0; this.flare = 0; break;
+    }
+    if (VIEW_EVENTS[ev.type]) this._viewDirty = true;
+    this.overlays.event(ev);
+    this.dockView?.event(ev);
+  }
+
+  banner(b) { b.t = 0; if (this.banners.length < 6) this.banners.push(b); }
+  // A new stage, or the mission's end, makes every older stage banner stale: waiting ones go, a showing one fades out.
+  dropStages() {
+    for (let i = this.banners.length - 1; i >= 0; i--) {
+      const b = this.banners[i];
+      if (b.kind !== 'stage') continue;
+      if (i === 0 && b.t > 0) b.life = Math.min(b.life, b.t + 0.3); else this.banners.splice(i, 1);
     }
   }
 
-  // ------------------------------------------------------------ frame
+  // A crew message or coach card (3.11). Lanes: 'stack' for everyone, else the role's lane.
+  addMsg(text, tone, role, verb, key) {
+    if (!text) return;
+    text = String(text);
+    const lane = LANE_OF[role] || 'stack';
+    if (!key) for (const m of this.msgs) if (m.text === text && m.lane === lane && (!m.vis || m.t < 2)) return;   // v1 duplicate filter
+    let waiting = 0, oldestInfo = -1;
+    for (let i = 0; i < this.msgs.length; i++) {
+      const m = this.msgs[i];
+      if (m.lane !== lane || m.vis) continue;
+      waiting++;
+      if (oldestInfo < 0 && m.tone === 'info' && !m.coach) oldestInfo = i;
+    }
+    if (waiting >= 3 && oldestInfo >= 0) this.msgs.splice(oldestInfo, 1);
+    const segs = [];
+    let last = 0, hasTok = false;
+    TOKEN.lastIndex = 0;
+    for (let m; (m = TOKEN.exec(text));) { if (m.index > last) segs.push(text.slice(last, m.index)); segs.push({ verb: m[1] }); last = m.index + m[0].length; hasTok = true; }
+    if (last < text.length) segs.push(text.slice(last));
+    if (verb && !hasTok) segs.push({ verb });
+    const life = key ? 12 : Math.max(5.5, 2.5 + 0.06 * text.length);
+    this.msgs.push({ text, tone, role, lane, segs, key, coach: !!key, t: 0, life, vis: false, done: 0, lay: null, layW: 0, layH: true, icon: key === 'swap' ? 'swap' : null });
+    if (this.msgs.length > 40) this.msgs.shift();
+  }
 
-  drawGame(fr) {
-    const { w, players, scene } = fr;
-    this.fr = fr;
+  // ------------------------------------------------------------ the frame (70 3.1)
+
+  draw(fr) {
+    const F = this.frame(fr), kit = this.kit, c = this.ctx, w = F.w;
+    if (w && this._drawnW && w !== this._drawnW) this.newWorld();
+    if (w) this._drawnW = w;
+    this.fr = F; this.w = w;
+    if (F.chips !== this._chips) { this._chips = F.chips; for (const m of this.msgs) m.lay = null; }
+    kit.begin();
+    if (!w) { c.setTransform(this.dpr, 0, 0, this.dpr, 0, 0); return; }
+    this.age(F.dt, F);
+    this.computeBlocks(F);
     const s = w.player;
-    this.pathTick ^= 1;
-    if (this.pathTick || !this.pathN) this.computePath(w, s);
-    for (const pl of players) this.drawPlayer(pl, w, s, scene, fr, players.length);
-    this.topBar(w, fr);
-    this.messages(players, fr);
-    this.drawAlerts(fr);
-    this.drawBanner(fr);
+    this.run(0, s, F);                                                   // world overlays (clipped to the free view)
+    if (F.screenfx && F.screenfx.draw) this.run(1, s, F);                // screenfx.draw(ctx, dock) in CSS px
+    if (s && (!s.alive || this.dead)) this.run(2, s, F);                 // ship destroyed: red wash on the free view
+    if (s) { this.run(3, s, F); this.run(4, s, F); }                     // status block, radar
+    this.run(5, s, F); this.run(6, s, F); this.run(7, s, F); this.run(8, s, F);   // under-bar slot, stack, alert, prompt lanes
+    this.run(9, s, F);                                                   // the dock: panels, tabs, rail
+    this.run(10, s, F);                                                  // role lanes and coach cards
+    this.run(11, s, F);                                                  // top bar and objective strip
+    if (this.showBoxes) this.run(12, s, F);
+    c.setTransform(this.dpr, 0, 0, this.dpr, 0, 0); c.globalAlpha = 1;
+  }
+
+  // One block, guarded: its own save/restore (no transform, clip or alpha leaks), and a throw costs only that block.
+  run(i, s, F) {
     const c = this.ctx;
-    for (const pl of players) {
-      if (pl.rect.x > 1) { c.fillStyle = '#060814'; c.fillRect(pl.rect.x - 2, pl.rect.y, 4, pl.rect.h); c.fillStyle = 'rgba(120,150,255,0.35)'; c.fillRect(pl.rect.x - 0.5, pl.rect.y, 1, pl.rect.h); }
-    }
-    if (!s.alive) {
-      c.fillStyle = 'rgba(30,0,0,0.45)'; c.fillRect(0, fr.topH, this.W, this.H - fr.topH);
-      this.outlined('SHIP DESTROYED', this.W / 2, this.H / 2 - 20 * this.k, 44, '#ff7a66');
-      this.outlined('Calling the space tow truck...', this.W / 2, this.H / 2 + 26 * this.k, 20, '#ffd9cf');
-    }
-    if (fr.flash > 0) { c.fillStyle = `rgba(200,235,255,${Math.min(1, fr.flash)})`; c.fillRect(0, 0, this.W, this.H); }
-  }
-
-  computePath(w, s) {
-    this.pathN = 0; this.pathHit = null;
-    if (!s || !s.alive) return;
-    const steps = Math.min(160, 50 + 20 * radarPips(s));
-    const r = predictPath(w, s, finite(pathSeconds(s), 8), steps, this.pathBuf);
-    if (!r) return;
-    if (r.pts) { // the v1 shape: an array of points
-      const n = Math.min(160, r.pts.length);
-      for (let i = 0; i < n; i++) { this.pathBuf[i * 2] = r.pts[i].x; this.pathBuf[i * 2 + 1] = r.pts[i].y; }
-      this.pathN = n;
-    } else this.pathN = Math.min(160, r.n | 0);
-    this.pathHit = r.hit || null;
-  }
-
-  topBar(w, fr) {
-    const c = this.ctx, k = this.k, cs = w.c, H = fr.topH;
-    c.fillStyle = 'rgba(6,9,24,0.92)'; c.fillRect(0, 0, this.W, H);
-    c.fillStyle = 'rgba(120,150,255,0.35)'; c.fillRect(0, H - 1, this.W, 1);
-    if (!cs) return;
-    const y = H / 2;
-    let x = 14 * k;
-    const chip = (label, val, col) => { this.text(label, x, y, 11, '#8ea0cc'); x += c.measureText(label).width + 5 * k; this.text(val, x, y, 14, col, 'left', 700); x += c.measureText(val).width + 16 * k; };
-    chip('GOLD', String(cs.gold), '#ffd34d');
-    chip('RATIONS', `${cs.rations}/${finite(rationCap(cs), 10)}`, cs.rations ? '#fff' : '#ff7a66');
-    chip('CELLS', `${cs.cells}/${finite(cellCap(cs), 3)}`, '#9ff3ff');
-    if (fr.bot) chip('', 'AUTOPILOT', '#8dffa8');
-    const hv = w.player && techOf(w.player, 'heavy');
-    if (cs.ordnance != null && (cs.ordnance > 0 || (hv && TECH[hv.id] && TECH[hv.id].usesOrdnance))) {
-      const cls = (HULLS[cs.hull] && HULLS[cs.hull].cls) || 1;
-      chip('ORDNANCE', `${cs.ordnance}/${finite(ordnanceCap(cls), 8)}`, cs.ordnance ? '#ffb02e' : '#ff7a66');
-    }
-    // reputation chips on the right
-    let rx = this.W - 12 * k;
-    for (const f of ['pirates', 'fantasy', 'plush', 'men']) {
-      const r = cs.rep[f], F = FACTIONS[f], tier = tierOf(cs, f);
-      const label = `${F.short} ${r > 0 ? '+' : ''}${Math.round(r)}`;
-      c.font = `700 ${Math.round(11 * k)}px ${FONT}`;
-      const tw = c.measureText(label).width + 16 * k;
-      rx -= tw;
-      c.beginPath(); c.roundRect(rx, y - 9 * k, tw - 5 * k, 18 * k, 9 * k);
-      c.fillStyle = F.dark; c.fill();
-      if (tier === 'HOSTILE') { c.strokeStyle = '#ff5a4a'; c.lineWidth = 1.5 * k; c.stroke(); }
-      if (tier === 'ALLIED' || cs.ally === f) { c.strokeStyle = '#ffe27a'; c.lineWidth = 1.5 * k; c.stroke(); }
-      this.text(label, rx + (tw - 5 * k) / 2, y + 0.5, 11, '#fff', 'center', 700);
-    }
-    // the objective line in the middle: the mission hint, else the legacy quest
-    const hint = fr.hint, q = cs.quest, m = cs.mission;
-    let goal = 'No mission. Hail a planet to find work.', on = false;
-    if (hint && hint.text) {
-      on = true;
-      goal = hint.text;
-      if (hint.count && hint.count.need) goal += `  (${hint.count.have}/${hint.count.need}${hint.count.label ? ' ' + hint.count.label : ''})`;
-      if (hint.timer && Number.isFinite(hint.timer.left)) goal += `  ${hint.timer.label || 'TIME'} ${Math.ceil(hint.timer.left)}s`;
-    } else if (q) {
-      on = true;
-      goal = q.goal || q.title || 'On a mission';
-      if (q.type === 'recon' && q.beacons) goal += `  (${q.beacons.filter((b) => b.done).length}/${q.beacons.length})`;
-      else if (q.state === 'active' && q.left) goal += `  (${q.left} left)`;
-    } else if (m) { on = true; goal = m.title || 'On a mission'; }
-    const mid = (x + rx) / 2, maxW = rx - x - 20 * k;
-    this.text(this.fit(goal, maxW, 13), mid, y, 13, on ? '#ffe27a' : '#8ea0cc', 'center', 700);
-  }
-
-  messages(players, fr) {
-    const k = this.k, c = this.ctx;
-    const stacks = new Map();
-    for (const m of this.msgs) {
-      let cx = this.W / 2, top = fr.topH + (players.length > 1 ? 150 : 12) * k, maxW = this.W * 0.8;
-      if (m.role !== 'all') {
-        const pl = players.find((p) => p.roles.includes(m.role));
-        if (pl) { cx = pl.rect.x + pl.rect.w / 2; maxW = pl.rect.w * 0.92; top = pl.rect.y + 12 * k; }
-      }
-      const key = Math.round(cx);
-      const n = stacks.get(key) || 0;
-      if (n >= 3) continue;
-      stacks.set(key, n + 1);
-      const a = m.t < 0.2 ? m.t / 0.2 : m.t > m.life - 0.7 ? Math.max(0, (m.life - m.t) / 0.7) : 1;
-      c.globalAlpha = a;
-      // {verb} tokens become the owner's key; a verb with no token puts its key at the end (70 3.11)
-      let txt = fillVerbs(m.text, players);
-      if (m.verb && m.text.indexOf('{') < 0 && verbRole(m.verb) !== undefined) {
-        const r = verbRole(m.verb), owner = players.find((p) => !r || p.roles.includes(r));
-        const key = owner ? keyFor(owner.device, m.verb, owner.roles) : '';
-        if (key) txt += `  [${key}]`;
-      }
-      const str = this.fit(txt, maxW - 24 * k, 14);
-      const tw = c.measureText(str).width + 24 * k;
-      const y = top + n * 30 * k + 26 * k * (m.role === 'all' ? 0 : 3.1);
-      c.beginPath(); c.roundRect(cx - tw / 2, y, tw, 25 * k, 12 * k); c.fillStyle = 'rgba(8,12,30,0.94)'; c.fill();
-      const col = m.role !== 'all' && m.tone === 'info' ? ROLE_COLOR[m.role] || TONE.info : TONE[m.tone] || '#fff';
-      c.strokeStyle = col; c.lineWidth = 1.2 * k; c.stroke();
-      this.text(str, cx, y + 13 * k, 14, col, 'center', 700);
-      c.globalAlpha = 1;
-    }
-  }
-
-  drawAlerts(fr) {
-    const k = this.k, t = fr.time;
-    if (!this.alerts.length || Math.sin(t * 9) < -0.4) return;
-    this.alerts.slice(-2).forEach((a, i) => this.outlined(a.text, this.W / 2, fr.topH + (64 + i * 26) * k, 18, '#ff9a7a'));
-  }
-
-  drawBanner(fr) {
-    const b = this.banners[0];
-    if (!b) return;
-    const k = this.k, c = this.ctx;
-    c.globalAlpha = b.t < 0.2 ? b.t / 0.2 : b.t > b.life - 0.4 ? Math.max(0, (b.life - b.t) / 0.4) : 1;
-    let y = fr.topH + 110 * k;
-    for (const [str, size, col] of b.lines) { this.outlined(str, this.W / 2, y, size, col); y += (size + 10) * k; }
-    c.globalAlpha = 1;
-  }
-
-  // ------------------------------------------------------------ one player's column
-
-  drawPlayer(pl, w, s, scene, fr, nPlayers) {
-    const c = this.ctx, k = this.k, R = pl.rect, V = pl.view;
-    const helm = pl.roles.includes('helm'), guns = pl.roles.includes('weapons'), eng = pl.roles.includes('eng');
-    const engOnly = eng && !helm && !guns;
     c.save();
-    c.beginPath(); c.rect(V.x, V.y, V.w, V.h); c.clip();
-    if (!engOnly && V.camera) this.overlays(pl, w, s, scene, fr, helm, guns);
-    c.restore();
-    c.save();
-    c.beginPath(); c.rect(R.x, R.y, R.w, R.h); c.clip();
-
-    this.statusBlock(pl, w, s, fr, R.x + 10 * k, R.y + 10 * k);
-    this.radar(R.x + R.w - 74 * k, R.y + 76 * k, 62 * k, w, s, fr);
-    if (helm) this.helmPanel(pl, w, s, fr);
-    if (guns) this.weaponBar(pl, w, s, fr);
-    if (eng) this.engPanel(pl, w, s, fr, engOnly);
-
-    // station offline banners on the stations that own them
-    const off = (id) => { const st = stationById(s, id); return !!(st && st.offline); };
-    const banners = [];
-    if (helm && off('helm')) banners.push("HELM OFFLINE: can't steer!");
-    if (helm && off('engine')) banners.push('ENGINE OFFLINE: no thrust!');
-    if (guns && off('guns')) banners.push('MAIN GUN OFFLINE!');
-    if (guns && off('heavy') && techOf(s, 'heavy')) banners.push('HEAVY OFFLINE!');
-    if (eng && off('reactor')) banners.push('REACTOR OFFLINE: power is locked!');
-    if ((helm || guns) && (s.stunT ?? s.stun ?? 0) > 0) banners.push('STUNNED!');
-    if (guns && s.jamT > 0) banners.push('JAMMED: aim by eye!');
-    if (s.alive && banners.length && Math.sin(fr.time * 9) > -0.4) {
-      banners.slice(0, 3).forEach((b, i) => this.outlined(b, V.x + V.w / 2, V.y + V.h * 0.3 + i * 26 * k, 17, '#ff7a66'));
-    }
-    if (helm && s.alive) {
-      if (s.sunWarn) this.outlined('TOO HOT! Fly away from the sun!', V.x + V.w / 2, V.y + V.h * 0.22, 18, '#ffb347');
-      if (s.edgeWarn) this.outlined('Edge of the galaxia. Turn back!', V.x + V.w / 2, V.y + V.h * 0.22, 18, '#cfe3ff');
-    }
-    // trigger safety (70 3.8): the warning pill while a held fire or heavy fills its ring
-    const hold = fr.hold;
-    if (guns && fr.hint && fr.hint.holdFire && hold && (hold.safeFire > 0 || hold.safeHeavy > 0)) {
-      this.outlined('HOLD FIRE! Keep holding to shoot anyway.', V.x + V.w / 2, V.y + V.h * 0.62, 15, '#ff9a7a');
-      this.bar(V.x + V.w / 2 - 60 * k, V.y + V.h * 0.62 + 14 * k, 120 * k, 6 * k, Math.max(hold.safeFire, hold.safeHeavy), '#ff5a4a');
-    }
-    if (eng && hold && hold.cell > 0 && hold.cell < 1) {
-      this.outlined('Hold for an energy cell...', V.x + V.w / 2, V.y + V.h * 0.68, 14, '#9ff3ff');
-      this.bar(V.x + V.w / 2 - 60 * k, V.y + V.h * 0.68 + 13 * k, 120 * k, 6 * k, hold.cell, '#9ff3ff');
-    }
-    // control hints
-    if (fr.showHints) {
-      const hints = hintsFor({ ...pl, crewSize: nPlayers }, s.tech || null, (id, kind) => this.verbName(id, kind)).join('   ·   ');
-      c.globalAlpha = 0.75;
-      c.fillStyle = 'rgba(6,9,24,0.7)'; c.fillRect(R.x, R.y + R.h - 20 * k, R.w, 20 * k);
-      this.text(this.fit(hints, R.w - 16 * k, 10.5, 600), R.x + R.w / 2, R.y + R.h - 10 * k, 10.5, '#b9c7ee', 'center');
-      c.globalAlpha = 1;
+    try {
+      switch (i) {
+        case 0: this.overlays.draw(c, F); break;
+        case 1: c.setTransform(this.dpr, 0, 0, this.dpr, 0, 0); F.screenfx.draw(c, this.dock, this.viewPx); break;
+        case 2: this.destroyed(F); break;
+        case 3: this.statusBlock(s, F); break;
+        case 4: this.radar(s, F); break;
+        case 5: this.underBar(F); break;
+        case 6: this.stackLane(F); break;
+        case 7: this.alertLane(s, F); break;
+        case 8: this.promptLane(s, F); break;
+        case 9: this.dockView.draw(F); break;
+        case 10: this.roleLanes(F); break;
+        case 11: this.topBar(F); break;
+        case 12: this.boxes(); break;
+      }
+    } catch (e) {
+      this._errN++;
+      if (this.errors.length < 12) this.errors.push(`${BLOCK[i]}: ${String((e && e.message) || e).slice(0, 160)}`);
+      if (this._errN <= 3 && typeof console !== 'undefined') console.warn(`hud ${BLOCK[i]}:`, e);
+      // a block that threw may have left saves of its own: unwind to the bottom (draw runs blocks at depth 0)
+      for (let j = 0; j < 12; j++) c.restore();
+      c.save();
     }
     c.restore();
+    this.kit.units(); c.globalAlpha = 1; c.setLineDash(NODASH);
   }
 
-  // The lower-case verb word for a fitted item (70 1.6): the maneuver, the heavy, or the gadget.
-  verbName(id, kind) {
-    const T = TECH[id];
-    if (!T) return String(id);
-    const n = kind === 'maneuver' ? T.maneuver : kind === 'gadget' ? T.gadget : null;
-    return String((n && (n.short || n.name)) || T.short || T.name || id).toLowerCase();
+  // Normalises main's frame into this.F (no allocation): defaults for every reader, seats, devices and chips.
+  frame(fr) {
+    const F = this.F, o = fr || NOFR, w = o.w || null;
+    F.w = w; F.dt = fin(o.dt); F.time = fin(o.time ?? o.t); F.t = F.time;
+    if (typeof o.project === 'function') F.project = o.project;
+    else if (o.scene && typeof o.scene.project === 'function') { this._scene = o.scene; F.project = this._proj; } else F.project = F.project || NOPROJ;
+    F.hint = 'hint' in o ? asObj(o.hint) : w ? this.hintOf(w) : null;
+    F.view = 'view' in o ? asObj(o.view) : w ? this.viewOf(w, F.time) : null;
+    F.predictPath = o.predictPath === undefined ? predictPath : o.predictPath;
+    F.canHail = o.canHail !== undefined ? !!o.canHail : w ? safeCall(canHail, w, false) : false;
+    F.warpBlocked = o.warpBlocked !== undefined ? o.warpBlocked : warpBlocked;
+    F.caps = o.caps || this.capsOf(w);
+    F.opts = o.opts || DEF_OPTS; F.screenfx = o.screenfx || null; F.hold = o.hold || null; F.toast = o.toast || null;
+    F.radarPips = typeof o.radarPips === 'function' ? o.radarPips : radarPips;
+    F.powerDonor = typeof o.powerDonor === 'function' ? o.powerDonor : donorOf;
+    F.topSpeed = typeof o.topSpeed === 'function' ? o.topSpeed : topSpeed;
+    F.maneuverRate = typeof o.maneuverRate === 'function' ? o.maneuverRate : maneuverRate;
+    F.gadgetRate = typeof o.gadgetRate === 'function' ? o.gadgetRate : gadgetRate;
+    this.seats(o, F);
+    F.chips = typeof o.chips === 'function' ? o.chips : o.chips === null ? null : this.chipsOf();
+    return F;
   }
 
-  // ------------------------------------------------------------ our ship: hull, fore/aft shields, armor, statuses
+  // Owner tags and devices (70 3.3): crew.owner, or owner, or G.players' seats and roles; devices from devs or players.
+  seats(o, F) {
+    const O = this._owner, D = this._devs, on = this._crew.on, pl = Array.isArray(o.players) ? o.players : null;
+    const src = o.owner || (o.crew && o.crew.owner) || null;
+    D[0] = D[1] = D[2] = null; on[0] = on[1] = on[2] = false;
+    if (pl) for (let i = 0; i < pl.length && i < 3; i++) {
+      const p = pl[i], seat = p && Number.isInteger(p.seat) && p.seat >= 0 && p.seat < 3 ? p.seat : i;
+      D[seat] = p && p.device != null ? devType(p.device) : 'pad'; on[seat] = true;
+    }
+    if (Array.isArray(o.devs)) for (let i = 0; i < 3; i++) if (o.devs[i]) { D[i] = devType(o.devs[i]); on[i] = true; }
+    if (o.crew && Array.isArray(o.crew.on)) for (let i = 0; i < 3; i++) if (o.crew.on[i]) { on[i] = true; if (!D[i]) D[i] = 'pad'; }
+    if (src) { O.helm = seatOr0(src.helm); O.weapons = seatOr0(src.weapons); O.eng = seatOr0(src.eng); }
+    else if (pl && pl.length) {
+      O.helm = O.weapons = O.eng = 0;
+      for (let i = 0; i < pl.length && i < 3; i++) {
+        const p = pl[i], seat = p && Number.isInteger(p.seat) ? p.seat : i, r = p && p.roles;
+        if (r) for (let j = 0; j < r.length; j++) if (O[r[j]] !== undefined) O[r[j]] = seat;
+      }
+    } else O.helm = O.weapons = O.eng = 0;
+    if (!on[O.helm] && !on[O.weapons] && !on[O.eng]) { on[0] = true; if (!D[0]) D[0] = 'pad'; }
+    for (const k of ROLE_KEYS) { const s = O[k]; if (!on[s]) on[s] = true; if (!D[s]) D[s] = 'pad'; }
+    let n = 0;
+    for (let i = 0; i < 3; i++) if (on[i]) n++;
+    F.owner = O; F.devs = D; F.crew = this._crew;
+    F.players = pl || (typeof o.players === 'number' ? o.players : n);
+    F.n = pl ? Math.max(1, pl.length) : typeof o.players === 'number' ? o.players : n;
+  }
 
-  statusBlock(pl, w, s, fr, px, py) {
-    const k = this.k, c = this.ctx;
-    const pw = 214 * k, ph = 94 * k;
-    const col = ROLE_COLOR[pl.roles[0]] || '#8ea0cc';
-    this.panel(px, py, pw, ph, col);
-    const tag = pl.roles.length === 3 ? 'CAPTAIN (ALL STATIONS)' : pl.roles.map((r) => ROLE_NAME[r]).join(' + ');
-    this.text(`P${pl.idx + 1}  ${tag}`, px + 9 * k, py + 12 * k, 10.5, col, 'left', 700);
-    const bx = px + 52 * k, bw = 112 * k;
-    const hf = s.maxHp ? s.hp / s.maxHp : 0;
-    this.text(hf < 0.3 ? 'LOW' : 'HULL', px + 9 * k, py + 28 * k, 10, hf < 0.3 ? '#ff7a66' : '#8ea0cc', 'left', 700);
-    this.bar(bx, py + 23 * k, bw, 10 * k, hf, hf < 0.3 ? (Math.sin(fr.time * 10) > 0 ? '#ff5a4a' : '#ff9a7a') : hf < 0.6 ? '#ffb347' : '#7dff8a');
-    this.text(String(Math.ceil(finite(s.hp))), px + pw - 9 * k, py + 28 * k, 11, '#fff', 'right', 700);
-    const A = arcs(s), big = arcScale(s), focus = s.focus || 'even';
-    const arcRow = (label, val, cap, y, on) => {
-      const h = (on ? 10 : 7) * k;
-      this.text(label, px + 9 * k, y, 10, on ? '#9fdcff' : '#8ea0cc', 'left', 700);
-      this.bar(bx, y - h / 2, bw, h, val / big, SHIELD);
-      if (cap > 0) { c.fillStyle = '#ffffff'; c.fillRect(bx + bw * Math.min(1, cap / big) - 0.75 * k, y - h / 2 - 1 * k, 1.5 * k, h + 2 * k); }
-      if (val <= 0.5 && cap > 0) this.text('DOWN', px + pw - 9 * k, y, 10, '#ff9a7a', 'right', 700);
-    };
-    if (s.oneArc) arcRow('SHIELD', A.fore, A.capF, py + 44 * k, true);
+  // The crew-wide chip lookup (bindings.chipLookup), rebuilt only when owners or devices change.
+  chipsOf() {
+    const O = this._owner, D = this._devs, on = this._crew.on;
+    let sig = O.helm + 3 * O.weapons + 9 * O.eng;
+    for (let i = 0; i < 3; i++) sig = sig * 5 + (on[i] ? 1 + (DEV_CODE[D[i]] || 0) : 0);
+    if (sig !== this._chipSig || !this._chipFn) {   // a snapshot: the lookup caches by token and must not see later swaps
+      this._chipSig = sig;
+      this._chipFn = chipLookup({ on: on.slice(), owner: { helm: O.helm, weapons: O.weapons, eng: O.eng } }, D.slice());
+    }
+    return this._chipFn;
+  }
+
+  hintOf(w) {
+    try { return asObj(missionHint(w)); } catch (e) { this.note('hint', e); return null; }
+  }
+  // allegianceView allocates: keep one, refreshed on the events that change it, when the campaign changes, and once a second.
+  viewOf(w, time) {
+    const c = w.c;
+    if (!c) return null;
+    if (c !== this._viewC || this._viewDirty || time - this._viewT > 1 || time < this._viewT) {
+      this._viewC = c; this._viewDirty = false; this._viewT = time;
+      try { this._view = allegianceView(c); } catch (e) { this.note('view', e); this._view = null; }
+    }
+    return this._view;
+  }
+  capsOf(w) {
+    const C = this._caps, c = w && w.c;
+    if (!c) return C;
+    try {
+      C.rations = rationCap(c); C.cells = cellCap(c);
+      C.ordnance = ordnanceCap((HULLS[c.hull] && HULLS[c.hull].cls) || 1) || 0;
+    } catch { /* a campaign mid-load: keep the last caps */ }
+    return C;
+  }
+  note(where, e) {
+    this._errN++;
+    if (this.errors.length < 12) this.errors.push(`${where}: ${String((e && e.message) || e).slice(0, 160)}`);
+  }
+
+  age(dt, F) {
+    const b0 = this.banners[0];
+    if (b0 && (b0.t += dt) >= b0.life) this.banners.shift();
+    for (let i = this.repFloats.length - 1; i >= 0; i--) if ((this.repFloats[i].t += dt) >= 1.5) this.repFloats.splice(i, 1);
+    for (const f of FACTION_IDS) this.chipFlash[f] = Math.max(0, this.chipFlash[f] - dt);
+    this.arcDownT.fore = Math.max(0, this.arcDownT.fore - dt); this.arcDownT.aft = Math.max(0, this.arcDownT.aft - dt);
+    this.flare = Math.max(0, this.flare - dt); this.spotted = Math.max(0, this.spotted - dt); this.pillowPop = Math.max(0, this.pillowPop - dt);
+    // the swap nudge's coach card waits for a calm moment, then gives up after 60 s (70 2.8)
+    if (this.nudge) {
+      const n = this.nudge;
+      n.t += dt;
+      const on = F.n >= 2 && F.opts.reminders !== false;
+      if (!on || n.t > 60) this.nudge = null;
+      else if (!this.banners.length && this.calm(F.w)) { this.addMsg('Want a turn at another station? Press {crew}.', 'quest', 'all', null, 'swap'); this.nudge = null; }
+    }
+    // lanes: the first two messages of a lane are visible (one coach card at most); the stack lane waits while a banner shows
+    for (const lane in this.lanes) {
+      let slots = lane === 'stack' && this.banners.length ? 0 : 2, coach = false;
+      for (const m of this.msgs) {
+        if (m.lane !== lane) continue;
+        if (slots > 0 && !(m.coach && coach)) { m.vis = true; slots--; if (m.coach) coach = true; } else if (!m.done) m.vis = false;
+      }
+    }
+    for (let i = this.msgs.length - 1; i >= 0; i--) {
+      const m = this.msgs[i];
+      if (!m.vis) continue;
+      m.t += dt;
+      if (m.done) { m.done -= dt; if (m.done <= 0) this.msgs.splice(i, 1); } else if (m.t >= m.life) this.msgs.splice(i, 1);
+    }
+  }
+
+  calm(w) {
+    const s = w && w.player;
+    if (!s) return true;
+    for (const sh of w.ships) if (isThreat(sh) && Math.hypot(sh.x - s.x, sh.y - s.y) < 1500) return false;
+    return true;
+  }
+
+  // Rects (u) the edge arrows step aside for this frame (70 3.6.2).
+  computeBlocks(F) {
+    const b = this.blocks, R = this.R, h = F.hint;
+    b.length = 0;
+    b.push(R.status, R.radar);
+    if (h && (h.timer || h.susp > 0)) b.push(R.under);
+    if (this.banners.length || this.laneBusy('stack')) b.push(R.stack);
+    if (this.alertCount > 0) b.push(R.alert);
+    if (this.promptOn) b.push(R.prompt);
+    if (this.laneBusy('helm')) b.push(R.laneHelm);
+    if (this.laneBusy('weapons')) b.push(R.laneWeapons);
+    if (this.laneBusy('eng')) b.push(R.laneEng);
+  }
+  laneBusy(lane) { for (const m of this.msgs) if (m.lane === lane && m.vis) return true; return false; }
+
+  // ?hudboxes=1: outline every reserved rectangle, red where two intersect (70 10, 11.4).
+  boxes() {
+    const c = this.ctx, R = this.R, bad = this.overlaps(this._ov || (this._ov = []));
+    c.lineWidth = 1; c.setLineDash(DASH45);
+    for (const n of RESERVED) {
+      const r = R[n], hit = bad.some((p) => p.startsWith(n + '/') || p.endsWith('/' + n));
+      c.strokeStyle = hit ? '#ff3b2e' : 'rgba(141,255,168,0.8)'; c.strokeRect(r.x + 0.5, r.y + 0.5, r.w - 1, r.h - 1);
+    }
+  }
+
+  // ------------------------------------------------------------ status block (3.4)
+
+  statusBlock(s, F) {
+    const kit = this.kit, c = this.ctx, view = F.view, t = F.time;
+    const boosts = view && view.boosts && view.boosts.length ? view.boosts : null;
+    const x = 10, y = 62, h = boosts ? 120 : 100;
+    if (this.R.status.h !== h) { this.R.status.h = h; this.rects.status.h = h * this.k; }
+    kit.panel(x, y, 292, h, COL.dim, 0.86);
+    this.miniShip(s, x + 36, y + 36, t);
+    // HULL
+    const hf = clamp(fin(s.hp) / Math.max(1, fin(s.maxHp, 1)), 0, 1);
+    const hcol = hullColor(hf, t);
+    kit.text(hf < 0.3 ? 'LOW' : 'HULL', x + 72, y + 18, 14, hf < 0.3 ? hcol : COL.label, 'left', 700);
+    kit.bar(x + 122, y + 12.5, 110, 11, hf, hcol);
+    kit.text(this.num('hp', Math.ceil(Math.max(0, fin(s.hp)))), x + 284, y + 18, 14, hcol, 'right', 700);
+    // FORE and AFT, scaled to the biggest an arc can ever be
+    const cap = fin(s.shCap), big = Math.max(1, cap * FOCUS_SHARE.fore);
+    if (s.oneArc) this.arcRow('SHIELD', 'nose', x, y + 40, fin(s.shFore), fin(s.capFore, cap), Math.max(1, cap), false, cap > 0);
     else {
-      arcRow('FORE', A.fore, A.capF, py + 44 * k, focus === 'fore');
-      arcRow('AFT', A.aft, A.capA, py + 60 * k, focus === 'aft');
+      this.arcRow('FORE', 'nose', x, y + 40, fin(s.shFore), fin(s.capFore), big, s.focus === 'fore', cap > 0);
+      this.arcRow('AFT', 'tail', x, y + 62, fin(s.shAft), fin(s.capAft), big, s.focus === 'aft', cap > 0);
     }
-    // armor and statuses
-    this.text(`ARMOR ${Math.round(finite(s.armor) * 100)}%`, px + 9 * k, py + 80 * k, 10, '#c9d3e6', 'left', 700);
-    const sts = statusList(s, this._st);
-    let x = px + 84 * k;
-    for (const [id, word] of sts) {
-      if (x > px + pw - 20 * k) break;
-      this.text(word, x, py + 80 * k, 9.5, STATUS_COL[id], 'left', 700);
-      x += c.measureText(word).width + 6 * k;
+    // ARMOR and status chips
+    kit.icon('armor', x + 15, y + 84, 14, COL.armor);
+    kit.text(this.num('armor', Math.round(fin(s.armor) * 100), 'ARMOR ', '%'), x + 26, y + 84, 14, COL.armor, 'left', 700);
+    this.statusChips(s, x + 122, y + 84, x + 286);
+    if (boosts) {
+      let bx = x + 16;
+      for (const b of boosts) {
+        const icon = BOOST_ICON[b.id] || 'star';
+        const popping = b.id === 'stuffing' && this.pillowPop > 0;
+        const pop = popping ? 1 + this.pillowPop * 2 : 1;
+        c.globalAlpha = b.on && !popping ? 1 : 0.35;
+        kit.icon(icon, bx, y + 106, 16 * pop, b.on ? COL.gold : COL.label);
+        c.globalAlpha = 1;
+        if (!b.on) { c.beginPath(); c.moveTo(bx - 7, y + 113); c.lineTo(bx + 7, y + 99); c.strokeStyle = COL.warn; c.lineWidth = 1.5; c.stroke(); }
+        bx += 24;
+      }
     }
-    if (s.invuln > 0) this.text('SAFE', px + pw - 9 * k, py + 80 * k, 9.5, '#8dffa8', 'right', 700);
   }
 
-  // ------------------------------------------------------------ world-anchored overlays
+  arcRow(label, icon, x, y, charge, cap, big, focused, has) {
+    const kit = this.kit, c = this.ctx;
+    const empty = has && charge <= 0.5;
+    kit.text(label, x + 72, y, 14, COL.label, 'left', 700);
+    // the wedge icon sits after the longer label (FORE) on both rows, and the bar starts after it: nothing overlaps
+    const ix = x + 72 + kit.measure(label === 'SHIELD' ? 'SHIELD' : 'FORE', 14, 700) + 8;
+    kit.icon(icon, ix, y, 10, COL.shield, focused ? FILL : undefined);
+    const bh = focused ? 14 : 11, by = y - bh / 2, bx = Math.max(x + 122, ix + 9), bw = x + 232 - bx;
+    if (!has) { kit.bar(bx, y - 5.5, bw, 11, 0, COL.shield); kit.text('NONE', x + 284, y, 14, COL.dim, 'right', 700); return; }
+    if (empty) {
+      c.beginPath(); c.roundRect(bx, by, bw, bh, bh / 2); c.setLineDash(DASH45); c.strokeStyle = COL.shieldDown; c.lineWidth = 1.5; c.stroke(); c.setLineDash(NODASH);
+      kit.text('DOWN', x + 284, y, 14, COL.shieldDown, 'right', 700);
+      return;
+    }
+    kit.bar(bx, by, bw, bh, charge / big, COL.shield);
+    const tx = bx + bw * clamp(cap / big, 0, 1);
+    c.beginPath(); c.moveTo(tx, by - 2); c.lineTo(tx, by + bh + 2); c.strokeStyle = '#ffffff'; c.lineWidth = 1.5; c.stroke();
+    if (focused) kit.text('FOCUS', x + 284, y, 12, COL.shield, 'right', 700);
+  }
 
-  groundArc(scene, V, x, y, r, a0, a1, color, width = 1.5, dash = null, alpha = 1) {
-    const c = this.ctx, o = O1;
+  statusChips(s, x, y, xMax) {
+    const kit = this.kit;
+    const on = this._on || (this._on = []);
+    on.length = 0;
+    if (s.burnT > 0) on.push('burn');
+    if ((s.bubStage || 0) > 0 || s.bubT > 0) on.push('bubbled');
+    if (s.stunT > 0) on.push('stun');
+    if (s.jamT > 0) on.push('jammed');
+    let xx = x;
+    for (let i = 0; i < on.length; i++) {
+      const id = on[i], word = id === 'bubbled' && s.bubStage >= 3 ? 'TRAPPED' : STATUS_WORD[id];
+      const rest = (on.length - i - 1) * 18;
+      const ww = 16 + kit.measure(word, 14, 700) + 8;
+      kit.icon(id, xx + 7, y, 14, STATUS_COLOR[id]);
+      if (xx + ww + rest <= xMax) { kit.text(word, xx + 16, y, 14, STATUS_COLOR[id], 'left', 700); xx += ww; } else xx += 18;
+    }
+  }
+
+  // Mini ship: the hull silhouette with the same FORE / AFT gauge as the world (3.4, 3.6.1), nose right.
+  miniShip(s, cx, cy, t) {
+    const c = this.ctx;
+    const pts = SIL[SIL_OF[s.hullId || s.model] || 'tri'], sc = 0.36 * (s.cls === 3 ? 1.08 : 1);
     c.beginPath();
-    const n = Math.max(6, Math.ceil(Math.abs(a1 - a0) / (Math.PI * 2) * 48));
-    let started = false;
-    for (let i = 0; i <= n; i++) {
-      const a = a0 + ((a1 - a0) * i) / n;
-      scene.project(V, x + Math.cos(a) * r, y + Math.sin(a) * r, 0, o);
-      if (!o.ok) { started = false; continue; }
-      if (started) c.lineTo(o.x, o.y); else { c.moveTo(o.x, o.y); started = true; }
+    for (let i = 0; i < pts.length; i += 2) { const px = cx + pts[i] * sc, py = cy + pts[i + 1] * sc; if (i) c.lineTo(px, py); else c.moveTo(px, py); }
+    c.closePath();
+    c.fillStyle = '#2b3866'; c.fill();
+    c.lineJoin = 'round'; c.lineWidth = 1.5; c.strokeStyle = '#cfe3ff'; c.stroke();
+    c.beginPath(); c.moveTo(cx - 10, cy); c.lineTo(cx + 12, cy);
+    c.strokeStyle = FACTION_COLOR[s.livery] || FACTION_COLOR.adv; c.lineWidth = 2.5; c.stroke();
+    c.beginPath(); c.arc(cx + 8, cy, 2.4, 0, TAU); c.fillStyle = '#9ff3ff'; c.fill();
+    const cap = fin(s.shCap);
+    if (cap <= 0) return;
+    const f = this.overlays.flash;
+    if (s.oneArc) { this.flatArc(cx, cy, 24, 0, fin(s.shFore), cap, cap, false, f.fore > 0, Math.PI); return; }
+    const big = Math.max(1, cap * FOCUS_SHARE.fore);
+    this.flatArc(cx, cy, 24, 0, fin(s.shFore), fin(s.capFore), big, s.focus === 'fore', f.fore > 0);
+    this.flatArc(cx, cy, 24, Math.PI, fin(s.shAft), fin(s.capAft), big, s.focus === 'aft', f.aft > 0);
+  }
+  flatArc(cx, cy, r, a, charge, cap, big, focused, flash, half = Math.PI * 75 / 180) {
+    const c = this.ctx, hs = half;
+    c.lineCap = 'round';
+    c.beginPath(); c.arc(cx, cy, r, a - hs, a + hs);
+    if (charge <= 0.5) { c.setLineDash(DASH45); c.strokeStyle = COL.shieldDown; } else c.strokeStyle = 'rgba(90,200,255,0.22)';
+    c.lineWidth = 2; c.stroke(); c.setLineDash(NODASH);
+    const sw = hs * clamp(charge / big, 0, 1);
+    if (sw > 0.003) { c.beginPath(); c.arc(cx, cy, r, a - sw, a + sw); c.strokeStyle = flash ? '#ffffff' : COL.shield; c.lineWidth = focused ? 6 : 4; c.stroke(); }
+    const cf = hs * clamp(cap / big, 0, 1);
+    if (cf > 0.02 && cf < Math.PI - 0.01) for (let j = -1; j <= 1; j += 2) {
+      const e = a + j * cf;
+      c.beginPath(); c.moveTo(cx + Math.cos(e) * (r - 4), cy + Math.sin(e) * (r - 4)); c.lineTo(cx + Math.cos(e) * (r + 4), cy + Math.sin(e) * (r + 4));
+      c.strokeStyle = '#ffffff'; c.lineWidth = 1.5; c.stroke();
     }
-    c.globalAlpha = alpha; c.strokeStyle = color; c.lineWidth = width * this.k;
-    c.setLineDash(dash ? dash.map((d) => d * this.k) : []);
-    c.stroke(); c.setLineDash([]); c.globalAlpha = 1;
-  }
-  groundCircle(scene, V, x, y, r, color, width = 1.5, dash = null, alpha = 1, frac = 1) {
-    this.groundArc(scene, V, x, y, r, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * frac, color, width, dash, alpha);
-  }
-
-  edgeArrow(V, sx, sy, wx, wy, color, label, size = 1) {
-    const c = this.ctx, k = this.k;
-    const a = Math.atan2(wy - sy, wx - sx);
-    const cx = V.x + V.w / 2, cy = V.y + V.h / 2;
-    const m = 34 * k;
-    const hw = V.w / 2 - m, hh = V.h / 2 - m * 1.6;
-    const t = Math.min(hw / Math.max(1e-3, Math.abs(Math.cos(a))), hh / Math.max(1e-3, Math.abs(Math.sin(a))));
-    const x = cx + Math.cos(a) * t, y = cy + Math.sin(a) * t;
-    c.save(); c.translate(x, y); c.rotate(a);
-    c.beginPath(); c.moveTo(13 * k * size, 0); c.lineTo(-7 * k * size, -8 * k * size); c.lineTo(-3 * k * size, 0); c.lineTo(-7 * k * size, 8 * k * size); c.closePath();
-    c.fillStyle = color; c.fill(); c.lineWidth = 2 * k; c.strokeStyle = 'rgba(5,8,22,0.8)'; c.stroke();
-    c.restore();
-    if (label) this.outlined(label, x - Math.cos(a) * 26 * k, y - Math.sin(a) * 22 * k, 10.5, color);
-  }
-
-  // The fore/aft gauge on the flight plane (70 3.6.1, simplified): two 150 degree arcs filling from their centres.
-  arcGauge(scene, V, sh, r, alpha = 1, pulseFacing = null, t = 0) {
-    if (!(sh.shCap > 0 || sh.maxShield > 0)) return;
-    const A = arcs(sh), big = arcScale(sh), half = (75 * Math.PI) / 180;
-    const one = (centre, val, cap, focused, arcName) => {
-      const span = sh.oneArc ? Math.PI : half;
-      const pulse = pulseFacing === arcName ? 0.7 + 0.3 * Math.sin(t * 8) : 1;
-      this.groundArc(scene, V, sh.x, sh.y, r, centre - span, centre + span, val > 0.5 ? 'rgba(90,200,255,0.22)' : '#ff9a7a', 2, val > 0.5 ? null : [4, 5], alpha * pulse);
-      const f = Math.min(1, val / big) * span;
-      if (f > 0.01) this.groundArc(scene, V, sh.x, sh.y, r, centre - f, centre + f, SHIELD, focused ? 6 : 4, null, alpha * pulse);
-      if (cap > 0) {
-        const cf = Math.min(1, cap / big) * span;
-        for (const e of [centre - cf, centre + cf]) this.groundArc(scene, V, sh.x, sh.y, r, e - 0.02, e + 0.02, '#ffffff', 5, null, alpha * 0.8);
-      }
-    };
-    one(sh.a, A.fore, A.capF, sh.focus === 'fore', 'fore');
-    if (!sh.oneArc) one(sh.a + Math.PI, A.aft, A.capA, sh.focus === 'aft', 'aft');
+    if (focused) for (let j = -1; j <= 1; j++) {
+      const e = a + j * hs * 0.55, ox = Math.cos(e), oy = Math.sin(e), px = cx + ox * (r + 7), py = cy + oy * (r + 7);
+      c.beginPath(); c.moveTo(px - ox * 2 - oy * 3, py - oy * 2 + ox * 3); c.lineTo(px + ox * 2, py + oy * 2); c.lineTo(px - ox * 2 + oy * 3, py - oy * 2 - ox * 3);
+      c.strokeStyle = COL.shield; c.lineWidth = 1.5; c.stroke();
+    }
   }
 
-  overlays(pl, w, s, scene, fr, helm, guns) {
-    const c = this.ctx, k = this.k, V = pl.view;
-    const o = O1, o2 = O2;
-    const inView = (p) => p.ok && p.x > V.x - 20 && p.x < V.x + V.w + 20 && p.y > V.y - 20 && p.y < V.y + V.h + 20;
-    const dfmt = (d) => (d >= 1000 ? (d / 1000).toFixed(1) + 'k' : String(Math.round(d / 10) * 10));
-    const dTo = (x, y) => Math.hypot(x - s.x, y - s.y);
+  // ------------------------------------------------------------ radar (3.5)
 
-    // planets
-    for (const p of w.planets) {
-      scene.project(V, p.x, p.y + p.radius * 0.95, 0, o);
-      const F = FACTIONS[p.faction];
-      if (inView(o)) {
-        this.outlined(p.name, o.x, o.y + 14 * k, 14, '#fff');
-        if (w.c) this.outlined(`${F.short} · ${tierOf(w.c, p.faction)}${w.c.homePort === p.id ? ' · HOME' : ''}`, o.x, o.y + 31 * k, 10, F.color);
-      }
-      if (w.nearPlanet === p) this.groundCircle(scene, V, p.x, p.y, p.radius + 520, F.color, 1.5, [6, 8], 0.5);
+  radar(s, F) {
+    const c = this.ctx, kit = this.kit, w = F.w, hint = F.hint, t = F.time;
+    const cx = this.Wu - 84, cy = 136, r = 68;
+    const pips = fin(F.radarPips(s)), jam = s.jamT > 0;
+    const range = fin(radarRange(s), 1300 + 600 * pips), sc = r / range;   // a mission cloud halves it (30 2.5)
+    c.save();
+    c.beginPath(); c.arc(cx, cy, r, 0, TAU); c.fillStyle = 'rgba(8,14,34,0.86)'; c.fill();
+    c.clip();
+    c.strokeStyle = 'rgba(120,200,255,0.16)'; c.lineWidth = 1;
+    c.beginPath(); c.arc(cx, cy, r * 0.5, 0, TAU); c.moveTo(cx - r, cy); c.lineTo(cx + r, cy); c.moveTo(cx, cy - r); c.lineTo(cx, cy + r); c.stroke();
+    // sweep: a pre-rendered wedge, rotated
+    const sw = this.sweepSprite();
+    if (sw) { c.save(); c.translate(cx, cy); c.rotate(t * 2.2); c.drawImage(sw, -r, -r, r * 2, r * 2); c.restore(); }
+    // sun, planets (clamped to the rim), asteroids
+    const sun = clampR(-s.x * sc, -s.y * sc, r - 5);
+    this.blipDot(cx + sun.x, cy + sun.y, 3.5, '#ffd84a');
+    for (const p of w.planets || NOLIST) {
+      const v = clampR((p.x - s.x) * sc, (p.y - s.y) * sc, r - 6);
+      const col = FACTIONS[p.faction]?.color || COL.neutral;
+      const near = v.in ? 4.5 : 3.2;
+      c.fillStyle = col;
+      c.beginPath(); c.arc(cx + v.x, cy + v.y, near, 0, TAU);
+      c.arc(cx + v.x - near * 0.75, cy + v.y - near * 0.85, near * 0.42, 0, TAU);
+      c.arc(cx + v.x + near * 0.75, cy + v.y - near * 0.85, near * 0.42, 0, TAU); c.fill();
+      const pv = F.view?.planets?.[p.id];
+      if (pv?.role === 'ally') { c.beginPath(); c.arc(cx + v.x, cy + v.y, near + 2.2, 0, TAU); c.strokeStyle = COL.objective; c.lineWidth = 1.2; c.stroke(); }
+      if (pv?.home) kit.icon('house', cx + v.x, cy + v.y - near - 5, 8, COL.objective);
     }
-    if (Math.hypot(s.x, s.y) < (SUN.heatR || 760) + 1500) this.groundCircle(scene, V, 0, 0, SUN.heatR || 760, '#ff8a3d', 2, [10, 8], 0.6);
-    if (Math.hypot(s.x, s.y) > WORLD_R - 2500) this.groundCircle(scene, V, 0, 0, WORLD_R, '#8ea0ff', 2, [14, 10], 0.5);
-
-    // the objective point (the mission hint, or the legacy quest)
-    const pt = objectivePoint(w, fr.hint);
-    if (pt) {
-      const pulse = 1 + Math.sin(fr.time * 4) * 0.12;
-      const rr = (fr.hint && fr.hint.radius) || 150;
-      this.groundCircle(scene, V, pt.x, pt.y, rr * pulse, '#ffe27a', 2.5);
-      scene.project(V, pt.x, pt.y, 0, o);
-      if (inView(o)) this.outlined('MISSION', o.x, o.y, 12, '#ffe27a');
-      else this.edgeArrow(V, s.x, s.y, pt.x, pt.y, '#ffe27a', `MISSION ${dfmt(dTo(pt.x, pt.y))}`, 1.25);
+    if (w.asteroids) for (const a of w.asteroids) {
+      const dx = (a.x - s.x) * sc, dy = (a.y - s.y) * sc;
+      if (dx * dx + dy * dy < (r - 3) * (r - 3)) { c.fillStyle = 'rgba(140,132,150,0.55)'; c.fillRect(cx + dx - 0.8, cy + dy - 0.8, 1.6, 1.6); }
     }
-    const q = w.c && w.c.quest;
-    if (q && q.type === 'recon' && q.beacons) {
-      const a = w.planets.find((p) => p.id === q.anchor);
-      if (a) q.beacons.forEach((b, i) => {
-        const bx = a.x + b.ox, by = a.y + b.oy;
-        this.groundCircle(scene, V, bx, by, 330, b.done ? '#7dff8a' : '#9ff3ff', 2, b.done ? null : [8, 6], b.done ? 0.35 : 0.9);
-        if (!b.done && b.prog > 0) this.groundCircle(scene, V, bx, by, 300, '#ffe27a', 5, null, 1, b.prog);
-        scene.project(V, bx, by, 0, o);
-        if (inView(o)) this.outlined(b.done ? 'SCANNED' : `LISTENING POST ${i + 1}`, o.x, o.y, 11, b.done ? '#7dff8a' : '#9ff3ff');
-      });
+    // mission pickups, mines, hostile rockets
+    const mk = hint && Array.isArray(hint.markers) ? hint.markers : NOLIST;
+    for (const m of mk) if (m && m.kind === 'pickup') {
+      const dx = (m.x - s.x) * sc, dy = (m.y - s.y) * sc;
+      if (dx * dx + dy * dy < (r - 3) * (r - 3)) this.plusBlip(cx + dx, cy + dy, 3.5, COL.pickup);
     }
-    // nearest planets (helm navigation aid)
-    if (helm) {
-      const near = w.planets.slice().sort((a, b) => dTo(a.x, a.y) - dTo(b.x, b.y)).slice(0, 3);
-      for (const p of near) {
-        scene.project(V, p.x, p.y, 0, o);
-        if (!inView(o)) this.edgeArrow(V, s.x, s.y, p.x, p.y, FACTIONS[p.faction].color, `${p.name} ${dfmt(dTo(p.x, p.y))}`, 0.85);
-      }
+    if (pips >= 2 && w.kegs) for (const k of w.kegs) if (k.mine) {
+      const dx = (k.x - s.x) * sc, dy = (k.y - s.y) * sc;
+      if (dx * dx + dy * dy < (r * 0.5) * (r * 0.5)) { c.beginPath(); c.moveTo(cx + dx - 2.5, cy + dy - 2.5); c.lineTo(cx + dx + 2.5, cy + dy + 2.5); c.moveTo(cx + dx + 2.5, cy + dy - 2.5); c.lineTo(cx + dx - 2.5, cy + dy + 2.5); c.strokeStyle = '#ffb02e'; c.lineWidth = 1.5; c.stroke(); }
     }
-
-    // ships: hull bar, split shield bar (left AFT, right FORE), names, ram warnings
-    const rr = radarRange(s);
-    const targets = fr.hint && fr.hint.targets;
+    if (w.rockets) for (const k of w.rockets) if (k && k.team !== 'P') {
+      const dx = (k.x - s.x) * sc, dy = (k.y - s.y) * sc;
+      if (dx * dx + dy * dy < (r - 2) * (r - 2)) this.blipDot(cx + dx, cy + dy, 1.6, '#ffb02e');
+    }
+    // ships
+    const targets = hint && Array.isArray(hint.targets) ? hint.targets : null, protect = hint && Array.isArray(hint.protect) ? hint.protect : null;
+    const objN = hint ? fin(hint.objN, targets ? targets.length : 0) : 0;
     for (const sh of w.ships) {
-      if (!sh.alive || sh === s) continue;
-      scene.project(V, sh.x, sh.y, 0, o);
-      const d = dTo(sh.x, sh.y);
-      const tagged = (targets && targets.includes(sh.id)) || sh.tag === 'obj';
-      if (!inView(o)) {
-        if (tagged && d < rr * 1.5) this.edgeArrow(V, s.x, s.y, sh.x, sh.y, '#ff9a7a', 'TARGET', 0.9);
-        else if (isThreat(sh) && d < rr) this.edgeArrow(V, s.x, s.y, sh.x, sh.y, '#ff5a4a', sh.boss ? 'BOSS' : sh.tele && sh.tele.kind === 'ram' ? '!!' : null, sh.boss ? 1.1 : sh.tele && sh.tele.kind === 'ram' ? 1.4 : 0.7);
-        continue;
-      }
-      scene.project(V, sh.x, sh.y - sh.radius, 14, o2);
-      const bw = Math.max(34, sh.radius * 1.1) * k, by = o2.y - 14 * k;
-      const hf = sh.maxHp ? sh.hp / sh.maxHp : 0;
-      if (sh.team === 'E') {
-        this.bar(o.x - bw / 2, by, bw, 4.5 * k, hf, '#ff5a4a', 'rgba(0,0,0,0.5)');
-        if ((sh.shCap || sh.maxShield) > 0 && d < rr) {
-          const A = arcs(sh), big = arcScale(sh), hw = bw / 2 - 1 * k;
-          if (sh.oneArc) this.bar(o.x - bw / 2, by - 6 * k, bw, 3.5 * k, A.fore / big, SHIELD, 'rgba(0,0,0,0.5)');
-          else {
-            this.bar(o.x - bw / 2, by - 6 * k, hw, 3.5 * k, A.aft / big, SHIELD, 'rgba(0,0,0,0.5)');
-            this.bar(o.x + 1 * k, by - 6 * k, hw, 3.5 * k, A.fore / big, SHIELD, 'rgba(0,0,0,0.5)');
-          }
-        }
-        if (sh.boss || tagged) this.outlined(sh.name || '', o.x, by - 16 * k, 11, '#ffb3a6');
-        if ((sh.stunT ?? sh.stun ?? 0) > 0) this.outlined('???', o.x, by - 28 * k, 13, '#fff27a');
-        if (sh.tele && sh.tele.kind === 'ram' && Math.sin(fr.time * 12) > -0.2) this.outlined('!! RAMMING', o.x, by - 40 * k, 14, '#ff5a4a');
-        if (sh.barrier) this.outlined('SHIELDED', o.x, by + 14 * k, 10, '#ffe9a8');
+      if (!sh.alive || sh === s || sh.gone) continue;
+      const dx = (sh.x - s.x) * sc, dy = (sh.y - s.y) * sc;
+      if (dx * dx + dy * dy > (r - 3) * (r - 3)) continue;
+      const x = cx + dx, y = cy + dy;
+      const ti = idx(targets, sh.id), prot = idx(protect, sh.id) >= 0;
+      const struct = sh.immovable || sh.type === 'turret' || sh.type === 'outpost' || sh.type === 'gen';
+      const col = sh.team === 'E' ? COL.enemy : sh.team === 'P' ? COL.ally : COL.neutral;
+      if (struct) { const q = sh.type === 'gen' ? 3 : 5; c.fillStyle = col; c.fillRect(x - q / 2, y - q / 2, q, q); }
+      else if (sh.team === 'E') {
+        const q = sh.boss ? 8 : 5;
+        diamondPath(c, x, y, q / 2 + 0.5); c.fillStyle = COL.enemy; c.fill();
+        if (sh.boss) { c.beginPath(); c.arc(x, y, q / 2 + 3, 0, TAU); c.strokeStyle = COL.enemy; c.lineWidth = 1.2; c.stroke(); }
       } else if (sh.team === 'P') {
-        this.outlined('ALLY', o.x, by, 9.5, '#7dff8a');
-        this.bar(o.x - bw / 2, by + 7 * k, bw, 3.5 * k, hf, '#7dff8a', 'rgba(0,0,0,0.5)');
-      } else if (d < 1400) {
-        this.outlined(sh.yielded ? 'GAVE UP' : FACTIONS[sh.faction]?.short || '', o.x, by, 9.5, '#aab3c5');
-      }
+        c.beginPath(); c.arc(x, y, 2.25, 0, TAU); c.fillStyle = COL.ally; c.fill();
+        if (prot) { c.beginPath(); c.arc(x, y, 4.5, 0, TAU); c.strokeStyle = COL.ally; c.lineWidth = 1.2; c.stroke(); }
+      } else { c.beginPath(); c.arc(x, y, 2, 0, TAU); c.strokeStyle = COL.neutral; c.lineWidth = 1.2; c.stroke(); }
+      if (ti >= 0 && ti < objN) { c.strokeStyle = COL.objective; c.lineWidth = 1.2; c.strokeRect(x - 5, y - 5, 10, 10); }
     }
-
-    if (!s.alive) return;
-    this.arcGauge(scene, V, s, s.radius * 1.8, 1);
-    scene.project(V, s.x, s.y, 0, o);
-    const sx = o.x, sy = o.y;
-
-    // helm: coasting trajectory, commanded heading, hail prompt
-    if (helm) {
-      const B = this.pathBuf;
-      c.beginPath(); c.moveTo(sx, sy);
-      let lx = null, ly = 0;
-      for (let i = 0; i < this.pathN; i += 2) { scene.project(V, B[i * 2], B[i * 2 + 1], 0, o2); if (o2.ok) { c.lineTo(o2.x, o2.y); lx = o2.x; ly = o2.y; } }
-      c.setLineDash([7 * k, 7 * k]); c.lineDashOffset = -fr.time * 30;
-      c.strokeStyle = this.pathHit ? '#ff9a7a' : 'rgba(150,225,255,0.85)'; c.lineWidth = 2 * k; c.stroke(); c.setLineDash([]);
-      if (lx != null && this.pathHit) this.outlined(this.pathHit.kind === 'sun' ? 'SUN!' : 'IMPACT', lx, ly - 12 * k, 11, '#ff9a7a');
-      if (s.ctl && s.ctl.heading != null) {
-        const a = s.ctl.heading, r1 = s.radius + 26, r2 = s.radius + 44;
-        scene.project(V, s.x + Math.cos(a) * r1, s.y + Math.sin(a) * r1, 0, o); scene.project(V, s.x + Math.cos(a) * r2, s.y + Math.sin(a) * r2, 0, o2);
-        c.beginPath(); c.moveTo(o.x, o.y); c.lineTo(o2.x, o2.y); c.strokeStyle = ROLE_COLOR.helm; c.lineWidth = 3 * k; c.stroke();
-      }
-      if (canHail(w)) this.outlined(`Press ${keyFor(pl.device, 'hail')} to hail ${w.nearPlanet.name}`, V.x + V.w / 2, V.y + V.h * 0.7, 17, '#fff');
-      else if (w.nearPlanet && w.hostilesNear) this.outlined("Can't dock: enemies near", V.x + V.w / 2, V.y + V.h * 0.7, 14, '#ff9a7a');
+    // the objective point, clamped to the rim and rotating
+    const pt = hint && hint.point;
+    if (pt && Number.isFinite(pt.x) && Number.isFinite(pt.y)) {
+      const v = clampR((pt.x - s.x) * sc, (pt.y - s.y) * sc, r - 6);
+      c.save(); c.translate(cx + v.x, cy + v.y); c.rotate(t * 2);
+      c.fillStyle = COL.objective; c.fillRect(-3.5, -3.5, 7, 7); c.strokeStyle = 'rgba(5,8,22,0.8)'; c.lineWidth = 1; c.strokeRect(-3.5, -3.5, 7, 7); c.restore();
     }
-
-    // weapons: aim line, reticle, lock, part diamonds (RADAR decides how many, 70 3.6.4)
-    if (guns) {
-      const range = finite(gunReach(s), 0) || 500;
-      const a = s.rawAim ?? s.a;
-      const lock = w.lock && w.lock.alive ? w.lock : null;
-      const safety = fr.hint && fr.hint.holdFire;
-      scene.project(V, s.x + Math.cos(a) * (s.radius + 20), s.y + Math.sin(a) * (s.radius + 20), 0, o);
-      scene.project(V, s.x + Math.cos(a) * range, s.y + Math.sin(a) * range, 0, o2);
-      c.beginPath(); c.moveTo(o.x, o.y); c.lineTo(o2.x, o2.y);
-      c.setLineDash([3 * k, 9 * k]); c.strokeStyle = 'rgba(255,140,120,0.55)'; c.lineWidth = 1.5 * k; c.stroke(); c.setLineDash([]);
-      if (!lock) {
-        c.beginPath(); c.arc(o2.x, o2.y, 10 * k, 0, 7); c.moveTo(o2.x - 15 * k, o2.y); c.lineTo(o2.x + 15 * k, o2.y); c.moveTo(o2.x, o2.y - 15 * k); c.lineTo(o2.x, o2.y + 15 * k);
-        if (safety) { c.moveTo(o2.x - 9 * k, o2.y - 9 * k); c.lineTo(o2.x + 9 * k, o2.y + 9 * k); }
-        c.strokeStyle = safety ? '#8ea0cc' : ROLE_COLOR.weapons; c.lineWidth = 2 * k; c.stroke();
-        if (s.jamT > 0) this.outlined('JAMMED', o2.x, o2.y + 22 * k, 11, STATUS_COL.jammed);
-      } else {
-        const facing = Math.abs(Math.atan2(Math.sin(Math.atan2(s.y - lock.y, s.x - lock.x) - lock.a), Math.cos(Math.atan2(s.y - lock.y, s.x - lock.x) - lock.a))) <= Math.PI / 2 ? 'fore' : 'aft';
-        this.arcGauge(scene, V, lock, lock.radius * 1.45, 0.9, facing, fr.time);
-        scene.project(V, lock.x, lock.y, 0, o);
-        scene.project(V, lock.x + lock.radius * 1.75, lock.y, 0, o2);
-        const r = Math.max(16 * k, Math.abs(o2.x - o.x));
-        const inR = Math.hypot(lock.x - s.x, lock.y - s.y) < range;
-        const colr = inR ? '#ffe27a' : '#ff9a7a';
-        c.strokeStyle = colr; c.lineWidth = 2.5 * k;
-        const rot = fr.time * 1.5;
-        for (let i = 0; i < 4; i++) { c.beginPath(); c.arc(o.x, o.y, r, rot + i * Math.PI / 2 + 0.25, rot + (i + 1) * Math.PI / 2 - 0.25); c.stroke(); }
-        if (!inR) this.outlined('OUT OF RANGE', o.x, o.y + r + 12 * k, 10, '#ff9a7a');
-        const sub = s.ctl ? s.ctl.sub : null;
-        const showAll = radarPips(s) >= 2;
-        for (const st of lock.stations || []) {
-          const id = stId(st);
-          const sel = !!sub && (id === sub || (sub === 'weapons' && (id === 'guns' || id === 'heavy')) || st.kind === sub);
-          if (!sel && !showAll) continue;
-          const p = localToWorld(lock, st.lx, st.ly, LW);
-          scene.project(V, p.x, p.y, 6, o2);
-          c.beginPath(); c.moveTo(o2.x, o2.y - 5 * k); c.lineTo(o2.x + 5 * k, o2.y); c.lineTo(o2.x, o2.y + 5 * k); c.lineTo(o2.x - 5 * k, o2.y); c.closePath();
-          if (st.offline) { c.strokeStyle = '#ff5a4a'; c.lineWidth = 1.5 * k; c.stroke(); } else { c.fillStyle = sel ? '#ffe27a' : 'rgba(255,255,255,0.55)'; c.fill(); }
-          if (sel) { c.strokeStyle = '#fff'; c.lineWidth = 1.5 * k; c.stroke(); }
-        }
-        this.outlined(`AIM: ${SUB_LABEL[sub] || (sub ? String(sub).toUpperCase() : 'HULL')}`, o.x, o.y - r - 14 * k, 10.5, '#ffe27a');
-      }
+    // us
+    c.save(); c.translate(cx, cy); c.rotate(fin(s.a));
+    c.beginPath(); c.moveTo(6.5, 0); c.lineTo(-4.5, -4.5); c.lineTo(-2.5, 0); c.lineTo(-4.5, 4.5); c.closePath(); c.fillStyle = '#ffffff'; c.fill(); c.restore();
+    // static at zero RADAR or while jammed (no Math.random in the hot path: a cheap time hash)
+    if (pips === 0 || jam) {
+      c.fillStyle = jam ? 'rgba(199,166,255,0.22)' : 'rgba(160,190,255,0.18)';
+      const seed = Math.floor(t * 20);
+      for (let i = 0; i < 60; i++) { const h1 = hash(seed * 131 + i * 7), h2 = hash(seed * 17 + i * 13); c.fillRect(cx - r + h1 * r * 2, cy - r + h2 * r * 2, 3, 1.5); }
     }
+    c.restore();
+    c.beginPath(); c.arc(cx, cy, r, 0, TAU); c.strokeStyle = 'rgba(90,209,255,0.75)'; c.lineWidth = 1.5; c.stroke();
+    c.beginPath(); c.arc(cx, cy, r + 3, 0, TAU); c.strokeStyle = 'rgba(90,209,255,0.18)'; c.lineWidth = 1; c.stroke();
+    if (this._radarR !== range) { this._radarR = range; this._radarS = `RADAR ${(range / 1000).toFixed(1)}k`; }
+    const cap = jam ? 'RADAR JAMMED' : pips === 0 ? 'RADAR LOW' : this._radarS;
+    kit.text(cap, cx, 216, 14, jam ? STATUS_COLOR.jammed : pips === 0 ? COL.warn : COL.dim, 'center', 700);
+  }
+  blipDot(x, y, r, col) { const c = this.ctx; c.beginPath(); c.arc(x, y, r, 0, TAU); c.fillStyle = col; c.fill(); }
+  plusBlip(x, y, s, col) { const c = this.ctx; c.beginPath(); c.moveTo(x - s, y); c.lineTo(x + s, y); c.moveTo(x, y - s); c.lineTo(x, y + s); c.strokeStyle = col; c.lineWidth = 1.6; c.stroke(); }
+  sweepSprite() {
+    if (this._sweep !== undefined && this._sweep !== null) return this._sweep;
+    const n = Math.max(32, Math.round(136 * this.k * this.dpr));
+    const cv = typeof OffscreenCanvas !== 'undefined' ? new OffscreenCanvas(n, n) : typeof document !== 'undefined' ? Object.assign(document.createElement('canvas'), { width: n, height: n }) : null;
+    const g = cv && cv.getContext('2d');
+    if (!g || typeof g.createConicGradient !== 'function') return (this._sweep = false);
+    const grad = g.createConicGradient(0, n / 2, n / 2);
+    grad.addColorStop(0, 'rgba(90,209,255,0)'); grad.addColorStop(0.88, 'rgba(90,209,255,0)'); grad.addColorStop(1, 'rgba(90,209,255,0.32)');
+    g.fillStyle = grad; g.fillRect(0, 0, n, n);
+    return (this._sweep = cv);
+  }
 
-    // floating texts
-    for (const t of this.texts) {
-      scene.project(V, t.x, t.y, 20 + t.t * 40, o);
-      if (!inView(o)) continue;
-      c.globalAlpha = Math.max(0, Math.min(1, (t.life - t.t) * 2));
-      this.outlined(t.str, o.x, o.y, t.size, t.color);
+  // ------------------------------------------------------------ under-bar slot (3.14)
+
+  underBar(F) {
+    const hint = F.hint, kit = this.kit, c = this.ctx, t = F.time;
+    if (!hint) return;
+    const cx = this.Wu / 2;
+    const susp = fin(hint.susp) > 0 || this.spotted > 0;
+    const tm = hint.timer && typeof hint.timer === 'object' ? hint.timer : null;
+    if (tm) {
+      const x = susp ? cx - 216 : cx - 106, y = 60, w = 212, h = 24;
+      const col = TIMER_COLOR[tm.kind] || COL.objective, left = fin(tm.left);
+      const urgent = tm.kind !== 'bonus' && left <= 10;
+      const a = urgent ? 0.6 + 0.4 * (0.5 + 0.5 * Math.cos(t * TAU * 2)) : 1;
+      c.globalAlpha = a;
+      c.beginPath(); c.roundRect(x, y, w, h, 12); c.fillStyle = 'rgba(8,12,30,0.92)'; c.fill(); c.lineWidth = 1.5; c.strokeStyle = col; c.stroke();
+      kit.icon(tm.kind === 'bonus' ? 'star' : tm.kind === 'pressure' ? 'hourglass' : 'clock', x + 15, y + 12, 15, col);
+      const label = typeof tm.label === 'string' && tm.label ? tm.label : tm.kind === 'bonus' ? 'BONUS' : tm.kind === 'pressure' ? '' : 'TIME LEFT';
+      if (label) kit.text(kit.fit(label, 120, 12, 700), x + 28, y + 12.5, 12, col, 'left', 700);
+      kit.text(this.clock(left), x + w - 10, y + 12.5, 18, '#ffffff', 'right', 700);
       c.globalAlpha = 1;
     }
+    if (susp) {
+      const x = tm ? cx + 4 : cx - 85, y = 60, w = 170, h = 24, v = clamp(fin(hint.susp), 0, 1);
+      c.beginPath(); c.roundRect(x, y, w, h, 12); c.fillStyle = 'rgba(8,12,30,0.92)'; c.fill(); c.lineWidth = 1.5; c.strokeStyle = v > 0.6 || this.spotted > 0 ? COL.enemy : COL.ordnance; c.stroke();
+      kit.icon('eye', x + 16, y + 12, 16, this.spotted > 0 ? COL.enemy : COL.ordnance);
+      if (this.spotted > 0 || v >= 1) kit.text('SPOTTED!', x + 36, y + 12.5, 14, COL.enemy, 'left', 700);
+      else {
+        const q = Math.round(v * 16);
+        if (this._suspQ !== q) { this._suspQ = q; this._suspC = mixHex(0xffb02e, 0xff5a4a, q / 16); }
+        kit.bar(x + 36, y + 7, 120, 10, v, this._suspC);
+      }
+    }
   }
 
-  // ------------------------------------------------------------ panels
+  // ------------------------------------------------------------ stack lane: banners and shared messages (3.10, 3.11)
 
-  radar(cx, cy, r, w, s, fr) {
-    const c = this.ctx, k = this.k;
-    const range = radarRange(s);
-    c.beginPath(); c.arc(cx, cy, r, 0, 7); c.fillStyle = 'rgba(8,14,34,0.82)'; c.fill();
-    c.save(); c.clip();
-    c.strokeStyle = 'rgba(120,200,255,0.2)'; c.lineWidth = 1;
-    c.beginPath(); c.arc(cx, cy, r * 0.5, 0, 7); c.moveTo(cx - r, cy); c.lineTo(cx + r, cy); c.moveTo(cx, cy - r); c.lineTo(cx, cy + r); c.stroke();
-    const sw = fr.time * 2.2;
-    const g = c.createConicGradient(sw, cx, cy);
-    g.addColorStop(0, 'rgba(90,209,255,0)'); g.addColorStop(0.92, 'rgba(90,209,255,0)'); g.addColorStop(1, 'rgba(90,209,255,0.3)');
-    c.fillStyle = g; c.fillRect(cx - r, cy - r, r * 2, r * 2);
-    const sc = r / range;
-    const dot = (x, y, col, size, clampEdge, shape = 'dot') => {
-      let dx = (x - s.x) * sc, dy = (y - s.y) * sc;
-      const d = Math.hypot(dx, dy);
-      if (d > r - 3) { if (!clampEdge) return; dx *= (r - 4) / d; dy *= (r - 4) / d; }
-      const X = cx + dx, Y = cy + dy, z = size * k;
-      c.beginPath();
-      if (shape === 'diamond') { c.moveTo(X, Y - z); c.lineTo(X + z, Y); c.lineTo(X, Y + z); c.lineTo(X - z, Y); c.closePath(); c.fillStyle = col; c.fill(); }
-      else if (shape === 'square') { c.fillStyle = col; c.fillRect(X - z, Y - z, z * 2, z * 2); }
-      else if (shape === 'ring') { c.arc(X, Y, z, 0, 7); c.strokeStyle = col; c.lineWidth = 1.2 * k; c.stroke(); }
-      else { c.arc(X, Y, z, 0, 7); c.fillStyle = col; c.fill(); }
-    };
-    dot(0, 0, '#ffd84a', 5, true);
-    for (const p of w.planets) dot(p.x, p.y, FACTIONS[p.faction].color, Math.hypot(p.x - s.x, p.y - s.y) < range ? 4.5 : 2.5, true);
-    for (const a of w.asteroids) dot(a.x, a.y, '#6f6a78', 1.5, false);
-    for (const sh of w.ships) {
-      if (!sh.alive || sh === s) continue;
-      if (sh.team === 'E') dot(sh.x, sh.y, TEAM_COL.E, sh.boss ? 4 : sh.immovable ? 2.8 : 2.6, false, sh.immovable ? 'square' : 'diamond');
-      else if (sh.team === 'P') dot(sh.x, sh.y, TEAM_COL.P, 2.6, false);
-      else dot(sh.x, sh.y, TEAM_COL.N, 2.4, false, 'ring');
-    }
-    for (const m of w.rockets || []) if (m.team === 'E') dot(m.x, m.y, '#ffb02e', 1.6, false);
-    const pt = objectivePoint(w, fr.hint);
-    if (pt) {
-      let dx = (pt.x - s.x) * sc, dy = (pt.y - s.y) * sc;
-      const d = Math.hypot(dx, dy);
-      if (d > r - 6) { dx *= (r - 6) / d; dy *= (r - 6) / d; }
-      c.save(); c.translate(cx + dx, cy + dy); c.rotate(fr.time * 2);
-      c.fillStyle = '#ffe27a'; c.fillRect(-3.5 * k, -3.5 * k, 7 * k, 7 * k); c.restore();
-    }
-    c.save(); c.translate(cx, cy); c.rotate(s.a);
-    c.beginPath(); c.moveTo(6 * k, 0); c.lineTo(-4 * k, -4 * k); c.lineTo(-4 * k, 4 * k); c.closePath(); c.fillStyle = '#fff'; c.fill(); c.restore();
-    const blind = radarPips(s) === 0 || s.jamT > 0;
-    if (blind) {
-      c.fillStyle = 'rgba(160,190,255,0.16)';
-      for (let i = 0; i < 60; i++) c.fillRect(cx - r + Math.random() * r * 2, cy - r + Math.random() * r * 2, 3 * k, 1.5 * k);
+  stackLane(F) {
+    const b = this.banners[0];
+    if (b) this.drawBanner(b, F);
+    else this.drawLane('stack', F);
+  }
+
+  drawBanner(b, F) {
+    const kit = this.kit, c = this.ctx, R = this.R.stack, cx = R.x + R.w / 2, hint = F.hint;
+    const pop = b.t < 0.15 ? 1.12 - 0.8 * b.t : 1;
+    const a = b.t > b.life - 0.3 ? Math.max(0, (b.life - b.t) / 0.3) : Math.min(1, b.t / 0.08 + 0.2);
+    c.globalAlpha = a;
+    c.beginPath(); c.roundRect(R.x + 40, R.y + 4, R.w - 80, R.h - 8, 16); c.fillStyle = 'rgba(5,8,22,0.5)'; c.fill();
+    c.save(); c.translate(cx, R.y + R.h / 2); c.scale(pop, pop); c.translate(-cx, -(R.y + R.h / 2));
+    const y0 = R.y;
+    if (b.kind === 'stage') {
+      if (b.l1 == null) {
+        const n = fin(hint && hint.stage, fin(b.idx) + 1) || 1;
+        b.l1 = `STAGE ${n} OF ${fin(hint && hint.stages, n) || n}`;
+        b.l2 = kit.fit(hint && typeof hint.text === 'string' && hint.text ? hint.text : b.verb ? `${b.verb}!` : '', R.w - 40, 24, 700);
+      }
+      kit.outlined(b.l1, cx, y0 + 30, 14, COL.label);
+      kit.outlined(b.l2, cx, y0 + 60, 24, COL.objective);
+    } else if (b.kind === 'bonus') {
+      if (b.won) kit.outlined(b.l1 || (b.l1 = kit.fit(`BONUS! +${b.gold} gold: ${b.text}`, R.w - 40, 18, 700)), cx, y0 + 49, 18, COL.good);
+      else kit.outlined('Bonus missed.', cx, y0 + 49, 16, COL.dim);
+    } else if (b.kind === 'done') {
+      kit.outlined('MISSION COMPLETE!', cx, y0 + 28, 34, COL.good);
+      const who = FACTIONS[b.giver]?.name;
+      const line = b.line || (b.line = kit.fit(`+${b.gold} gold` + (who && b.repUp ? ` · ${who} like you more` : ''), R.w - 40, 16, 700));
+      kit.outlined(line, cx, y0 + 60, 16, '#ffffff');
+      if (F.n >= 2 && F.opts.reminders !== false) {
+        const txt = 'Want a turn at another station?', chips = F.opts.hints === false || !F.chips ? null : F.chips('crew');
+        const tw = kit.measure(txt, 14, 700);
+        let cw = 0; if (chips) for (const ch of chips) cw += kit.chipWidth(ch, GLYPH) + 4;
+        let x = cx - (20 + tw + 6 + cw) / 2;
+        kit.icon('swap', x + 8, y0 + 85, 16, COL.objective); x += 20;
+        kit.outlined(txt, x, y0 + 85, 14, COL.objective, 'left'); x += tw + 6;
+        if (chips) for (const ch of chips) x += kit.chip(ch, x, y0 + 85, GLYPH) + 4;
+      } else if (b.bonusWon) kit.outlined('Bonus won too!', cx, y0 + 85, 14, COL.objective);
+    } else if (b.kind === 'fail') {
+      kit.outlined('MISSION FAILED', cx, y0 + 40, 30, COL.warn);
+      kit.outlined('Shake it off, crew. You can try again!', cx, y0 + 70, 15, '#ffd9cf');
+    } else if (b.kind === 'wave') {
+      kit.outlined(b.l1 || (b.l1 = `WAVE ${b.n} OF ${b.of}`), cx, y0 + 49, 24, COL.ordnance);
     }
     c.restore();
-    c.beginPath(); c.arc(cx, cy, r, 0, 7); c.strokeStyle = 'rgba(90,209,255,0.7)'; c.lineWidth = 1.5 * k; c.stroke();
-    this.text(blind ? 'RADAR LOW' : `RADAR ${(range / 1000).toFixed(1)}k`, cx, cy + r + 9 * k, 9, blind ? '#ff9a7a' : '#8ea0cc', 'center');
-  }
-
-  // HELM: speed, warp, and the maneuver row (only with a drive fitted, 70 3.7)
-  helmPanel(pl, w, s, fr) {
-    const k = this.k, R = pl.rect, V = pl.view;
-    const drive = techOf(s, 'drive');
-    const pw = 190 * k, ph = (drive ? 92 : 70) * k;
-    const x = R.x + 10 * k, y = V.y + V.h - ph - 28 * k;
-    this.panel(x, y, pw, ph, ROLE_COLOR.helm);
-    const sp = Math.hypot(s.vx, s.vy);
-    this.text('SPEED', x + 9 * k, y + 14 * k, 10, '#8ea0cc', 'left', 700);
-    this.text(String(Math.round(sp)), x + pw - 9 * k, y + 14 * k, 15, '#fff', 'right', 700);
-    this.bar(x + 58 * k, y + 10 * k, pw - 104 * k, 8 * k, sp / Math.max(1, finite(topSpeed(s), s.vmax || 400)), ROLE_COLOR.helm);
-    const blocked = warpBlocked(w);
-    const full = (s.warp || 0) >= 100;
-    this.text('WARP', x + 9 * k, y + 36 * k, 10, '#8ea0cc', 'left', 700);
-    const word = !full ? 'CHARGING' : blocked ? String(blocked).toUpperCase() : `READY (${keyFor(pl.device, 'warp')})`;
-    this.wordBar(x + 58 * k, y + 29 * k, pw - 67 * k, 14 * k, (s.warp || 0) / 100, full ? (blocked ? '#55607f' : '#b28dff') : '#6a55b0', this.fit(word, pw - 72 * k, 9), full && !blocked ? '#160c2e' : '#e8e0ff');
-    if (drive) {
-      const T = TECH[drive.id], name = (T && T.maneuver && (T.maneuver.short || T.maneuver.name)) || techName(drive.id);
-      const m = s.maneuver || {}, cd = finite(m.cooldown, 1), ch = finite(m.charge, cd);
-      const engineOff = !!(stationById(s, 'engine') || {}).offline;
-      const active = m.activeT > 0;
-      let frac = cd > 0 ? ch / cd : 1, col = '#3a7fa0', wd;
-      if (engineOff) { wd = 'OFFLINE'; col = '#55607f'; } else if (active) { frac = m.activeMax ? m.activeT / m.activeMax : 1; col = '#ffffff'; wd = 'GO!'; } else if (ch >= cd) { const n = cd > 0 ? Math.floor(ch / cd + 1e-6) : 1; frac = 1; col = '#5ad1ff'; wd = n > 1 ? `READY x${n}` : 'READY'; } else wd = `${Math.ceil(cd - ch)}s`;
-      const fl = this.flashT.maneuver > 0 ? 1 : 0, shk = this.shakeT.maneuver > 0 ? Math.sin(fr.time * 60) * 3 * k : 0;
-      this.text(this.fit(String(name).toUpperCase(), 78 * k, 10), x + 9 * k + shk, y + 60 * k, 10, engineOff ? '#ff7a66' : fl ? '#ffffff' : ROLE_COLOR.helm, 'left', 700);
-      this.wordBar(x + 90 * k, y + 53 * k, pw - 99 * k, 14 * k, frac, col, wd, engineOff ? '#ff7a66' : null);
-    }
-    const by = y + ph - 12 * k;
-    this.text(blocked && full ? 'Warp blocked' : 'Fly, brake, warp, hail', x + 9 * k, by, 9, '#6d7aa3');
-  }
-
-  // WEAPONS: energy, the main gun box, the heavy box (cooldown and ordnance), the lock readout (70 3.8, 3.9)
-  weaponBar(pl, w, s, fr) {
-    const c = this.ctx, k = this.k, R = pl.rect, V = pl.view;
-    const heavy = techOf(s, 'heavy');
-    const bw = 132 * k, bh = 40 * k, gap = 6 * k;
-    const total = heavy ? bw * 2 + gap : bw;
-    const helm = pl.roles.includes('helm');
-    let x0 = R.x + R.w / 2 - total / 2;
-    if (helm && x0 < R.x + 210 * k) x0 = Math.min(R.x + 210 * k, R.x + R.w - total - 10 * k);
-    const y = V.y + V.h - bh - 28 * k;
-    // energy
-    const lowE = (s.energy || 0) < 15;
-    this.bar(x0, y - 13 * k, total, 7 * k, (s.energy || 0) / 100, lowE && Math.sin(fr.time * 10) > 0 ? '#ff9a7a' : '#ffe27a');
-    this.text(`${lowE ? 'LOW ENERGY' : 'GUN ENERGY'}  +${Math.round(finite(gunsRegen(s)))}/s   DMG x${finite(gunsDmgMul(s), 1).toFixed(2)}`, x0, y - 23 * k, 9, lowE ? '#ff9a7a' : '#b9c7ee', 'left', 700);
-    // main gun box
-    const gun = techOf(s, 'gun') || { id: 'plasma', mk: 1 };
-    const gOff = !!(stationById(s, 'guns') || {}).offline;
-    const safety = fr.hint && fr.hint.holdFire;
-    const firing = !!(s.gun && s.gun.on) || !!(s.ctl && s.ctl.fire);
-    const gx = x0 + (this.shakeT.gun > 0 ? Math.sin(fr.time * 60) * 3 * k : 0);
-    this.box(gx, y, bw, bh, gOff ? '#666f8c' : gun.id === 'plasma' ? '#ff7a66' : this.factionCol(TECH[gun.id]));
-    this.text(this.fit(techName(gun.id).toUpperCase(), bw - 40 * k, 11.5), gx + 8 * k, y + 13 * k, 11.5, gOff ? '#666f8c' : '#fff', 'left', 700);
-    if (gun.id !== 'plasma') this.pips(gx + bw - 28 * k, y + 13 * k, gun.mk || 1);
-    let gs = 'ready', gc = '#b9c7ee';
-    if (gOff) { gs = 'OFFLINE'; gc = Math.sin(fr.time * 10) > 0 ? '#ff7a66' : '#a8443a'; } else if (safety) { gs = 'HOLD FIRE'; gc = '#ff9a7a'; } else if (lowE && firing) { gs = 'no energy'; gc = '#ff9a7a'; } else if (firing) { gs = 'firing'; gc = '#ffe27a'; }
-    this.text(gs, gx + 8 * k, y + 29 * k, 10, gc, 'left', 700);
-    // heavy box
-    if (heavy) {
-      const hx = x0 + bw + gap + (this.shakeT.heavy > 0 ? Math.sin(fr.time * 60) * 3 * k : 0);
-      const T = TECH[heavy.id] || {};
-      const hOff = !!(stationById(s, 'heavy') || {}).offline;
-      const H = s.heavy || {}, cdMax = finite(H.cdMax, 1), cd = Math.max(0, finite(H.cd, 0));
-      const ords = T.usesOrdnance ? (w.c ? w.c.ordnance : 0) : null;
-      this.box(hx, y, bw, bh, hOff ? '#666f8c' : this.flashT.heavy > 0 ? '#ffffff' : this.factionCol(T));
-      this.text(this.fit(techName(heavy.id).toUpperCase(), bw - 40 * k, 11.5), hx + 8 * k, y + 13 * k, 11.5, hOff ? '#666f8c' : '#fff', 'left', 700);
-      this.pips(hx + bw - 28 * k, y + 13 * k, heavy.mk || 1);
-      if (hOff) this.text('OFFLINE', hx + 8 * k, y + 29 * k, 10, Math.sin(fr.time * 10) > 0 ? '#ff7a66' : '#a8443a', 'left', 700);
-      else if (ords === 0) this.text('EMPTY', hx + 8 * k, y + 29 * k, 10, '#ff7a66', 'left', 700);
-      else if (cd <= 0) this.text('READY', hx + 8 * k, y + 29 * k, 10, '#8dffa8', 'left', 700);
-      else { this.bar(hx + 8 * k, y + 26 * k, 44 * k, 6 * k, 1 - cd / Math.max(0.01, cdMax), '#ffb02e'); this.text(`${Math.ceil(cd)}s`, hx + 58 * k, y + 29 * k, 10, '#b9c7ee', 'left', 700); }
-      if (ords != null) this.text(`x${ords}`, hx + bw - 8 * k, y + 29 * k, 11, ords ? '#ffb02e' : '#ff7a66', 'right', 700);
-      if (cd > 0 && !hOff) { c.fillStyle = 'rgba(0,0,0,0.35)'; c.beginPath(); c.roundRect(hx, y + bh * (1 - cd / Math.max(0.01, cdMax)), bw, bh * (cd / Math.max(0.01, cdMax)), 7 * k); c.fill(); }
-    }
-    // the lock readout above the boxes
-    const L = w.lock && w.lock.alive ? w.lock : null;
-    const tw = Math.max(total, 290 * k), tx = Math.max(R.x + 6 * k, Math.min(x0, R.x + R.w - tw - 6 * k)), ty = y - 58 * k;
-    c.globalAlpha = L ? 1 : 0.55;
-    this.panel(tx, ty, tw, 30 * k, ROLE_COLOR.weapons, 0.7);
-    if (!L) this.text('NO TARGET · point at an enemy', tx + tw / 2, ty + 15 * k, 10, '#8ea0cc', 'center', 700);
-    else {
-      this.text(this.fit(L.name || 'Target', 88 * k, 10), tx + 7 * k, ty + 9 * k, 10, '#ffb3a6', 'left', 700);
-      const hf = L.maxHp ? L.hp / L.maxHp : 0;
-      this.bar(tx + 7 * k, ty + 18 * k, 84 * k, 5 * k, hf, '#ff5a4a');
-      if (L.armor > 0) { c.fillStyle = '#c9d3e6'; c.fillRect(tx + 7 * k, ty + 24.5 * k, 84 * k * Math.min(1, L.armor / 0.6), 2 * k); }
-      const A = arcs(L), big = arcScale(L), ax = tx + 104 * k;
-      if (L.barrier) this.text('SHIELDED: pop the generators', ax, ty + 15 * k, 9, '#ffe9a8', 'left', 700);
-      else if (!(L.shCap > 0 || L.maxShield > 0)) this.text('NO SHIELDS', ax, ty + 15 * k, 9, '#8ea0cc', 'left', 700);
-      else if (L.oneArc) { this.text('SHIELD', ax, ty + 9 * k, 8.5, '#9fdcff', 'left', 700); this.bar(ax, ty + 16 * k, 80 * k, 5 * k, A.fore / big, SHIELD); }
-      else {
-        // a downed arc says DOWN where its (empty) bar would be, so the two columns never run together
-        for (const [lab, v, bx] of [['AFT', A.aft, ax], ['FORE', A.fore, ax + 44 * k]]) {
-          const down = v <= 0.5;
-          this.text(lab, bx, ty + 9 * k, 8.5, down ? '#ff9a7a' : '#9fdcff', 'left', 700);
-          if (down) this.text('DOWN', bx, ty + 19 * k, 8, '#ff9a7a', 'left', 800);
-          else this.bar(bx, ty + 16 * k, 38 * k, 5 * k, v / big, SHIELD);
-        }
-      }
-      const sts = statusList(L, this._st);
-      let sx = tx + tw - 7 * k;
-      for (let i = sts.length - 1; i >= 0; i--) {
-        const [id, , secs] = sts[i], str = `${id === 'burn' ? 'FIRE' : id === 'bubbled' ? 'BUB' : id === 'stun' ? 'STUN' : 'JAM'} ${Math.ceil(secs)}s`;
-        this.text(str, sx, ty + 9 * k, 8.5, STATUS_COL[id], 'right', 700);
-        sx -= c.measureText(str).width + 5 * k;
-      }
-      const sub = s.ctl ? s.ctl.sub : null;
-      this.text(`AIM: ${SUB_LABEL[sub] || 'HULL'}`, tx + tw - 7 * k, ty + 21 * k, 9, '#ffe27a', 'right', 700);
-      // the target's stations (RADAR 2+ shows all of them, 70 3.9): a dot per station, red when offline
-      if (radarPips(s) >= 2) {
-        let dx = tx + 194 * k;
-        for (const st of L.stations || []) {
-          c.beginPath(); c.arc(dx, ty + 9 * k, 3 * k, 0, 7);
-          c.fillStyle = st.offline ? '#ff5a4a' : st.integ < 60 ? '#ffb347' : '#8ea0cc'; c.fill();
-          dx += 9 * k;
-        }
-      }
-    }
     c.globalAlpha = 1;
   }
 
-  box(x, y, w, h, color) {
-    const c = this.ctx, k = this.k;
-    c.beginPath(); c.roundRect(x, y, w, h, 7 * k);
-    c.fillStyle = 'rgba(10,15,36,0.88)'; c.fill();
-    c.lineWidth = 1.5 * k; c.strokeStyle = color; c.stroke();
-  }
-  pips(x, y, mk) {
-    const c = this.ctx, k = this.k;
-    for (let i = 0; i < 3; i++) { c.beginPath(); c.arc(x + i * 8 * k, y, 2.6 * k, 0, 7); c.fillStyle = i < mk ? '#ffe27a' : 'rgba(255,255,255,0.18)'; c.fill(); }
-  }
-  factionCol(T) { return (T && FACTIONS[T.faction] && FACTIONS[T.faction].color) || '#ff7a66'; }
+  // ------------------------------------------------------------ message pills (3.11)
 
-  // ENGINEERING: the five cursor rows (four power rows and REPAIR or CELL), the station strip, the focus switch,
-  // the gadget readout (70 3.12, simplified). full = the dedicated engineer's column.
-  engPanel(pl, w, s, fr, full) {
-    const c = this.ctx, k = this.k, R = pl.rect, V = pl.view;
-    const smart = !full; // shared layouts are smart (no repair pick); the dedicated engineer is not
-    const rows = (engRows(s, smart) || []).map((r) => (typeof r === 'string' ? r : r.sys || r.id));
-    const cursorRow = s.eng ? (typeof s.eng.row === 'string' ? s.eng.row : rows[s.eng.row] ?? rows[0]) : rows[0];
-    const kbShared = pl.device.type !== 'pad' && !full; // keyboards in shared layouts have no cursor
-    const cs = w.c;
-    const def = techOf(s, 'defense');
-    const lh = (full ? 21 : 15) * k, fs = full ? 11.5 : 9.5;
-    const pw = full ? R.w - 20 * k : 268 * k;
-    const headH = (full ? 24 : 18) * k;
-    const stripH = (full ? 34 : 26) * k, focusH = (full ? 26 : 20) * k, gadH = def ? (full ? 24 : 18) * k : 0, footH = (full ? 34 : 16) * k;
-    const ph = headH + rows.length * lh + stripH + focusH + gadH + footH + 8 * k;
-    const x = full ? R.x + 10 * k : R.x + R.w - pw - 10 * k;
-    const y = full ? V.y + V.h + 8 * k : V.y + V.h - ph - 28 * k;
-    this.panel(x, y, pw, ph, ROLE_COLOR.eng, 0.86);
-    const reactorOff = !!(stationById(s, 'reactor') || {}).offline;
-    // header: POWER and the reactor strip (filled = routed, hollow = spare)
-    const used = POWER.systems.reduce((a, q) => a + (s.power[q] || 0), 0), pips = s.pips || used;
-    this.text('POWER', x + 10 * k, y + headH / 2 + 1, fs + 1, ROLE_COLOR.eng, 'left', 700);
-    for (let i = 0; i < pips; i++) {
-      const dx = x + pw - 10 * k - (pips - i) * 10 * k + 4 * k;
-      c.beginPath(); c.arc(dx, y + headH / 2, 3.5 * k, 0, 7);
-      if (i < used) { c.fillStyle = ROLE_COLOR.eng; c.fill(); } else { c.strokeStyle = Math.sin(fr.time * 6) > 0 ? '#8dffa8' : ROLE_COLOR.eng; c.lineWidth = 1.5 * k; c.stroke(); }
-      if (i >= pips - (s.bonusPips || 0)) { c.beginPath(); c.arc(dx, y + headH / 2, 5 * k, 0, 7); c.strokeStyle = SHIELD; c.lineWidth = 1 * k; c.stroke(); }
-    }
-    const effect = {
-      guns: `+${Math.round(finite(gunsRegen(s)))}/s x${finite(gunsDmgMul(s), 1).toFixed(2)}`,
-      engines: `x${finite(thrustMul(s), 1).toFixed(2)} warp +${finite(warpRate(s)).toFixed(1)}`,
-      shields: `${Math.round(finite(s.shCap ?? s.maxShield))} +${finite(shieldRegenRate(s)).toFixed(1)}/s`,
-      radar: `${(finite(radarRange(s)) / 1000).toFixed(1)}k`,
-    };
-    const labW = (full ? 82 : 60) * k;
-    const spare = used < pips;
-    rows.forEach((row, i) => {
-      const ry = y + headH + i * lh, mid = ry + lh / 2;
-      if (row === cursorRow && !kbShared) {
-        c.beginPath(); c.roundRect(x + 4 * k, ry + 1, pw - 8 * k, lh - 2, 5 * k);
-        c.fillStyle = 'rgba(255,211,77,0.2)'; c.fill(); c.strokeStyle = ROLE_COLOR.eng; c.lineWidth = 1.5 * k; c.stroke();
-      }
-      c.globalAlpha = reactorOff && POWER.systems.includes(row) ? 0.4 : 1;
-      const label = row === 'repair' && s.burnT > 0 ? 'PUT OUT FIRE' : ROW_LABEL[row] || String(row).toUpperCase();
-      this.text(label, x + 12 * k, mid + 0.5, fs - 1, row === 'repair' && s.burnT > 0 ? '#ff8a3d' : '#fff', 'left', 700);
-      const bx = x + 12 * k + labW;
-      if (POWER.systems.includes(row)) {
-        const pipW = (full ? 18 : 13) * k, pipH = lh * 0.5;
-        for (let j = 0; j < POWER.maxPer; j++) {
-          c.beginPath(); c.roundRect(bx + j * (pipW + 3 * k), mid - pipH / 2, pipW, pipH, 3 * k);
-          c.fillStyle = j < (s.power[row] || 0) ? ROLE_COLOR.eng : 'rgba(255,255,255,0.13)'; c.fill();
-        }
-        if (row === 'radar' && s.radarBonus > 0) { c.beginPath(); c.roundRect(bx - pipW - 4 * k, mid - pipH / 2, pipW, pipH, 3 * k); c.fillStyle = 'rgba(90,200,255,0.6)'; c.fill(); }
-        // the donor arrow: the row that gives up the next pip (only when no pip is spare)
-        if (!spare && cursorRow) {
-          const want = POWER.systems.includes(cursorRow) ? cursorRow : null;
-          const donor = want ? powerDonor(s, want) : null;
-          if (donor === row) this.text('▼', bx + 4 * (pipW + 3 * k) + 2 * k, mid + 0.5, fs - 1, '#ff9a7a', 'left', 700);
-        }
-        if (full || pw > 240 * k) this.text(effect[row], bx + 4 * (pipW + 3 * k) + 14 * k, mid + 0.5, full ? 9.5 : 8, '#b9c7ee');
-      } else if (row === 'repair') {
-        const pick = (s.eng && s.eng.pick) || 'auto';
-        const doing = s.ctl && s.ctl.repair;
-        this.text(`◄ ${PICK_LABEL[pick] || String(pick).toUpperCase()} ►`, bx, mid + 0.5, fs - 1, '#ffe27a', 'left', 700);
-        if (doing) this.text(`fixing ${PICK_LABEL[doing] || doing}`, x + pw - 10 * k, mid + 0.5, fs - 1.5, '#8dffa8', 'right', 700);
-        if (cs && cs.rations <= 0) this.text('NO SNACKS', x + pw - 10 * k, mid + 0.5, fs - 1.5, '#ff9a7a', 'right', 700);
-      } else if (row === 'cell') {
-        const sel = row === cursorRow;
-        this.text(`x${cs ? cs.cells : 0}${sel ? '   ► burn' : ''}`, bx, mid + 0.5, fs - 1, '#9ff3ff', 'left', 700);
-      }
+  drawLane(lane, F) {
+    const R = this.lanes[lane], c = this.ctx;
+    const stack = lane === 'stack';
+    const maxW = R.w;
+    // visible messages of this lane, oldest first; the stack lane fills downward, role lanes stack up from the bottom
+    const vis = this._vis || (this._vis = []);
+    vis.length = 0;
+    for (const m of this.msgs) if (m.lane === lane && m.vis) vis.push(m);
+    const n = vis.length;
+    if (!n) return;
+    let y = stack ? R.y : R.y + R.h;
+    const hold = F.hold;
+    if (lane === 'weapons' && F.hint && F.hint.holdFire && hold && (hold.safeFire > 0 || hold.safeHeavy > 0)) y -= 36;   // the dock's HOLD FIRE pill
+    if (!stack) for (let i = 0; i < n; i++) { this.layout(vis[i], maxW, F); y -= vis[i].lay.h + (i ? 6 : 0); }
+    for (let i = 0; i < n; i++) {
+      const m = vis[i];
+      this.layout(m, maxW, F);
+      const L = m.lay;
+      const fade = m.done ? 1 : m.t < 0.2 ? m.t / 0.2 : m.t > m.life - 0.7 ? Math.max(0, (m.life - m.t) / 0.7) : 1;
+      const slide = m.t < 0.2 ? (1 - m.t / 0.2) * 8 : 0;
+      c.globalAlpha = fade;
+      this.pill(m, L, R.x + (R.w - L.w) / 2, y + slide, lane);
       c.globalAlpha = 1;
-    });
-    // station strip: HELM ENGINE REACTOR GUNS HEAVY, integrity, offline, being repaired
-    let yy = y + headH + rows.length * lh + 4 * k;
-    const ids = STATION_IDS.filter((id) => id !== 'heavy' || techOf(s, 'heavy'));
-    const sw = (pw - 20 * k - (ids.length - 1) * 4 * k) / ids.length, sh = stripH - 8 * k;
-    ids.forEach((id, i) => {
-      const st = stationById(s, id), bx = x + 10 * k + i * (sw + 4 * k);
-      if (!st) return;
-      const integ = finite(st.integ, 100) / 100, rep = s.ctl && s.ctl.repair === id;
-      c.beginPath(); c.roundRect(bx, yy, sw, sh, 4 * k); c.fillStyle = 'rgba(255,255,255,0.08)'; c.fill();
-      c.beginPath(); c.roundRect(bx, yy + sh * (1 - integ), sw, sh * integ, 4 * k);
-      c.fillStyle = st.offline ? (Math.sin(fr.time * 10) > 0 ? '#ff5a4a' : '#7a1f18') : integ < 0.6 ? '#ffb347' : 'rgba(90,209,255,0.55)'; c.fill();
-      if (rep) { c.strokeStyle = '#8dffa8'; c.lineWidth = 2 * k; c.beginPath(); c.roundRect(bx, yy, sw, sh, 4 * k); c.stroke(); }
-      this.text(full ? ST_NAME[id] : ST_SHORT[id], bx + sw / 2, yy + sh / 2, full ? 9 : 7.5, st.offline ? '#fff' : '#0a1024', 'center', 700);
-    });
-    const hf = s.maxHp ? s.hp / s.maxHp : 0;
-    yy += stripH - 4 * k;
-    // focus switch AFT | EVEN | FORE
-    const fw = pw - 20 * k - 70 * k, fh = focusH - 6 * k, segW = fw / 3;
-    this.text('FOCUS', x + 10 * k, yy + fh / 2, fs - 1, '#9fdcff', 'left', 700);
-    const shareTo = s.shareTarget ?? FOCUS_SHARE[s.focus || 'even'];
-    const moving = shareTo != null && s.foreShare != null && !s.oneArc && Math.abs(s.foreShare - shareTo) > 0.02;
-    FOCI.forEach((f, i) => {
-      const bx = x + 70 * k + i * segW, on = (s.focus || 'even') === f;
-      c.beginPath(); c.roundRect(bx + 1 * k, yy, segW - 2 * k, fh, 4 * k);
-      if (on) { c.fillStyle = SHIELD; c.fill(); } else { c.strokeStyle = 'rgba(127,139,176,0.8)'; c.lineWidth = 1.2 * k; c.stroke(); }
-      this.text(f.toUpperCase(), bx + segW / 2, yy + fh / 2 + 0.5, fs - 1.5, on ? '#0a1024' : '#7f8bb0', 'center', 700);
-    });
-    if (moving && Math.sin(fr.time * 12) > 0) this.text('»', x + 64 * k, yy + fh / 2, fs, SHIELD, 'right', 700);
-    yy += focusH;
-    // gadget (only with a defense fitted)
-    if (def) {
-      const T = TECH[def.id], name = (T && T.gadget && (T.gadget.short || T.gadget.name)) || techName(def.id);
-      const g = s.gadget || {}, cd = finite(g.cooldown, 1), ch = finite(g.charge, cd);
-      const off = reactorOff && (!T || !T.gadget || T.gadget.id !== 'patchup');
-      let frac = cd > 0 ? ch / cd : 1, col = '#a88b2a', wd = `${Math.ceil(Math.max(0, cd - ch))}s`;
-      if (off) { wd = 'OFFLINE'; col = '#55607f'; } else if (g.activeT > 0) { frac = g.activeMax ? g.activeT / g.activeMax : 1; col = '#ffffff'; wd = `ACTIVE ${Math.ceil(g.activeT)}s`; } else if (ch >= cd) { frac = 1; col = ROLE_COLOR.eng; wd = 'READY'; }
-      const shk = this.shakeT.gadget > 0 ? Math.sin(fr.time * 60) * 3 * k : 0;
-      this.text(this.fit(String(name).toUpperCase(), 64 * k, fs - 2), x + 10 * k + shk, yy + gadH / 2 - 2 * k, fs - 2, this.flashT.gadget > 0 ? '#ffffff' : off ? '#ff7a66' : ROLE_COLOR.eng, 'left', 700);
-      this.wordBar(x + 76 * k, yy + gadH / 2 - 8 * k, pw - 86 * k, 12 * k, frac, col, wd, off ? '#ff7a66' : null);
-      yy += gadH;
-    }
-    // footer
-    this.text(`HULL ${Math.ceil(finite(s.hp))}/${Math.round(finite(s.maxHp))}   CELLS ${cs ? cs.cells : 0}   SNACKS ${cs ? cs.rations : 0}`, x + 10 * k, yy + 6 * k, full ? 10 : 8.5, hf < 0.3 ? '#ff9a7a' : '#b9c7ee', 'left', 600);
-    if (full) this.text('Hold repair to fix the pick. Focus: FORE to attack, AFT to flee.', x + 10 * k, yy + 22 * k, 9.5, '#8ea0cc');
-
-    // ship diagram for the dedicated engineer: the stations, the arcs
-    if (full) {
-      const dy = y + ph + 10 * k, dh = R.y + R.h - dy - 26 * k;
-      if (dh > 70 * k) {
-        this.panel(x, dy, pw, dh, ROLE_COLOR.eng, 0.6);
-        const sc = Math.min((pw - 40 * k) / (s.radius * 2.6), (dh - 26 * k) / (s.radius * 1.7));
-        const cx = x + pw / 2, cy = dy + dh / 2 + 4 * k;
-        const A = arcs(s), big = arcScale(s);
-        for (const [a0, val, on] of [[0, A.fore, s.focus === 'fore'], [Math.PI, A.aft, s.focus === 'aft']]) {
-          c.beginPath(); c.ellipse(cx, cy, s.radius * 1.45 * sc, s.radius * 0.95 * sc, 0, a0 - 1.2, a0 + 1.2);
-          c.strokeStyle = val > 0.5 ? `rgba(90,200,255,${0.25 + 0.75 * Math.min(1, val / big)})` : '#ff9a7a'; c.lineWidth = (on ? 6 : 3) * k;
-          c.setLineDash(val > 0.5 ? [] : [4 * k, 5 * k]); c.stroke(); c.setLineDash([]);
-        }
-        c.beginPath(); c.ellipse(cx, cy, s.radius * 1.2 * sc, s.radius * 0.7 * sc, 0, 0, 7);
-        c.fillStyle = 'rgba(255,211,77,0.07)'; c.fill(); c.strokeStyle = 'rgba(255,211,77,0.5)'; c.lineWidth = 1.5 * k; c.stroke();
-        this.text('FRONT', cx + s.radius * 1.2 * sc, cy - 12 * k, 8, '#8ea0cc', 'center');
-        const pick = s.eng && s.eng.pick;
-        for (const st of s.stations || []) {
-          const id = stId(st);
-          if (id === 'heavy' && !techOf(s, 'heavy')) continue;
-          const px = cx + st.lx * sc, py = cy + st.ly * sc;
-          const col = st.offline ? (Math.sin(fr.time * 10) > 0 ? '#ff5a4a' : '#7a1f18') : st.integ < 60 ? '#ffb347' : '#5ad1ff';
-          const sel = pick === id || (s.ctl && s.ctl.repair === id);
-          c.beginPath(); c.arc(px, py, (sel ? 9 : 6.5) * k, 0, 7); c.fillStyle = col; c.fill();
-          if (sel) { c.strokeStyle = '#fff'; c.lineWidth = 2 * k; c.stroke(); this.outlined(ST_NAME[id] || id, px, py - 16 * k, 9.5, '#fff'); }
-        }
-      }
+      y += L.h + 6;
     }
   }
+
+  // Wraps a message into at most two lines of words and chips (built once per message and chip set).
+  layout(m, maxW, F) {
+    const hints = F.opts.hints !== false;
+    if (m.lay && m.layW === maxW && m.layH === hints) return m.lay;
+    const kit = this.kit;
+    const items = [];
+    let tight = false;   // the next item touches the previous one (no space between)
+    for (const sg of m.segs) {
+      if (typeof sg === 'string') {
+        const words = sg.split(' ');
+        for (let j = 0; j < words.length; j++) {
+          if (words[j]) items.push({ s: words[j], w: kit.measure(words[j], 14, 700), g: j === 0 && tight && items.length > 0 });
+        }
+        tight = !sg.endsWith(' ');
+      } else {
+        const labels = hints && F.chips ? F.chips(sg.verb) : null;   // a token without a chip just disappears
+        if (labels) for (let j = 0; j < labels.length; j++) items.push({ chip: labels[j], w: kit.chipWidth(labels[j], GLYPH) + 2, g: false });
+        tight = true;
+      }
+    }
+    for (let i = 0; i < items.length; i++) if (items[i].chip && i > 0 && !items[i - 1].chip && /[(]$/.test(items[i - 1].s)) items[i].g = true;
+    const pad = 12, icon = 20, avail = maxW - pad * 2 - icon - (m.coach ? 6 : 0);
+    const space = kit.measure(' ', 14, 700), ell = kit.measure('…', 14, 700);
+    const lines = [[]], widths = [0];
+    for (const it of items) {
+      let li = lines.length - 1;
+      const add = (lines[li].length && !it.g ? space : 0) + it.w;
+      if (widths[li] + add > avail && lines[li].length) {
+        if (lines.length === 2) { lines[li].push(it); widths[li] += add; continue; }
+        lines.push([]); widths.push(0); li++;
+        lines[li].push(it); widths[li] = it.w;
+      } else { lines[li].push(it); widths[li] += add; }
+    }
+    // a single word wider than the pill is cut with "…"
+    for (let li = 0; li < lines.length; li++) {
+      const l = lines[li];
+      if (l.length === 1 && !l[0].chip && l[0].w > avail) { l[0] = { s: kit.fit(l[0].s, avail, 14, 700), w: 0, g: false }; l[0].w = kit.measure(l[0].s, 14, 700); widths[li] = l[0].w; }
+    }
+    // cut the second line with "…"
+    if (lines.length === 2 && widths[1] > avail) {
+      const l = lines[1];
+      while (l.length > 1 && widths[1] > avail - ell) { const it = l.pop(); widths[1] -= it.w + (it.g ? 0 : space); }
+      l.push({ s: '…', w: ell, g: true }); widths[1] += ell;
+    }
+    const inner = Math.max(widths[0], widths[1] || 0);
+    m.lay = { lines, widths, w: Math.min(maxW, inner + pad * 2 + icon + (m.coach ? 6 : 0)), h: lines.length > 1 ? 46 : 28 };
+    m.layW = maxW; m.layH = hints;
+    return m.lay;
+  }
+
+  pill(m, L, x, y, lane) {
+    const kit = this.kit, c = this.ctx;
+    const role = lane === 'stack' ? null : lane;
+    const col = role ? ROLE_COLOR[role] : m.coach ? COL.objective : TONE_COLOR[m.tone] || COL.info;
+    const tcol = m.coach ? '#eef3ff' : col;
+    c.beginPath(); c.roundRect(x, y, L.w, L.h, 12);
+    c.fillStyle = 'rgba(8,12,30,0.94)'; c.fill();
+    c.lineWidth = 1.5; c.strokeStyle = col; c.stroke();
+    let ix = x + 12;
+    if (m.coach) { c.save(); c.beginPath(); c.roundRect(x, y, L.w, L.h, 12); c.clip(); c.fillStyle = col; c.fillRect(x, y, 4, L.h); c.restore(); ix += 6; }
+    const icon = m.icon || (role ? ROLE_ICON[role] : TONE_ICON[m.tone] || 'info');
+    kit.icon(icon, ix + 7, y + L.h / 2, 14, col);
+    const tx = ix + 20, sp = kit.measure(' ', 14, 700);
+    const lh = 20, y0 = y + L.h / 2 - (L.lines.length - 1) * lh / 2;
+    for (let li = 0; li < L.lines.length; li++) {
+      let xx = tx;
+      const yy = y0 + li * lh;
+      const line = L.lines[li];
+      for (let j = 0; j < line.length; j++) {
+        const it = line[j];
+        if (j && !it.g) xx += sp;
+        if (it.chip) xx += kit.chip(it.chip, xx + 1, yy, GLYPH) + 2; else { kit.text(it.s, xx, yy + 0.5, 14, tcol, 'left', 700); xx += it.w; }
+      }
+    }
+    if (m.done) {
+      const a = clamp(m.done / 0.6, 0, 1);
+      c.globalAlpha *= a;
+      c.beginPath(); c.roundRect(x, y, L.w, L.h, 12); c.fillStyle = 'rgba(20,60,36,0.85)'; c.fill();
+      kit.icon('tick', x + L.w / 2 - 26, y + L.h / 2, 18, COL.good);
+      kit.text('Nice!', x + L.w / 2 - 12, y + L.h / 2 + 0.5, 16, COL.good, 'left', 700);
+    }
+  }
+
+  roleLanes(F) { this.drawLane('helm', F); this.drawLane('weapons', F); this.drawLane('eng', F); }
+
+  // ------------------------------------------------------------ alert lane (3.11)
+
+  alertLane(s, F) {
+    const kit = this.kit, c = this.ctx, R = this.R.alert, cx = R.x + R.w / 2, t = F.time, hint = F.hint;
+    const list = this._alerts || (this._alerts = []);
+    list.length = 0;
+    this.alertCount = 0;
+    const tm = hint && hint.timer && typeof hint.timer === 'object' ? hint.timer : null, left = tm ? fin(tm.left) : 0;
+    if (s && s.alive) {
+      if (this.arcDownT.fore > 0) list.push(SHIELD_DOWN.fore, COL.shieldDown);
+      if (this.arcDownT.aft > 0) list.push(SHIELD_DOWN.aft, COL.shieldDown);
+      if (this.flare > 0) list.push(this.num('flare', Math.ceil(this.flare), 'FLARE in ', ': strong shield to the sun!'), COL.ordnance);
+      if (tm && tm.kind !== 'bonus' && left <= 10 && left > 0) list.push('#digits', TIMER_COLOR[tm.kind] || COL.enemy);
+      if (s.sunWarn) list.push('TOO HOT! Fly away from the sun!', COL.caution);
+      if (s.edgeWarn) list.push('Edge of the galaxia. Turn back!', COL.info);
+      if (this.overlays.outsideZone) list.push('Back in the zone!', COL.objective);
+    }
+    this.alertCount = list.length / 2;
+    if (!list.length) return;
+    // at most two text lines; the countdown digits stand beside them (centred when alone)
+    const show = this._show || (this._show = []);
+    show.length = 0;
+    let digits = -1;
+    for (let i = 0; i < list.length; i += 2) { if (list[i] === '#digits') digits = i; else if (show.length < 2) show.push(i); }
+    const blink = Math.sin(t * 9) > -0.4;
+    const both = digits >= 0 && show.length > 0;
+    const tw = both ? R.w - 90 : R.w;
+    let lw = 0;
+    if (both) for (let j = 0; j < show.length; j++) lw = Math.max(lw, Math.min(tw, kit.measure(list[show[j]], 18, 700)));
+    const tx = both ? cx + 26 : cx;
+    if (digits >= 0) {
+      c.globalAlpha = 0.7 + 0.3 * Math.cos(t * TAU * 2);
+      kit.outlined(this.num('digits', Math.ceil(left)), both ? tx - lw / 2 - 30 : cx, R.y + R.h / 2, 34, list[digits + 1]);
+      c.globalAlpha = 1;
+    }
+    for (let j = 0; j < show.length; j++) {
+      const i = show[j], str = list[i], col = list[i + 1];
+      if (!blink && str !== SHIELD_DOWN.fore && str !== SHIELD_DOWN.aft) continue;
+      const y = show.length === 1 ? R.y + R.h / 2 : R.y + 10 + j * 20;
+      kit.outlined(kit.fit(str, tw, 18, 700), tx, y, 18, col);
+    }
+  }
+
+  // ------------------------------------------------------------ prompt lane (3.6.3, 3.14)
+
+  promptLane(s, F) {
+    const kit = this.kit, R = this.R.prompt, cx = R.x + R.w / 2, cy = R.y + R.h / 2, w = F.w;
+    this.promptOn = false;
+    if (!s || !s.alive) return;
+    const b = this.overlays.board;
+    if (b) { this.promptOn = true; kit.outlined(this.num('board', Math.ceil(fin(b.left)), 'BOARDING ', 's'), cx, cy, 18, COL.objective); return; }
+    const p = w.nearPlanet;
+    if (p && F.canHail) {
+      this.promptOn = true;
+      const chips = F.opts.hints === false || !F.chips ? null : F.chips('hail');
+      const ch = chips ? chips[0] : null;
+      if (this._hailP !== p || this._hailCh !== ch) {
+        this._hailP = p; this._hailCh = ch; this._hailB = ch ? ` to hail ${p.name}` : p.name;
+        // 18u, shrinking to fit 400u, never below 14u (3.6.3): worked out once per planet and chip
+        const a = ch ? 'Press ' : 'Ready to hail ';
+        let size = 18;
+        for (; size > 14; size -= 0.5) if (kit.measure(a, size, 700) + kit.measure(this._hailB, size, 700) + (ch ? kit.chipWidth(ch) + 8 : 0) <= R.w) break;
+        this._hailS = size; this._hailA = a;
+        this._hailB2 = kit.fit(this._hailB, R.w - kit.measure(a, size, 700) - (ch ? kit.chipWidth(ch) + 8 : 0), size, 700);
+      }
+      const size = this._hailS, a = this._hailA, bTxt = this._hailB2;
+      const tw = kit.measure(a, size, 700) + kit.measure(bTxt, size, 700) + (ch ? kit.chipWidth(ch) + 8 : 0);
+      let x = cx - tw / 2;
+      kit.outlined(a, x, cy, size, COL.helm, 'left'); x += kit.measure(a, size, 700);
+      if (ch) { x += 4; x += kit.chip(ch, x, cy, DARK_CHIP) + 4; }   // a dark chip: the lane sits on the world, not a panel
+      kit.outlined(bTxt, x, cy, size, COL.helm, 'left');
+    } else if (p && w.hostilesNear) {
+      this.promptOn = true;
+      kit.outlined("Can't dock: enemies near", cx, cy, 16, COL.warn);
+    }
+  }
+
+  // ------------------------------------------------------------ ship destroyed (3.10)
+
+  destroyed() {
+    const kit = this.kit, c = this.ctx, R = this.R.free;
+    c.fillStyle = 'rgba(30,0,0,0.45)'; c.fillRect(R.x, R.y, R.w, R.h);
+    const cy = R.y + R.h / 2;
+    kit.outlined('SHIP DESTROYED', R.x + R.w / 2, cy - 20, 44, COL.offline);
+    kit.outlined('Calling the space tow truck...', R.x + R.w / 2, cy + 26, 20, '#ffd9cf');
+  }
+
+  // ------------------------------------------------------------ top bar (3.2)
+
+  topBar(F) {
+    const kit = this.kit, c = this.ctx, w = F.w, cs = w.c, view = F.view, Wu = this.Wu, t = F.time;
+    c.fillStyle = 'rgba(6,9,24,0.92)'; c.fillRect(0, 0, Wu, 26);
+    c.fillStyle = 'rgba(14,20,46,0.92)'; c.fillRect(0, 26, Wu, 26);
+    c.fillStyle = 'rgba(255,255,255,0.05)'; c.fillRect(0, 26, Wu, 1);
+    const ally = (view && view.ally) || null;
+    c.fillStyle = ally ? FACTIONS[ally]?.color || COL.dim : 'rgba(120,150,255,0.35)'; c.fillRect(0, 51, Wu, 1);
+    // Row A, left: gold, rations, cells, ordnance
+    let x = 12;
+    if (cs) {
+      const s = w.player, caps = F.caps;
+      x = this.stat('coin', this.num('gold', fin(cs.gold) | 0), x, COL.gold, COL.gold);
+      x = this.stat('cookie', this.num2('rat', fin(cs.rations) | 0, fin(caps.rations)), x, cs.rations > 0 ? '#ffffff' : COL.offline, '#ffd9a8');
+      x = this.stat('battery', this.num2('cel', fin(cs.cells) | 0, fin(caps.cells)), x, COL.cell, COL.cell);
+      const hv = s && s.tech && s.tech.heavy && s.tech.heavy.id;
+      if (hv && (TECH[hv]?.usesOrdnance ?? USES_ORD[hv])) {
+        const o = fin(cs.ordnance) | 0;
+        x = this.stat('rocket', this.num2('ord', o, fin(caps.ordnance)), x, o > 0 ? COL.ordnance : COL.offline, COL.ordnance);
+        if (!o) { kit.text('EMPTY', x - 8, 13, 12, COL.offline, 'left', 700); x += kit.measure('EMPTY', 12, 700) + 6; }
+      }
+    }
+    // reputation chips, right (drawn first so the banner knows where to stop)
+    const chips = view && Array.isArray(view.chips) ? view.chips : null, nc = chips ? chips.length : 0;
+    const chipsL = nc ? Wu - 12 - nc * 96 - (nc - 1) * 6 : Wu - 12;
+    if (nc) for (let i = 0; i < nc; i++) this.repChip(chips[i], Wu - 12 - (nc - i) * 96 - (nc - 1 - i) * 6, 2, t, view.crown);
+    // allegiance banner, cut to the room left between the stats and the chips
+    if (view && view.banner) {
+      x += 20 - 14;
+      const room = chipsL - 12 - (x + 22) - (ally ? 12 : 0);
+      if (room > 40) {
+        const txt = kit.fit(String(view.banner), room, 12, 700), bw = kit.measure(txt, 12, 700);
+        if (ally) {
+          c.beginPath(); c.roundRect(x - 4, 3, bw + 34, 20, 10); c.fillStyle = 'rgba(255,226,122,0.08)'; c.fill();
+          c.lineWidth = 1.5; c.strokeStyle = COL.objective; c.stroke();
+          kit.emblem(ally, x + 9, 13, 18);
+        } else kit.icon('hand', x + 9, 13, 16, COL.neutral);
+        kit.text(txt, x + 22, 13.5, 12, ally ? FACTIONS[ally]?.color || '#fff' : COL.neutral, 'left', 700);
+      }
+    }
+    this.objectiveStrip(F);
+  }
+
+  stat(icon, str, x, col, icol) {
+    const kit = this.kit;
+    kit.icon(icon, x + 8, 13, 16, icol);
+    kit.text(str, x + 20, 13.5, 14, col, 'left', 700);
+    return x + 20 + kit.measure(str, 14, 700) + 14;
+  }
+
+  repChip(ch, x, y, t, crown) {
+    if (!ch) return;
+    const kit = this.kit, c = this.ctx, F = FACTIONS[ch.faction];
+    const w = 96, h = 22;
+    const pulse = ch.pledgeReady ? 1 + 0.04 * (1 - Math.cos(t * TAU)) : 1;
+    c.save();
+    if (pulse !== 1) { c.translate(x + w / 2, y + h / 2); c.scale(pulse, pulse); c.translate(-(x + w / 2), -(y + h / 2)); }
+    c.beginPath(); c.roundRect(x, y, w, h, 11); c.fillStyle = F?.dark || '#1d2540'; c.fill();
+    const flash = this.chipFlash[ch.faction] || 0;
+    if (flash > 0) { c.globalAlpha = flash / 0.4; c.fillStyle = '#ffffff'; c.fill(); c.globalAlpha = 1; }
+    if (ch.role === 'ally') { c.lineWidth = 1.5; c.strokeStyle = COL.objective; c.stroke(); }
+    else { c.lineWidth = 1; c.strokeStyle = 'rgba(255,255,255,0.18)'; c.stroke(); }
+    kit.emblem(ch.faction, x + 12, y + 11, 16);
+    if (ch.tier === 'HOSTILE') { c.beginPath(); c.moveTo(x + 5, y + 4); c.lineTo(x + 19, y + 18); c.moveTo(x + 19, y + 4); c.lineTo(x + 5, y + 18); c.strokeStyle = COL.enemy; c.lineWidth = 2; c.stroke(); }
+    const word = ch.tier || '', ww = kit.measure(word, 12, 700), wx = x + 24;
+    kit.text(word, wx, y + 9, 12, TIER_COLOR[word] || COL.label, 'left', 700);
+    // the bar under the word: filled to bar, white tick at cap, padlock closing its right end on locked chips
+    const by = y + 16, bw = Math.max(30, ww);
+    c.fillStyle = 'rgba(255,255,255,0.16)'; c.fillRect(wx, by, bw, 2.5);
+    c.fillStyle = TIER_COLOR[word] || COL.label; c.fillRect(wx, by, bw * clamp(fin(ch.bar, 0.5), 0, 1), 2.5);
+    if (ch.cap != null) { const tx = wx + bw * clamp(fin(ch.cap, 1), 0, 1); c.fillStyle = '#ffffff'; c.fillRect(tx - 0.75, by - 1.5, 1.5, 5.5); }
+    if (ch.locked) kit.icon('lock', wx + bw + 5, by, 9, COL.label);
+    // stickers on the top-right corner: ally star(s), rival or enemy swords, the oath-ready star
+    const sx = x + w - 5, sy = y + 6;
+    if (ch.pledgeReady) this.sticker('star', sx, sy, COL.ink, COL.objective);
+    else if (ch.role === 'ally') { this.sticker('star', sx, sy, COL.ink, COL.objective); if (crown) this.sticker('star', sx - 14, sy, COL.ink, COL.objective); }
+    else if (ch.role === 'rival' || ch.role === 'enemy') this.sticker('swords', sx, sy, ch.role === 'enemy' ? '#ffffff' : COL.ink, ch.role === 'enemy' ? COL.enemy : COL.label);
+    c.restore();
+    // rep change floats down from the chip
+    for (const f of this.repFloats) if (f.f === ch.faction) {
+      const a = 1 - f.t / 1.5;
+      c.globalAlpha = clamp(a * 1.5, 0, 1);
+      kit.outlined(f.s, x + w / 2, y + h + 10 + f.t * 18, 14, f.d > 0 ? COL.good : COL.warn);
+      c.globalAlpha = 1;
+    }
+  }
+
+  sticker(icon, x, y, col, fill) {
+    const c = this.ctx;
+    c.beginPath(); c.arc(x, y, 6.5, 0, TAU); c.fillStyle = fill; c.fill(); c.lineWidth = 1.2; c.strokeStyle = 'rgba(5,8,22,0.8)'; c.stroke();
+    this.kit.icon(icon, x, y, 9.5, col);
+  }
+
+  // Row B: the objective strip (3.2, 3.14). Every hint field is optional: a half-built hint draws what it has.
+  objectiveStrip(F) {
+    const kit = this.kit, c = this.ctx, hint = F.hint, Wu = this.Wu, cx = Wu / 2, y = 39, t = F.time;
+    if (!hint) { kit.text('No mission. Hail a planet to find work.', cx, y, 14, COL.dim, 'center', 600); return; }
+    const n = clamp(fin(hint.stages) | 0, 0, 12), cur = clamp(fin(hint.stage, 1) | 0, 1, Math.max(1, n));
+    // left: title and stage pips, at most 334u
+    const st = this._strip || (this._strip = { title: null, stages: -1, T: '', text: null, max: -1, X: '' });
+    const title0 = typeof hint.title === 'string' ? hint.title : '', text0 = typeof hint.text === 'string' ? hint.text : '';
+    if (st.title !== title0 || st.stages !== n) { st.title = title0; st.stages = n; st.T = title0 ? kit.fit(title0.toUpperCase(), 334 - 10 - 13 * n, 12, 700) : ''; }
+    const title = st.T;
+    let px = 12;
+    if (title) { kit.text(title, 12, y, 12, COL.dim, 'left', 700); px += kit.measure(title, 12, 700) + 10; }
+    for (let i = 1; i <= n && px < 340; i++, px += 13) {
+      c.beginPath(); c.arc(px + 4, y, 4, 0, TAU);
+      if (i < cur) { c.fillStyle = COL.good; c.fill(); kit.icon('tick', px + 4, y, 7, COL.ink, LW26); }
+      else if (i === cur) { c.lineWidth = 2; c.strokeStyle = COL.objective; c.globalAlpha = 0.6 + 0.4 * Math.sin(t * 5); c.stroke(); c.globalAlpha = 1; }
+      else { c.lineWidth = 1.5; c.strokeStyle = '#55607f'; c.stroke(); }
+    }
+    // centre (at most 560u): stage chip, objective, count, progress line
+    const stageStr = n ? this.num2('stg', cur, n) : '';
+    const cnt = hint.count && typeof hint.count === 'object' ? this.count(hint.count) : null;
+    const chipW = stageStr ? kit.measure(stageStr, 14, 700) + 12 : 0;
+    const maxText = 560 - (chipW ? chipW + 8 : 0) - (cnt ? kit.measure(cnt, 14, 700) + 10 : 0);
+    if (st.text !== text0 || st.max !== maxText) { st.text = text0; st.max = maxText; st.X = text0 ? kit.fit(text0, maxText, 16, 700) : ''; }
+    const text = st.X;
+    const tw = text ? kit.measure(text, 16, 700) : 0;
+    const total = (chipW ? chipW + 8 : 0) + tw + (cnt ? 10 + kit.measure(cnt, 14, 700) : 0);
+    let x = cx - total / 2;
+    if (chipW) {
+      c.beginPath(); c.roundRect(x, y - 9, chipW, 18, 5); c.fillStyle = COL.objective; c.fill();
+      kit.text(stageStr, x + chipW / 2, y + 0.5, 14, COL.ink, 'center', 700);
+      x += chipW + 8;
+    }
+    if (text) {
+      kit.text(text, x, y, 16, COL.objective, 'left', 700);
+      c.fillStyle = 'rgba(255,226,122,0.18)'; c.fillRect(x, y + 10, tw, 3);
+      c.fillStyle = COL.objective; c.fillRect(x, y + 10, tw * clamp(fin(hint.prog), 0, 1), 3);
+      x += tw + 10;
+    }
+    if (cnt) kit.text(cnt, x, y, 14, '#ffffff', 'left', 700);
+    // right (at most 334u, ending at Wu - 12): the bonus
+    const b = hint.bonus;
+    if (b && typeof b === 'object' && typeof b.text === 'string' && b.text) {
+      const gold = fin(b.gold) > 0 ? this.num('bgold', fin(b.gold), '+') : '';
+      const gw = gold ? kit.measure(gold, 12, 700) + 18 : 0;
+      const bt = kit.fit(String(b.text), 334 - 22 - gw, 12, 700), bw = kit.measure(bt, 12, 700);
+      let bx = Wu - 12 - (16 + bw + 6 + (b.state === 'won' ? 14 : gw));
+      const col = b.state === 'won' ? COL.good : b.state === 'lost' ? COL.dim : COL.objective;
+      c.globalAlpha = b.state === 'won' || b.state === 'lost' ? 1 : 0.8;
+      kit.icon(b.state === 'lost' ? 'cross' : 'star', bx + 6, y, 13, col, b.state === 'won' ? FILL : b.state === 'lost' ? undefined : HOLLOW);
+      bx += 16;
+      kit.text(bt, bx, y, 12, col, 'left', 700);
+      if (b.state === 'lost') { c.fillStyle = col; c.fillRect(bx, y, bw, 1.5); }
+      bx += bw + 6;
+      if (b.state === 'won') kit.icon('tick', bx + 6, y, 13, COL.good);
+      else if (gold) { kit.icon('coin', bx + 6, y, 12, COL.gold); kit.text(gold, bx + 14, y, 12, COL.objective, 'left', 700); }
+      c.globalAlpha = 1;
+    }
+  }
+
+  count(cn) {
+    const have = fin(cn.have) | 0;
+    const label = typeof cn.label === 'string' && cn.label ? cn.label : null;
+    if (!Number.isFinite(cn.need)) return this.num('cnt', have, '', label ? ` ${label}` : ' left');
+    return this.num3('cnt2', have, cn.need | 0, label);
+  }
+
+  // ------------------------------------------------------------ cached strings for numbers
+
+  num(key, v, pre = '', post = '') {
+    let e = this._str.get(key);
+    if (!e) { e = { v: NaN, pre: '', post: '', s: '' }; this._str.set(key, e); }
+    if (e.v !== v || e.pre !== pre || e.post !== post) { e.v = v; e.pre = pre; e.post = post; e.s = pre + v + post; }
+    return e.s;
+  }
+  num2(key, a, b) {
+    let e = this._str.get(key);
+    if (!e) { e = { a: NaN, b: NaN, s: '' }; this._str.set(key, e); }
+    if (e.a !== a || e.b !== b) { e.a = a; e.b = b; e.s = `${a}/${b}`; }
+    return e.s;
+  }
+  num3(key, a, b, l) {
+    let e = this._str.get(key);
+    if (!e) { e = { a: NaN, b: NaN, l: null, s: '' }; this._str.set(key, e); }
+    if (e.a !== a || e.b !== b || e.l !== l) { e.a = a; e.b = b; e.l = l; e.s = `${a}/${b}${l ? ' ' + l : ''}`; }
+    return e.s;
+  }
+  clock(left) {
+    const s = Math.max(0, Math.ceil(fin(left)));
+    let e = this._str.get('clock');
+    if (!e) { e = { v: -1, s: '' }; this._str.set('clock', e); }
+    if (e.v !== s) { e.v = s; e.s = `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`; }
+    return e.s;
+  }
+}
+
+// ------------------------------------------------------------ helpers
+
+const BLOCK = ['overlays', 'screenfx', 'destroyed', 'status', 'radar', 'underBar', 'stack', 'alert', 'prompt', 'dock', 'roleLanes', 'topBar', 'boxes'];
+const ROLE_KEYS = ['helm', 'weapons', 'eng'];
+const GLYPH = { glyph: true };
+const NOLIST = [];
+const NOFR = {};
+const RESET_EV = { type: 'respawn' };
+const NOPROJ = (x, y, h, out) => { out.x = 0; out.y = 0; out.ok = false; return out; };
+const asObj = (v) => (v && typeof v === 'object' ? v : null);
+const seatOr0 = (s) => (Number.isInteger(s) && s >= 0 && s < 3 ? s : 0);
+function safeCall(f, a, d) { try { return f(a); } catch { return d; } }
+const donorOf = (s, sys) => (s.power && s.powerAge ? powerDonor(s, sys) : null);   // the sim's rule, for sim ships
+const _cr = { x: 0, y: 0, in: true };
+function clampR(dx, dy, r) {
+  const d = Math.hypot(dx, dy);
+  if (d > r) { _cr.x = (dx * r) / d; _cr.y = (dy * r) / d; _cr.in = false; } else { _cr.x = dx || 0; _cr.y = dy || 0; _cr.in = true; }
+  return _cr;
+}
+function idx(list, id) { if (!list) return -1; for (let i = 0; i < list.length; i++) if (list[i] === id) return i; return -1; }
+function diamondPath(c, x, y, s) { c.beginPath(); c.moveTo(x, y - s); c.lineTo(x + s, y); c.lineTo(x, y + s); c.lineTo(x - s, y); c.closePath(); }
+function hash(n) { n = (n ^ 61) ^ (n >>> 16); n = (n + (n << 3)) | 0; n ^= n >>> 4; n = Math.imul(n, 0x27d4eb2d); n ^= n >>> 15; return (n >>> 0) / 4294967296; }
+function mixHex(a, b, f) {
+  const r = Math.round(((a >> 16) & 255) * (1 - f) + ((b >> 16) & 255) * f), g = Math.round(((a >> 8) & 255) * (1 - f) + ((b >> 8) & 255) * f), bl = Math.round((a & 255) * (1 - f) + (b & 255) * f);
+  return `rgb(${r},${g},${bl})`;
 }

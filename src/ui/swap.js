@@ -26,7 +26,7 @@
 //   node.closed, node.changed (line-up differs from when it opened) are set by `done`; env.onClose(node) runs once.
 //   What main.js does on close (70 2.6): shut the warp map, afterSwap(world, input), show role cards if changed.
 //   The after-mission nudge (70 2.8) is drawn where it happens: the MISSION COMPLETE line and the shared-lane coach
-//   card by hudframe.js, the rail pulse by dock.js, the planet-menu row by the talk renderer; this screen only adds
+//   card by hud.js, the rail pulse by dock.js, the planet-menu row by the talk renderer; this screen only adds
 //   env.nudged's greeting on the result line.
 //
 // ROLE CARDS (70 2.7)
@@ -125,12 +125,9 @@ function typesOf(players, out) {
 }
 
 // 2.6: what changes on the ship when the screen closes; main.js also shuts the warp map. main.js calls this once, on
-// close (never draw or input). The engineering cursor is crew.js state, so its reset goes through crew.js's
-// resetEngCursor(ship) when crew.js has it (requested); until then the two fields of 2.6 are put back here.
+// close (never draw or input). The engineering cursor is crew.js state, so its reset goes through crew.js.
 export function afterSwap(world, input) {
-  const s = world && world.player;
-  if (s && typeof crewSim.resetEngCursor === 'function') crewSim.resetEngCursor(s);
-  else if (s && s.eng) { s.eng.row = 'guns'; s.eng.pick = 'auto'; }
+  if (world && world.player) crewSim.resetEngCursor(world.player);
   if (input && typeof input.guard === 'function') input.guard();
 }
 

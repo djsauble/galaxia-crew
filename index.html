@@ -9,7 +9,8 @@
 <style>
   html, body { margin: 0; height: 100%; background: #070a1a; overflow: hidden; }
   canvas { position: fixed; inset: 0; width: 100vw; height: 100vh; display: block; }
-  #hud { cursor: crosshair; }
+  /* the one colour grade (60 3.5): composited between the 3D picture and the HUD drawing, never drawn per frame */
+  #hud { cursor: crosshair; background: radial-gradient(ellipse at center, rgba(5,6,26,0) 55%, rgba(5,6,26,0.28) 100%); }
   #fail { position: fixed; inset: 0; display: none; align-items: center; justify-content: center; color: #cfe3ff; font: 600 18px system-ui, sans-serif; text-align: center; padding: 2em; }
 </style>
 </head>

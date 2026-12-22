@@ -36,7 +36,7 @@ import { ShipLayer } from '../src/render/shipview.js';
 import { PropLayer } from '../src/render/propviews.js';
 import { FxLayer, registerFx } from '../src/render/fx/index.js';
 import { screenfx } from '../src/render/screenfx.js';
-import { Hud } from '../src/render/hudframe.js';
+import { Hud } from '../src/render/hud.js';
 import { makeCamera, updateCamera, cameraEvent, applyPose, VIEW_K } from '../src/render/camera.js';
 import { makeCrew, join as joinSeat, rotate as rotateSeats } from '../src/seats.js';
 import { chipLookup } from '../src/bindings.js';

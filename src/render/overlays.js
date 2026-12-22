@@ -1,9 +1,9 @@
 // World-anchored overlays, drawn once in the one shared view (70 3.6, 3.14).
 //
 // export class Overlays
-//   new Overlays(hud)   hud is the Hud (hudframe.js / hud.js): reads hud.k, hud.R (layout rects in u),
-//                       hud.blocks (rects in u that edge arrows must step aside for, refreshed by the Hud
-//                       each frame before draw).
+//   new Overlays(hud)   hud is the Hud (hud.js): reads hud.kit, hud.w, hud.R (layout rects in u), hud.blocks (rects
+//                       in u that edge arrows must step aside for, refreshed by the Hud each frame before draw).
+//   call(str, str2, x, y, color, size, life, kind)   a pooled callout (hud.floatText uses it).
 //   event(ev)           intake (the Hud forwards every event): collision crash ram bonk text maneuver gadget
 //                       shield incoming boardTick boarded disabled yield respawn warp. Callouts, floats and
 //                       shouts live in a pool of 40; ram callouts and shouts follow their ship.
@@ -12,14 +12,15 @@
 //                       last on the arrow frame (priority, caps, slide 28u, step aside for hud.blocks, else 50%).
 //   board               { prog, left, t } while boardTick events arrive (the Hud prints the prompt lane).
 //   outsideZone         true while a `zone` marker exists and our ship is outside it (the alert lane).
-// Reads from fr: w, dt, time, project(x, y, h, out) -> out { x, y, ok } in CSS px (scene.project),
-//   hint (missionHint or null), view (allegianceView or null), predictPath (optional),
-//   and w.player, w.ships, w.planets, w.sun, w.lock, w.nearPlanet, w.kegs, w.c.
+// Reads from fr (the Hud's normalised frame): w, dt, time, project(x, y, h, out) -> out { x, y, ok } in CSS px
+//   (scene.project: the one camera, so overlays sit on the picture), hint (missionHint or null; any field may be
+//   missing), view (allegianceView or null), predictPath (optional), and w.player, w.ships, w.planets, w.sun,
+//   w.lock, w.nearPlanet, w.kegs, w.c.
 // Per frame: no allocation in the steady state (scratch points, pooled arrows and callouts); the helm
 // path is recomputed every second frame into a Float32Array(2 x 160) owned here.
 import { FACTIONS, SUN, WORLD_R } from '../sim/data.js';
 import { FOCUS_SHARE, TECH } from '../sim/techdata.js';
-import { radarPips, isThreat, arcOf } from '../sim/core.js';
+import { radarPips, radarRange, isThreat, arcOf } from '../sim/core.js';
 import { COL, ROLE_COLOR } from './hudkit.js';
 
 let K = null;   // the HudKit of the Hud being drawn (set at the top of draw)
@@ -45,7 +46,8 @@ const dkey = (d) => (d >= 1000 ? 100000 + Math.round(d / 100) : Math.round(d / 1
 const clamp = (v, a, b) => (v < a ? a : v > b ? b : v);
 const sel = (s) => (s?.ctl?.sub ?? null);
 const idOf = (s) => (s && typeof s === 'object' ? s.id : s);
-function inList(list, id) { if (!list) return -1; for (let i = 0; i < list.length; i++) if (list[i] === id) return i; return -1; }
+const arr = (v) => (Array.isArray(v) ? v : null);
+function inList(list, id) { if (!Array.isArray(list)) return -1; for (let i = 0; i < list.length; i++) if (list[i] === id) return i; return -1; }
 const STOCK_GUN = { id: 'plasma', mk: 1 };
 function gunRange(s) {
   const g = s.tech?.gun || STOCK_GUN, t = TECH[g.id];
@@ -69,6 +71,7 @@ export class Overlays {
     this.prog = new Float32Array(32); this.rising = new Uint8Array(32);
     this.pickI = new Int16Array(3); this.pickD = new Float64Array(3);
     this.fr = null; this.K = null; this.lbls = new Map();
+    this.pbox = [0, 1, 2].map(() => ({ on: false, x: 0, y: 0, w: 0, h: 0 }));   // planet labels drawn this frame (u)
     this.scene = { project: (x, y, h, out) => this.fr.project(x, y, h, out) };   // for HudKit.groundArc (CSS px)
   }
 
@@ -262,11 +265,12 @@ export class Overlays {
 
   markers(ctx, w, s, hint) {
     this.outsideZone = false;
-    if (!hint?.markers) return;
+    if (!hint || !Array.isArray(hint.markers)) return;
     const t = this.fr.time, P = this.P, pi = this.pickI, pd = this.pickD;
     pi[0] = pi[1] = pi[2] = -1; pd[0] = pd[1] = pd[2] = Infinity;
     for (let i = 0; i < hint.markers.length; i++) {
       const m = hint.markers[i];
+      if (!m || !Number.isFinite(m.x) || !Number.isFinite(m.y)) continue;   // a marker still being filled in
       const r = m.r || 120;
       if (i < 32) { const p = m.prog || 0; this.rising[i] = p > this.prog[i] + 1e-4 ? 1 : p < this.prog[i] ? 0 : this.rising[i]; this.prog[i] = p; }
       this.pr(m.x, m.y, 0, P);
@@ -386,18 +390,18 @@ export class Overlays {
   }
 
   objectiveArrow(w, s, hint) {
-    if (!hint?.point) return;
-    const p = hint.point;
+    const p = hint && hint.point;
+    if (!p || !Number.isFinite(p.x) || !Number.isFinite(p.y)) return;
     this.pr(p.x, p.y, 0, this.P);
     if (this.inView(this.P, -10)) return;
     const d = Math.hypot(p.x - s.x, p.y - s.y);
-    this.arrow('obj', p.x, p.y, OBJ, 1.25, this.dlabel('obj', hint.verb || 'GO', d), 'diamond');
+    this.arrow('obj', p.x, p.y, OBJ, 1.25, this.dlabel('obj', typeof hint.verb === 'string' && hint.verb ? hint.verb : 'GO', d), 'diamond');
   }
 
   incomingMarks(ctx, w, s, hint, t) {
     let any = false;
-    if (hint?.markers) {
-      for (const m of hint.markers) if (m.kind === 'incoming') { any = true; this.incomingOne(ctx, s, m.x, m.y, m.secs, t); }
+    if (hint && Array.isArray(hint.markers)) {
+      for (const m of hint.markers) if (m && m.kind === 'incoming' && Number.isFinite(m.x)) { any = true; this.incomingOne(ctx, s, m.x, m.y, m.secs, t); }
     }
     if (!any) for (const m of this.incoming) this.incomingOne(ctx, s, m.x, m.y, m.left, t);
   }
@@ -418,17 +422,17 @@ export class Overlays {
     const b = this.board;
     if (!b) return;
     let mark = null;
-    const ids = hint?.marks?.length ? hint.marks : hint?.spare;
+    const ids = arr(hint?.marks)?.length ? hint.marks : arr(hint?.spare);
     if (ids) for (const id of ids) { const sh = w.byId?.get(id); if (sh?.alive) { mark = sh; break; } }
     const x = mark ? mark.x : hint?.point?.x, y = mark ? mark.y : hint?.point?.y;
-    if (x == null) return;
+    if (!Number.isFinite(x) || !Number.isFinite(y)) return;
     const r = mark ? mark.radius * 2.1 : 120;
     this.ring(ctx, x, y, r, OBJ, 2, null, 0.35);
     this.ring(ctx, x, y, r, OBJ, 5, null, 1, -Math.PI / 2, -Math.PI / 2 + TAU * clamp(b.prog, 0, 1));
   }
 
   protectRings(ctx, w, hint) {
-    if (!hint?.protect?.length) return;
+    if (!arr(hint?.protect)?.length) return;
     for (const id of hint.protect) {
       const sh = w.byId?.get(id);
       if (sh?.alive) this.ring(ctx, sh.x, sh.y, sh.radius * 1.6, ALLY, 2.5, null, 0.75);
@@ -596,7 +600,7 @@ export class Overlays {
       this.diamond(ctx, Q.x, Q.y, on ? 6.5 : 5, q.offline ? null : on ? OBJ : 'rgba(255,255,255,0.75)', q.offline ? '#ff5a4a' : on ? '#ffffff' : 'rgba(5,8,22,0.8)');
       if (q.offline) { ctx.beginPath(); ctx.moveTo(Q.x - 4, Q.y - 4); ctx.lineTo(Q.x + 4, Q.y + 4); ctx.moveTo(Q.x + 4, Q.y - 4); ctx.lineTo(Q.x - 4, Q.y + 4); ctx.strokeStyle = '#ff5a4a'; ctx.lineWidth = 1.5; ctx.stroke(); }
     }
-    const want = hint?.part && inList(hint.targets, lock.id) >= 0 ? hint.part : null;
+    const want = typeof hint?.part === 'string' && inList(hint.targets, lock.id) >= 0 ? hint.part : null;
     const lbl = AIM[sub] || AIM.hull;
     K.outlined(lbl, P.x, P.y - rr - 14, 14, OBJ);
     if (want && want === sub) {
@@ -621,8 +625,8 @@ export class Overlays {
 
   ships(ctx, w, s, fr) {
     const hint = fr.hint, t = fr.time, P = this.P, Q = this.Q;
-    const rr = 1300 + 600 * radarPips(s);
-    const objN = hint ? (hint.objN ?? hint.targets?.length ?? 0) : 0;
+    const rr = radarRange(s);   // the sim's scope, halved in a mission cloud
+    const objN = hint ? (Number.isFinite(hint.objN) ? hint.objN : arr(hint.targets)?.length ?? 0) : 0;
     const wing = w.c?.perk?.wingName;
     for (let i = 0; i < w.ships.length; i++) {
       const sh = w.ships[i];
@@ -669,7 +673,7 @@ export class Overlays {
       // brackets and tags
       if (tagged || mark) {
         this.brackets(ctx, P.x, P.y, Math.max(14, sr * 1.35), OBJ);
-        const done = mark && (sh.disabled || (hint?.part && partDown(sh, hint.part)));
+        const done = mark && (sh.disabled || (typeof hint?.part === 'string' && partDown(sh, hint.part)));
         if (mark) {
           let tag = 'DISABLE', col = OBJ;
           if (done) { tag = 'DONE! HOLD FIRE'; col = GOOD; } else if (sh.hp / Math.max(1, sh.maxHp) < 0.4 && Math.sin(t * 8) > -0.3) { tag = 'LIMPING: EASY!'; col = '#ffb347'; }
@@ -721,24 +725,48 @@ export class Overlays {
       const d = Math.hypot(p.x - s.x, p.y - s.y);
       if (d < da) { c = b; dc = db; b = a; db = da; a = p; da = d; } else if (d < db) { c = b; dc = db; b = p; db = d; } else if (d < dc) { c = p; dc = d; }
     }
-    this.planet(ctx, s, a, da, view); this.planet(ctx, s, b, db, view); this.planet(ctx, s, c, dc, view);
+    this.planet(ctx, s, a, da, view, 0); this.planet(ctx, s, b, db, view, 1); this.planet(ctx, s, c, dc, view, 2);
   }
-  planet(ctx, s, p, d, view) {
+  // A planet in view gets its name and allegiance under the disc; when that spot is off the view (a big planet at the
+  // edge), on the rim facing our ship instead. Either way the two lines stay inside the free view, clear of the
+  // status block and radar, and edge arrows step aside for them (this.pbox).
+  planet(ctx, s, p, d, view, slot) {
+    const box = this.pbox[slot];
+    box.on = false;
     if (!p) return;
     const F = FACTIONS[p.faction], P = this.P;
     this.pr(p.x, p.y, 0, P);
     const pv = view?.planets?.[p.id];
-    if (this.inView(P, this.rad(p.x, p.y, p.radius))) {
+    const rp = this.rad(p.x, p.y, p.radius);
+    if (this.inView(P, rp)) {
+      const R = this.hud.R.free, cx = P.x, cy = P.y;
       this.pr(p.x, p.y + p.radius * 0.95, 0, P);
-      this.tag(p.name, P.x, P.y + 16, 16, '#ffffff');
+      let ax = P.x, ay = P.y + 16;
+      if (!P.ok || ay + 26 > R.y + R.h - 8 || ax < R.x + 40 || ax > R.x + R.w - 40) {
+        this.pr(s.x, s.y, 0, this.Q);
+        const dx = this.Q.x - cx, dy = this.Q.y - cy, l = Math.hypot(dx, dy) || 1, o = Math.min(rp + 26, l * 0.75);
+        ax = cx + (dx / l) * o; ay = cy + (dy / l) * o - 9;
+      }
       const lbl = pv?.label || F?.short || '';
       const icons = (pv?.role === 'ally' ? 18 : 0) + (pv?.home ? 18 : 0), lw = K.measure(lbl, 14, 700);
-      const R = this.hud.R.free, half = (lw + icons) / 2 + 4;
-      const gx = clamp(P.x, R.x + half, R.x + R.w - half) - icons / 2;
-      K.outlined(lbl, gx, P.y + 34, 14, F?.color || NEUT);
+      const nw = K.measure(p.name, 16, 700), half = Math.max(nw, lw + icons) / 2 + 4;
+      ax = clamp(ax, R.x + half, R.x + R.w - half); ay = clamp(ay, R.y + 12, R.y + R.h - 32);
+      // step out of the status block and radar (and any lane that is busy this frame)
+      const bl = this.hud.blocks;
+      if (bl) for (let k = 0; k < bl.length; k++) {
+        const r = bl[k];
+        if (ax + half > r.x && ax - half < r.x + r.w && ay + 28 > r.y && ay - 10 < r.y + r.h) {
+          const below = r.y + r.h + 14, above = r.y - 32;
+          ay = below <= R.y + R.h - 32 && (Math.abs(below - ay) <= Math.abs(above - ay) || above < R.y + 12) ? below : above;
+        }
+      }
+      box.on = true; box.x = ax - half; box.y = ay - 10; box.w = 2 * half; box.h = 38;
+      K.outlined(p.name, ax, ay, 16, '#ffffff');
+      const gx = ax - icons / 2;
+      K.outlined(lbl, gx, ay + 18, 14, F?.color || NEUT);
       let ix = gx + lw / 2 + 11;
-      if (pv?.role === 'ally') { K.icon('star', ix, P.y + 34, 14, OBJ); ix += 18; }
-      if (pv?.home) K.icon('house', ix, P.y + 34, 14, OBJ);
+      if (pv?.role === 'ally') { K.icon('star', ix, ay + 18, 14, OBJ); ix += 18; }
+      if (pv?.home) K.icon('house', ix, ay + 18, 14, OBJ);
     } else this.arrow('planet', p.x, p.y, F?.color || NEUT, 0.85, this.dlabel(p.id, p.name, d), null);
   }
 
@@ -883,12 +911,13 @@ export class Overlays {
       if (b.label && Math.abs(b.lx - x) < b.tw / 2 + 12 && Math.abs(b.ly - y) < 18) return false;
     }
     const bl = this.hud.blocks;
-    if (bl) for (let k = 0; k < bl.length; k++) {
-      const r = bl[k];
-      if (x + 20 > r.x && x - 20 < r.x + r.w && y + 20 > r.y && y - 20 < r.y + r.h) return false;
-      if (a.label && a.lx + a.tw / 2 > r.x && a.lx - a.tw / 2 < r.x + r.w && a.ly + 9 > r.y && a.ly - 9 < r.y + r.h) return false;
-    }
+    if (bl) for (let k = 0; k < bl.length; k++) if (this.hits(a, x, y, bl[k])) return false;
+    for (let k = 0; k < 3; k++) if (this.pbox[k].on && this.hits(a, x, y, this.pbox[k])) return false;
     return true;
+  }
+  hits(a, x, y, r) {
+    if (x + 20 > r.x && x - 20 < r.x + r.w && y + 20 > r.y && y - 20 < r.y + r.h) return true;
+    return !!a.label && a.lx + a.tw / 2 > r.x && a.lx - a.tw / 2 < r.x + r.w && a.ly + 9 > r.y && a.ly - 9 < r.y + r.h;
   }
   perim(x, y) {
     const R = this.hud.R.arrows;

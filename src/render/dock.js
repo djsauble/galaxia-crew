@@ -4,11 +4,14 @@
 //
 // EXPORTS
 //   dockRects(Wu, Hu, out) -> { D, x0, cx, helm, weapons, eng, rail }   rectangles in u (70 3.3)
-//   DOCK_CHIPS                 70 1.6 as data: the chips each panel prints, per owner device and layout
+//   DOCK_CHIPS                 70 1.6 as data, per device and layout (W: helm with weapons, H: weapons with helm,
+//                              D: dedicated engineer, S: shared), read from bindings.js (dev pages print it)
 //   dockChips(dev, roles)      -> { helm, weapons, eng } chip sets for a seat of that device holding those roles
+//                              (bindings.panelChips: the one table the controls, hints and chips all come from)
 //   class Dock
 //     new Dock(kit?)           kit: the HUD's HudKit (needed only for the draw(fr) form)
 //     rects                    the last dockRects (u); the HUD hands screenfx `rects.<role> x kit.k` (CSS px)
+//     hot                      { swap, pause } rail items as drawn last frame (u; w 0 when absent), for mouse hits
 //     event(ev)                give it every sim event (hud.event): ready, heavy, denied, focus, nudge
 //     draw(kit, w, ui)  or  draw(fr) with fr.w and the ui fields below (the HUD frame object, read whole)
 //                              once per frame, after kit.begin() / kit.units(); no allocation in steady state
@@ -20,15 +23,17 @@
 //   owner, devs  seats owner map { helm, weapons, eng } -> seat 0..2, and the device type per seat index
 //                ('pad' | 'kb1' | 'kb2' | null). Or players: [{ device (type or { type }), seat, roles }] (G.players),
 //                or crew: the seats model ({ owner }) plus devs. Default: seat 0 on a pad holds all three.
+//                Each panel's tag is its owner's seat; its chips are that seat's device and line-up (bindings.js).
 //   hints | opts.hints   the "Control hints" option; false hides the chips and the HELM hint row
 //   hold         crewControls().hold { cell, safeFire, safeHeavy } 0..1 (hold rings)
-//   toast        null | { text, chip }: the rail toast for an idle controller (70 2.5)
+//   toast        null | { text, chip, post? }: the rail toast for an idle controller (70 2.5), the chip between the two
 //   radarPips(s), powerDonor(s, sys), topSpeed(s), maneuverRate(s), gadgetRate(s)   the sim's pure readers
 //   warpBlocked  warpBlocked(w) as a function, or its value (string | null) for this frame
 //                Readers are optional (local fallbacks), so the dock never imports sim behaviour modules.
 // Reads from the sim: w.player (90 3.2), w.lock, w.c (cells, rations, ordnance), TECH and FOCUS_SHARE (techdata.js).
 import { COL, ROLE_COLOR, ROLE_NAME, ROLE_ICON, ROLES, STATUS_COLOR, FACTION_COLOR, hullColor } from './hudkit.js';
 import { TECH, FOCUS_SHARE } from '../sim/techdata.js';
+import { panelChips, devType, SWAP_CHIP, PAUSE_CHIP } from '../bindings.js';
 
 // ------------------------------------------------------------------ layout and chips
 
@@ -43,42 +48,21 @@ export function dockRects(Wu, Hu, out = {}) {
   return out;
 }
 
-const KB1H = { head: ['WASD', 'fly'], row: [['Space', 'thrust'], ['Shift', 'brake']], warp: 'T', man: 'Q', hail: 'F' };
-const KB1W = { head: ['Mouse', 'aim'], fire: 'Click', heavy: 'R-click', sub: 'R' };
-export const DOCK_CHIPS = {
-  helm: {   // key: device, plus 'W' when the owner also holds WEAPONS
-    pad: { head: ['L-stick', 'steer'], row: [['RT', 'thrust'], ['LT', 'brake']], warp: 'Y', man: 'LB', hail: 'A' },
-    padW: { head: ['L-stick', 'fly'], row: [['L-stick', 'push far: thrust'], ['LT', 'brake']], warp: 'Y', man: 'LB', hail: 'A' },
-    kb1: KB1H, kb1W: KB1H,
-    kb2: { head: ['Arrows', 'fly'], row: [['Enter', 'thrust'], ['/', 'brake']], warp: 'M', man: 'R-Shift', hail: 'H' },
-    kb2W: { head: ['Arrows', 'fly + aim'], row: [['/', 'brake']], warp: 'M', man: 'R-Shift', hail: 'H' },
-  },
-  weapons: {   // key: device, plus 'H' when the owner also holds HELM
-    pad: { head: ['Stick', 'aim'], fire: 'RT', heavy: 'RB', sub: 'X' },
-    padH: { head: ['R-stick', 'aim'], fire: 'RT', heavy: 'RB', sub: 'X' },
-    kb1: KB1W, kb1H: KB1W,
-    kb2: { head: ['Arrows', 'aim'], fire: 'Enter', heavy: ',', sub: '.' },
-    kb2H: { head: null, fire: 'Enter', heavy: ',', sub: '.' },
-  },
-  eng: {   // key: device, plus 'D' (dedicated: the owner holds only ENGINEERING) or 'S' (shared)
-    padD: { head: ['L-stick', 'pick + power'], keys: null, cursor: true, pick: true, cell: 'Y', cellRow: false, focus: ['LB', 'RB'], repair: 'A', gadget: 'X' },
-    padS: { head: ['D-pad', 'power'], keys: null, cursor: true, pick: false, cell: null, cellRow: true, focus: ['R3'], repair: 'B', gadget: 'L3' },
-    kb1D: { head: ['WASD', 'pick + power'], keys: ['1', '2', '3', '4'], cursor: true, pick: true, cell: 'G', cellRow: false, focus: ['X', 'C'], repair: 'Space', gadget: 'V' },
-    kb1S: { head: null, keys: ['1', '2', '3', '4'], cursor: false, pick: false, cell: 'G', cellRow: false, focus: ['X', 'C'], repair: 'Z', gadget: 'V' },
-    kb2D: { head: ['Arrows', 'pick + power'], keys: ['7', '8', '9', '0'], cursor: true, pick: true, cell: 'O', cellRow: false, focus: [';', "'"], repair: 'Enter', gadget: 'L' },
-    kb2S: { head: null, keys: ['7', '8', '9', '0'], cursor: false, pick: false, cell: 'O', cellRow: false, focus: [';', "'"], repair: 'K', gadget: 'L' },
-  },
-  swap: { pad: 'Back', kb1: 'Tab', kb2: '\\' },
-  pause: { pad: 'Start', kb1: 'Esc', kb2: 'Esc' },
-};
-const devOf = (d) => (d === 'kb1' || d === 'kb2' ? d : 'pad');
-export function dockChips(dev, roles) {
-  const d = devOf(dev), has = (r) => roles.includes(r);
-  return {
-    helm: DOCK_CHIPS.helm[d + (has('weapons') ? 'W' : '')],
-    weapons: DOCK_CHIPS.weapons[d + (has('helm') ? 'H' : '')],
-    eng: DOCK_CHIPS.eng[d + (roles.length === 1 ? 'D' : 'S')],
-  };
+const devOf = devType;   // 'pad' | 'kb1' | 'kb2' from a type or a device object
+export const DOCK_CHIPS = (() => {
+  const o = { helm: {}, weapons: {}, eng: {}, swap: SWAP_CHIP, pause: PAUSE_CHIP };
+  for (const d of ['pad', 'kb1', 'kb2']) {
+    o.helm[d] = panelChips(d, 'helm').helm; o.helm[d + 'W'] = panelChips(d, 'pilotGunner').helm;
+    o.weapons[d] = panelChips(d, 'weapons').weapons; o.weapons[d + 'H'] = panelChips(d, 'pilotGunner').weapons;
+    o.eng[d + 'D'] = panelChips(d, 'eng').eng; o.eng[d + 'S'] = panelChips(d, 'captain').eng;
+  }
+  return o;
+})();
+export const dockChips = (dev, roles) => panelChips(dev, roles);
+// The bindings combo of the seat that holds `role` (no allocation): its stations from the owner map.
+function comboOf(owner, seat) {
+  const h = owner.helm === seat, w = owner.weapons === seat, e = owner.eng === seat;
+  return h && w && e ? 'captain' : h && w ? 'pilotGunner' : h && e ? 'helmEng' : w && e ? 'weaponsEng' : h ? 'helm' : w ? 'weapons' : 'eng';
 }
 
 // ------------------------------------------------------------------ names and small helpers
@@ -163,6 +147,7 @@ export class Dock {
     this.pow = [-1, -1, -1, -1];
     this.move = { from: -1, to: -1, t: -9 };
     this.nudgeT = -99; this.focusT = -9;
+    this.hot = { swap: { x: 0, y: 0, w: 0, h: 0 }, pause: { x: 0, y: 0, w: 0, h: 0 } };
   }
 
   event(ev) {
@@ -222,18 +207,15 @@ export class Dock {
       c.save(); c.beginPath(); c.roundRect(P.x, P.y, P.w, P.h, 8); c.clip();
       this.zone = P;
       const hH = owner.helm === seat, hW = owner.weapons === seat;
+      // the owner's chips: that seat's device and line-up, straight from bindings.js
+      const set = panelChips(dev, comboOf(owner, seat))[role] || DEF_SET[role];
       let headR = P.x + P.w - 8;
-      if (ui.hints) {
-        const set = role === 'helm' ? DOCK_CHIPS.helm[dev + (hW ? 'W' : '')]
-          : role === 'weapons' ? DOCK_CHIPS.weapons[dev + (hH ? 'H' : '')]
-            : DOCK_CHIPS.eng[dev + (hH || hW ? 'S' : 'D')];
-        headR = this._headChip(kit, P, set.head);
-      }
+      if (ui.hints) headR = this._headChip(kit, P, set.head);
       this._header(kit, P, role, seat, t);
       if (s) {
-        if (role === 'helm') this._helm(kit, w, s, ui, P, dev, hW, t);
-        else if (role === 'weapons') this._weapons(kit, w, s, ui, P, dev, hH, t);
-        else this._eng(kit, w, s, ui, P, dev, !(hH || hW), t, headR);
+        if (role === 'helm') this._helm(kit, w, s, ui, P, set, t);
+        else if (role === 'weapons') this._weapons(kit, w, s, ui, P, set, t);
+        else this._eng(kit, w, s, ui, P, set, !(hH || hW), t, headR);
       }
       this.zone = null;
       c.restore();
@@ -268,12 +250,12 @@ export class Dock {
   }
 
   // ---- 3.7 HELM
-  _helm(kit, w, s, ui, P, dev, ownW, t) {
-    const c = kit.ctx, X = P.x, Y = P.y, L = DOCK_CHIPS.helm[dev + (ownW ? 'W' : '')], hints = ui.hints, h = ui.hint;
+  _helm(kit, w, s, ui, P, L, t) {
+    const c = kit.ctx, X = P.x, Y = P.y, hints = ui.hints, h = ui.hint;
     // SPEED
     const sp = Math.hypot(s.vx || 0, s.vy || 0), top = Math.max(1, ui.topSpeed ? ui.topSpeed(s) : s.vmax || 400);
     let match = false;
-    if (h && h.speedMax > 0 && h.point) match = Math.hypot(s.x - h.point.x, s.y - h.point.y) <= (h.radius || 0);
+    if (h && h.speedMax > 0 && h.point && Number.isFinite(h.point.x)) match = Math.hypot(s.x - h.point.x, s.y - h.point.y) <= (h.radius || 0);
     const bx = match ? X + 104 : X + 62, bw = match ? 128 : 170;
     kit.text(match ? 'MATCH SPEED' : 'SPEED', X + 8, Y + 36.5, match ? 12 : 14, match ? COL.objective : COL.label, 'left', 700);
     kit.bar(bx, Y + 31, bw, 10, sp / top, COL.helm);
@@ -323,8 +305,8 @@ export class Dock {
   }
 
   // ---- 3.8 WEAPONS: guns (x 8 to 200), then the target readout (x 208 to 432)
-  _weapons(kit, w, s, ui, P, dev, ownH, t) {
-    const c = kit.ctx, X = P.x, Y = P.y, L = DOCK_CHIPS.weapons[dev + (ownH ? 'H' : '')], hints = ui.hints, h = ui.hint;
+  _weapons(kit, w, s, ui, P, L, t) {
+    const c = kit.ctx, X = P.x, Y = P.y, hints = ui.hints, h = ui.hint;
     const safety = !!(h && h.holdFire), hold = ui.hold || NO;
     // energy
     const ef = (s.energy || 0) / 100, low = ef < 0.15;
@@ -437,7 +419,7 @@ export class Dock {
       c.globalAlpha = ga;
       return;
     }
-    const tagged = !!(h && h.targets && h.targets.includes(lock.id));
+    const tagged = !!(h && Array.isArray(h.targets) && h.targets.includes(lock.id));
     // name row
     let sr = xr;
     if (lock.disabled) {
@@ -528,7 +510,7 @@ export class Dock {
   }
   _parts(kit, s, ui, L, x0, xr, Y, chips, hints, tagged, t) {
     const c = kit.ctx, h = ui.hint, yc = Y + 109;
-    const want = h && h.part && tagged ? normPart(h.part) : null;
+    const want = h && typeof h.part === 'string' && tagged ? normPart(h.part) : null;
     const sel = normPart(s.ctl ? s.ctl.sub : null);
     // capture mark done: the wanted part is out (or the mark latched DISABLED)
     if (L.disabled || (L.capture && want && partOff(L, want))) {
@@ -563,8 +545,8 @@ export class Dock {
   }
 
   // ---- 3.12 ENGINEERING
-  _eng(kit, w, s, ui, P, dev, dedicated, t, headR) {
-    const c = kit.ctx, X = P.x, Y = P.y, L = DOCK_CHIPS.eng[dev + (dedicated ? 'D' : 'S')], hints = ui.hints, h = ui.hint;
+  _eng(kit, w, s, ui, P, L, dedicated, t, headR) {
+    const c = kit.ctx, X = P.x, Y = P.y, hints = ui.hints, h = ui.hint;
     const p = s.power || NOPOWER, cs = w.c || NO;
     const rOff = isOff(s, 'reactor');
     const row = s.eng && s.eng.row ? s.eng.row : 'guns';
@@ -586,7 +568,7 @@ export class Dock {
       donor = ui.powerDonor ? ui.powerDonor(s, sys) : powerDonorF(s, sys);
       if (donor === 'spare') donor = null;
     }
-    const want = h && h.power;
+    const want = h && Array.isArray(h.power) ? h.power : null;
     const ga = c.globalAlpha;
     for (let i = 0; i < 4; i++) {
       const sys = SYS[i], ry = Y + 26 + i * 23, yc = ry + 11;
@@ -606,7 +588,7 @@ export class Dock {
         c.fillStyle = 'rgba(90,200,255,0.6)'; c.fill(); c.setLineDash(DASH); c.lineWidth = 1.2; c.strokeStyle = COL.shield; c.stroke(); c.setLineDash(NODASH);
       }
       if (want) for (let k = 0; k < want.length; k++) {
-        if (want[k][0] !== sys || !(want[k][1] > 0)) continue;
+        if (!want[k] || want[k][0] !== sys || !(want[k][1] > 0)) continue;
         const px = X + 122 + (Math.min(4, want[k][1]) - 1) * 18;
         c.beginPath(); c.roundRect(px - 1.5, yc - 7.5, 18, 15, 4); c.lineWidth = 1.5; c.strokeStyle = COL.objective; c.stroke();
         c.beginPath(); c.moveTo(px + 3.5, ry - 1); c.lineTo(px + 11.5, ry - 1); c.lineTo(px + 7.5, ry + 3); c.closePath(); c.fillStyle = COL.objective; c.fill();
@@ -643,7 +625,7 @@ export class Dock {
       } else kit.holdChip(L.cell, X + 336 + dxC, cy, (ui.hold && ui.hold.cell) || 0, CELL_RING);
     }
     // noise (stealth only)
-    if (h && h.noise) {
+    if (h && h.noise && Number.isFinite(h.noise.now) && Number.isFinite(h.noise.max)) {
       const q = h.noise.now <= h.noise.max, ny = Y + 108;
       kit.icon('ear', fx + 7, ny, 14, q ? COL.good : '#ff5a4a');
       kit.text(q ? 'QUIET' : 'LOUD', fx + 18, ny + 0.5, 14, q ? COL.good : '#ff5a4a', 'left', 700);
@@ -722,9 +704,8 @@ export class Dock {
     let lcol = burning ? STATUS_COLOR.burn : '#ffffff';
     if (starved && room < kit.measure('NO SNACKS', 12, 700) && (t % 3) >= 1.5) { label = 'NO SNACKS'; ls = 12; lcol = COL.warn; }
     kit.text(label, X + 344, yc + 0.5, ls, lcol, 'left', 700);
-    let x = X + 344 + Math.max(baseW, kit.measure(label, ls, 700)) + 6;
     const fixing = s.ctl && s.ctl.repair;
-    if (hints) x += kit.holdChip(L.repair, x, yc, fixing ? (t * 0.9) % 1 : 0, NO);
+    if (hints) kit.holdChip(L.repair, X + 344 + Math.max(baseW, kit.measure(label, ls, 700)) + 6, yc, fixing ? (t * 0.9) % 1 : 0, NO);
     if (starved && room >= kit.measure('NO SNACKS', 12, 700)) kit.text('NO SNACKS', X + 492, yc + 0.5, 12, COL.warn, 'right', 700);
     // repair strip: wand, hull, helm, engine, reactor, guns, heavy (heavy only when fitted)
     const pick = dedicated && s.eng ? s.eng.pick || 'auto' : 'auto', sy = Y + 59;
@@ -756,7 +737,7 @@ export class Dock {
   // ---- tabs (70 3.3): a station alert, else the mission's advice for that station
   _tab(kit, s, ui, role, P, t) {
     const alert = alertFor(s, role);
-    const adv = !alert && ui.hint && ui.hint.advice ? ui.hint.advice[role] : null;
+    const a = !alert && ui.hint && ui.hint.advice ? ui.hint.advice[role] : null, adv = typeof a === 'string' && a ? a : null;
     if (!alert && !adv) return;
     const c = kit.ctx, str = kit.fit(alert || adv, P.w - 16 - 40, 14, 700);
     const tw = kit.measure(str, 14, 700) + 20 + 18, x = P.x + 8, y = P.y - 24;
@@ -782,22 +763,26 @@ export class Dock {
       if (d === 'kb1') k1 = true; else if (d === 'kb2') k2 = true; else pad = true;
     }
     if (!n) pad = true;
+    const hot = this.hot, hs = hot.swap, hp = hot.pause;
+    hs.w = 0;
     // centre item
     const toast = ui.toast;
-    if (toast) {
-      const tw = kit.measure(toast.text, 14, 700) + (toast.chip ? kit.chipWidth(toast.chip, GLYPH) + 8 : 0);
-      let x = rc.cx - tw / 2;
+    if (toast && toast.text) {
+      const cw = toast.chip ? kit.chipWidth(toast.chip, GLYPH) + 8 : 0, pw = toast.post ? kit.measure(toast.post, 14, 700) : 0;
+      let x = rc.cx - (kit.measure(toast.text, 14, 700) + cw + pw) / 2;
       kit.text(toast.text, x, cy + 0.5, 14, '#ffffff', 'left', 700);
       x += kit.measure(toast.text, 14, 700) + 8;
-      if (toast.chip) kit.chip(toast.chip, x, cy, GLYPH);
+      if (toast.chip) x += kit.chip(toast.chip, x, cy, GLYPH) + 8;
+      if (toast.post) kit.text(toast.post, x, cy + 0.5, 14, '#ffffff', 'left', 700);
     } else {
       const word = n > 1 ? 'SWAP STATIONS' : 'ADD A PLAYER';
       let cw = 0;
-      if (pad) cw += kit.chipWidth('Back', GLYPH) + 5;
-      if (k1) cw += kit.chipWidth('Tab') + 5;
-      if (k2) cw += kit.chipWidth('\\') + 5;
+      if (pad) cw += kit.chipWidth(SWAP_CHIP.pad, GLYPH) + 5;
+      if (k1) cw += kit.chipWidth(SWAP_CHIP.kb1) + 5;
+      if (k2) cw += kit.chipWidth(SWAP_CHIP.kb2) + 5;
       const tw = 16 + 6 + kit.measure(word, 14, 700) + 8 + cw - 5;
       const nudge = n > 1 && ui.reminders && t - this.nudgeT < 20, sc = nudge ? 1 + 0.03 * (1 - Math.cos(t * Math.PI * 2)) : 1;
+      hs.x = rc.cx - tw / 2 - 10; hs.y = cy - 11; hs.w = tw + 20; hs.h = 22;
       c.save(); c.translate(rc.cx, cy); c.scale(sc, sc);
       let x = -tw / 2;
       c.beginPath(); c.roundRect(x - 10, -11, tw + 20, 22, 11);
@@ -807,16 +792,19 @@ export class Dock {
       x += 22;
       kit.text(word, x, 0.5, 14, COL.eng, 'left', 700);
       x += kit.measure(word, 14, 700) + 8;
-      if (pad) x += kit.chip('Back', x, 0, GLYPH) + 5;
-      if (k1) x += kit.chip('Tab', x, 0, NO) + 5;
-      if (k2) kit.chip('\\', x, 0, NO);
+      if (pad) x += kit.chip(SWAP_CHIP.pad, x, 0, GLYPH) + 5;
+      if (k1) x += kit.chip(SWAP_CHIP.kb1, x, 0, NO) + 5;
+      if (k2) kit.chip(SWAP_CHIP.kb2, x, 0, NO);
       c.restore();
     }
-    // PAUSE, right
-    let x = R0.x + R0.w - 12;
-    if (k1 || k2) x -= kit.chip('Esc', x, cy, R) + 4;
-    if (pad) x -= kit.chip('Start', x, cy, R) + 4;
+    // PAUSE, right (Esc stands for both keyboards)
+    const right = R0.x + R0.w - 12;
+    let x = right;
+    if (k1 || k2) x -= kit.chip(PAUSE_CHIP.kb1, x, cy, R) + 4;
+    if (pad) x -= kit.chip(PAUSE_CHIP.pad, x, cy, R) + 4;
     kit.text('PAUSE', x - 2, cy + 0.5, 12, COL.dim, 'right', 700);
+    const pw = kit.measure('PAUSE', 12, 700);
+    hp.x = x - 4 - pw; hp.y = R0.y; hp.w = right - hp.x; hp.h = R0.h;
   }
 
   // Trigger safety pill over the WEAPONS panel while a fire or heavy input is held (70 3.8).
@@ -849,6 +837,7 @@ export class Dock {
 }
 
 const fn = (v) => (typeof v === 'function' ? v : null);
+const DEF_SET = panelChips('pad', 'captain');
 const DEF_OWNER = { helm: 0, weapons: 0, eng: 0 };
 const DEF_DEVS = ['pad'];
 const FLASH = { flash: true };

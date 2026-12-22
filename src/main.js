@@ -1,352 +1,587 @@
-// Galaxia Crew: boot, mode router (title, play, gallery), the frame loop, event fan-out, saves, debug parameters.
-import { Input, crewControls } from './input.js';
+// Galaxia Crew: boot, the mode router (title, play, gallery), the frame of 90 8.1, the event fan-out (scene, HUD,
+// audio, main), saves and trophies through storage.js, seats (seats.js) with the swap screen and role cards, the
+// pause menu and warp map, debug URL parameters (90 8.9) and window.__game.
+//
+// One frame in play (90 8.1): input.poll; the crew's controls (crewControls over the seats) or the autopilot; the
+// action flags of 90 5.2; loop.feed / loop.run with the hit-stop hold; every event to scene.event, hud.event,
+// router.event and main's own handlers; the camera (scene.cam) and its pose with screenfx's offsets; scene.sync and
+// one render; router.frame (loops, mood); hud.draw; then the screens on top (planet dialogs through Menus, the swap
+// screen, role cards, pause, warp map) and the screens' 3D preview window last.
+// window.__game = G (90 3.10) with G.api = { simStep, hail, startGame(kind, origin), joinDevice, openSwap,
+// loadFixture(str) } for the smoke scripts (tests/smoke/ui.mjs).
+import { Input, Device, crewControls } from './input.js';
 import { makeLoop } from './loop.js';
-import { readSave, writeSave, wipeSave, plantSave, addTrophy } from './storage.js';
-import { GameAudio } from './audio.js';
+import { readSave, writeSave, wipeSave, plantSave, readTrophies, addTrophy } from './storage.js';
+import { makeCrew, join as seatJoin, leave as seatLeave } from './seats.js';
+import { chipLookup, devType, SWAP_CHIP } from './bindings.js';
+import { GameAudio } from './audio/engine.js';
+import { AudioRouter } from './audio/router.js';
 import { Scene3D } from './render/scene.js';
 import { Hud } from './render/hud.js';
+import { screenfx } from './render/screenfx.js';
+import { VIEW_K } from './render/camera.js';
 import { Menus } from './ui/menus.js';
+import * as SWAP from './ui/swap.js';
+import * as TITLE from './ui/title.js';
 import { DT, newWorld, newGame, simStep } from './sim/game.js';
-import { startCampaign, hail, canHail } from './sim/campaign.js';
-import { isThreat } from './sim/core.js';
+import { startCampaign, hail, canHail, swapNudgeSeen } from './sim/campaign.js';
 import { missionHint } from './sim/missions.js';
 import { tipsNote } from './sim/tips.js';
 import { makeAutopilot, autopilotStep } from './sim/autopilot.js';
 import { buildScenario } from './sim/scenarios.js';
 
-const ROLE_SPLIT = { 1: [['helm', 'weapons', 'eng']], 2: [['helm', 'weapons'], ['eng']], 3: [['helm'], ['weapons'], ['eng']] };
+const MUSIC_VOL = [0, 0.3, 0.6, 0.95];
 const glCv = document.getElementById('gl'), hudCv = document.getElementById('hud');
 const params = new URLSearchParams(location.search);
-const num = (k, d) => (params.has(k) && Number.isFinite(Number(params.get(k))) ? Number(params.get(k)) : d);
+const num = (k, d) => (params.has(k) && params.get(k) !== '' && Number.isFinite(Number(params.get(k))) ? Number(params.get(k)) : d);
+const clamp = (v, a, b) => (v < a ? a : v > b ? b : v);
 
-let scene;
-try { scene = new Scene3D(glCv); } catch (e) { document.getElementById('fail').style.display = 'flex'; throw e; }
+// ---------------------------------------------------------------- the pieces
+
 const hud = new Hud(hudCv);
+let scene;
+try {
+  scene = new Scene3D(glCv, { onCallout: (str, x, y, colour) => hud.floatText(x, y, str, colour) });
+} catch (e) { document.getElementById('fail').style.display = 'flex'; throw e; }
 const audio = new GameAudio();
+const router = new AudioRouter(audio);
 const menus = new Menus(hud, audio);
 const input = new Input(hudCv);
 const loop = makeLoop(DT);
+const cam = scene.cam;
+scene.bodies.onSound = (name, x, y) => router.at(name, x, y);
+screenfx.onRumble = (role, strength, ms) => rumble(role, strength, ms);
 
 const G = {
-  mode: 'lobby', players: [], world: null, paused: false, pauseFresh: false, warpOpen: false, crewOpen: false, roleCardsT: 0,
-  time: 0, acc: 0, shake: 0, flash: 0, combatT: 0,
-  opts: { music: 2, hints: true, reminders: true }, bot: null, speed: 1, spin: 0, noSave: false, quit: false, lostName: null,
-  loop, cam: null, gallery: null, galleryError: null,
-  stats: { fps: 60, drawCalls: 0, tris: 0, steps: 0, events: {}, mine: {} },
-  lobby: { players: [], origin: 'adventurers', save: null, t: 0, audioHint: true, join: joinDevice, leave: leaveDevice },
+  mode: 'title', world: null, crew: makeCrew(), players: [],
+  paused: false, pauseFresh: false, crewOpen: false, warpOpen: false, warpFresh: false, roleCardsT: 0,
+  opts: { music: 2, hints: true, reminders: true }, bot: null, loop, cam, lostName: null, quit: null,
+  stats: { fps: 60, drawCalls: 0, tris: 0, steps: 0, events: {}, mine: {}, quality: 0 },
+  time: 0, frame: 0, speed: 1, acc: 0, spin: 0, noSave: false, origin: 'adventurers', save: null, trophies: [],
+  modal: 0, swapNode: null, titleNode: null, roleCards: null, cardsDue: false, hold: null, lastControls: null, preview: null,
+  toast: null, toastT: 0, toastSeen: new Map(), nudgeT: 0, chips: null, devs: [null, null, null], errors: [],
+  demo: null, demoBot: null, demoAcc: 0, demoSpin: 0, launch: null, gallery: null, galleryError: null,
+  scene, hud, menus, input, audio, router,
 };
-G.lobby.players = G.players;
-window.__game = G; // handy for debugging and the smoke scripts
+G.lobby = { save: null }; // v1 name kept for older smoke checks
+window.__game = G;
 G.api = {
-  simStep, hail, startGame: (k) => startGame(k), joinDevice, openSwap: () => swapStations(),
-  loadFixture: (str) => { plantSave(str); G.lobby.save = readSave(); return !!G.lobby.save; },
+  simStep, hail,
+  startGame: (kind = 'new', origin) => {
+    if (typeof kind === 'string' && kind.startsWith('new:')) { origin = kind.slice(4); kind = 'new'; }
+    startGame(kind, origin); return G.mode === 'play';
+  },
+  joinDevice: (d) => joinDevice(d),
+  openSwap: () => { if (G.mode === 'play') openSwap(G.paused ? 'pause' : G.world && G.world.dialog ? 'planet' : 'flight'); return G.crewOpen; },
+  loadFixture: (str) => { plantSave(str); setSave(readSave()); return !!G.save; },
 };
 
-// ---------------------------------------------------------------- saves
+function report(where, e) {
+  const msg = `${where}: ${String((e && e.message) || e)}`;
+  if (G.errors.includes(msg)) return;
+  if (G.errors.length >= 12) G.errors.shift();
+  G.errors.push(msg);
+  console.error(`main: ${where}`, e);
+}
+
+// ---------------------------------------------------------------- saves and trophies (storage.js, 40 10.1)
 
 function save() {
   const w = G.world;
   if (!w || !w.c || G.bot || G.noSave) return;
   writeSave(w.c);
 }
-
-// ---------------------------------------------------------------- seats (v1 rotate until the swap screen lands)
-
-function assignRoles() {
-  const split = ROLE_SPLIT[G.players.length] || [];
-  G.players.forEach((p, i) => { p.roles = split[i]; p.idx = i; p.crewSize = G.players.length; });
-  input.kb2Active = G.players.some((p) => p.device.type === 'kb2');
+function setSave(c) {
+  G.save = c || null; G.lobby.save = G.save;
+  if (G.titleNode) G.titleNode.env.save = G.save;   // title.js rebuilds its game selector when the save changes
 }
-function joinDevice(d) {
+function trophyList() { const t = readTrophies(); return Object.keys(t).filter((k) => t[k]); }
+
+// ---------------------------------------------------------------- seats (70 2.2): players hold seats, roles are derived
+
+const makePlayer = (device, seat) => ({ device, seat, roles: [], crewSize: 1 });
+
+// After any join, leave, take or rotate: roles from the seat model, kb2's borrowed keys, the crew's chips.
+function seatsChanged() {
+  SWAP.seatPlayers(G.crew, G.players);
+  input.kb2Active = G.players.some((p) => p.device && p.device.type === 'kb2');
+  chipsFor();
+}
+// The crew-wide chip lookup (bindings.chipLookup), rebuilt only when the line-up or a seat's device type changes.
+let chipSig = -1;
+function chipsFor() {
+  const D = G.devs, o = G.crew.owner;
+  D[0] = D[1] = D[2] = null;
+  for (const p of G.players) if (p.seat >= 0 && p.seat < 3) D[p.seat] = devType(p.device);
+  let sig = (o.helm + 1) + 4 * (o.weapons + 1) + 16 * (o.eng + 1);
+  for (let i = 0; i < 3; i++) sig = sig * 4 + (D[i] === 'pad' ? 1 : D[i] === 'kb1' ? 2 : D[i] === 'kb2' ? 3 : 0);
+  if (sig !== chipSig || !G.chips) { chipSig = sig; G.chips = chipLookup(G.crew, D.slice()); }
+  return G.chips;
+}
+
+function joinDevice(d, lobby = G.mode === 'title') {
   if (typeof d === 'string') d = input.devices.get(d);
-  if (!d || G.players.length >= 3 || G.players.some((p) => p.device === d)) return false;
-  G.players.push({ device: d, roles: [], idx: 0, crewSize: 1, rect: { x: 0, y: 0, w: 1, h: 1 }, view: { x: 0, y: 0, w: 1, h: 1, cam: { tx: 0, ty: 0, height: 1200 } }, cx: null, cy: null });
-  assignRoles();
+  if (!d || G.players.some((p) => p.device === d)) return false;
+  const seat = seatJoin(G.crew, lobby);
+  if (seat < 0) return false;
+  G.players.push(makePlayer(d, seat));
+  seatsChanged();
   return true;
 }
-function leaveDevice(d) {
-  const i = G.players.findIndex((p) => p.device === d);
-  if (i >= 0) G.players.splice(i, 1);
-  assignRoles();
-}
-function swapStations() {
-  if (G.players.length > 1) { G.players.push(G.players.shift()); assignRoles(); for (const p of G.players) p.cx = null; hud.say('Stations swapped! Check your new controls.', 'good'); }
-  else hud.say('Plug in a controller or grab the other keyboard to add a player!', 'info');
-}
-const fakePad = (i) => ({ id: 'bot' + i, type: 'pad', name: 'Bot ' + (i + 1), connected: true, lx: 0, ly: 0, rx: 0, ry: 0, lt: 0, rt: 0,
-  b: {}, p: {}, hf: {}, hp: {}, flick: {}, menu: {}, guard() {} });
+const botDevice = (i) => { const d = new Device('bot' + i, 'pad', 'Bot ' + (i + 1)); d.bot = true; return d; };
+const playerOf = (seat) => { for (const p of G.players) if (p.seat === seat) return p; return null; };
+const helmPlayer = () => playerOf(G.crew.owner.helm);
+const isSeated = (d) => { for (const p of G.players) if (p.device === d) return true; return false; };
 
-// ---------------------------------------------------------------- worlds
-
-let demo = null;
-function demoWorld() {
-  const w = newWorld(7);
-  newGame(w, 'adventurers');
-  w.c.encT = 1e9;
-  return w;
+// Rumble by station (70 9.6): the pad of the seat holding that station; role null rumbles every pad.
+function rumble(role, strength, ms) {
+  if (G.bot || G.mode !== 'play') return;
+  if (!role || role === 'all') { for (const p of G.players) input.rumble(p.device, strength, ms); return; }
+  const p = playerOf(G.crew.owner[role]);
+  if (p) input.rumble(p.device, strength, ms);
 }
-const demoView = { x: 0, y: 0, w: 1, h: 1, cam: { tx: 0, ty: 0, height: 700, orbit: 0 } };
 
-function seedOf() { return num('seed', 0) || (Date.now() % 100000); }
+// Mouse aim through the one camera (70 1.4): the unit vector from the crew's ship to the point under the cursor.
+const MOUSE = { x: 0, y: 0 }, AIM = { x: 0, y: 0 };
+function mouseAim() {
+  const s = G.world && G.world.player;
+  if (!s || !input.mouse.moved) return null;
+  const p = scene.unproject(input.mouse.x, input.mouse.y, MOUSE);
+  if (!p) return null;
+  const dx = p.x - s.x, dy = p.y - s.y, d = Math.hypot(dx, dy);
+  if (d < 10) return null;
+  AIM.x = dx / d; AIM.y = dy / d;
+  return AIM;
+}
+// Does the gunner aim with the mouse this frame? (then the camera does not lean toward the aim: 70 3.0). A keyboard-1
+// gunner without helm aims with W A S D while held (input.js aim), and that leans like a stick.
+function mouseGunner() {
+  const p = playerOf(G.crew.owner.weapons), d = p && p.device;
+  if (!d || d.type !== 'kb1') return false;
+  return G.crew.owner.helm === p.seat || !(d.lx || d.ly);
+}
+
+// ---------------------------------------------------------------- worlds: title, new game, scenario
+
+function seedOf() { return num('seed', 0) || (Date.now() % 100000) || 1; }
+
+function resetScreens() {
+  G.paused = G.pauseFresh = G.crewOpen = G.warpOpen = G.warpFresh = false;
+  G.roleCardsT = 0; G.roleCards = null; G.cardsDue = false; G.swapNode = null; G.preview = null;
+  G.acc = 0; G.spin = 0; G.lastControls = null; G.hold = null; G.toast = null; G.toastT = 0; G.nudgeT = 0;
+  menus.reset(); hud.reset(); router.reset(); loop.reset(); input.guard();
+}
 
 function begin(w) {
-  G.world = w; G.mode = 'play'; G.paused = false; G.warpOpen = false; G.acc = 0; G.spin = 0;
-  for (const p of G.players) p.cx = null;
-  hud.msgs.length = 0;
-  loop.reset();
-  input.guard();
+  G.world = w; G.mode = 'play'; G.titleNode = null; G.demo = null; G.demoBot = null;
+  resetScreens();
+  cam.orbit = null; cam.snap();
+  scene.build(w);
+  seatsChanged();
 }
 
-function startGame(kind) {
-  const w = newWorld(seedOf());
-  if (kind === 'continue' && G.lobby.save) startCampaign(w, G.lobby.save); else newGame(w, G.lobby.origin);
+function startGame(kind = 'new', origin = G.origin) {
+  if (!G.players.length) joinDevice(input.kb1, true);
+  origin = origin === 'pirates' ? 'pirates' : 'adventurers';
+  G.origin = origin;
+  let w = newWorld(seedOf()), note = null;
+  if (kind === 'continue' && G.save) {
+    try { startCampaign(w, G.save); } catch (e) {
+      report('continue', e);
+      w = newWorld(seedOf()); newGame(w, origin);
+      note = 'That saved crew would not load, so here is a brand new one!';
+    }
+  } else newGame(w, origin);
   begin(w);
-  const c = w.c, done = c.missionsDone ?? c.questsDone ?? 0;
-  hud.say(done === 0 && !c.mission && !c.quest ? 'Welcome aboard! Fly to the planet and hail it to find a mission.' : 'Welcome back, crew!', 'quest');
+  if (note) hud.say(note, 'warn');
+  else if (kind === 'continue') hud.say('Welcome back, crew!', 'quest'); // a new crew gets the campaign's own welcome tip
   save();
+  showCards(true);
 }
 
 // ?scenario=raid|finale|range|tpl with level, kit, cls, tpl (90 8.9). Never saves.
 const SCENARIO_KEYS = ['level', 'kit', 'cls', 'tpl', 'fleet', 'tech', 'mk', 'item', 'hull'];
 function startScenario(kind) {
-  const seed = seedOf();
-  const w = newWorld(seed);
-  const opts = { kind, seed };
+  const seed = seedOf(), w = newWorld(seed), opts = { kind, seed };
   for (const k of SCENARIO_KEYS) if (params.has(k)) opts[k] = params.get(k); // scenarios.js reads strings and owns the defaults
   const origin = params.get('origin'); // an unknown origin would throw before the frame loop starts
   newGame(w, origin === 'pirates' || origin === 'adventurers' ? origin : opts.kit === 'pirates' ? 'pirates' : 'adventurers');
-  let info = null, note = null;
+  let info = null;
   try { info = buildScenario(w, opts); } catch (e) { console.warn('scenario:', e); }
-  if (!info) note = `Scenario "${kind}" is not ready yet. Here is a normal game instead.`;
   G.noSave = true;
   begin(w);
   const lv = info && (info.kind === 'finale' ? `class ${info.cls}` : `level ${info.level}`);
-  hud.say(note || `Scenario: ${kind}${lv ? ` (${lv})` : ''}. Good luck, crew!`, note ? 'warn' : 'quest');
+  hud.say(info ? `Scenario: ${kind}${lv ? ` (${lv})` : ''}. Good luck, crew!` : `Scenario "${kind}" is not ready yet. Here is a normal game instead.`, info ? 'quest' : 'warn');
 }
 
 function quitToTitle(wipe) {
   if (wipe) wipeSave(); else save();
-  G.mode = 'lobby'; G.world = null; G.paused = false; G.bot = null; G.noSave = false; G.warpOpen = false;
-  G.lobby.save = readSave();
-  demo = demoWorld();
-  loop.reset();
+  G.world = null; G.bot = null; G.noSave = false; G.speed = 1;
+  resetScreens();
+  setSave(readSave());
+  openTitle();
+}
+
+// The title (70 6.5): the demo world flies itself behind the station picker; nothing is saved.
+function openTitle() {
+  G.mode = 'title';
+  G.trophies = trophyList();
+  const w = newWorld(7);
+  newGame(w, 'adventurers');
+  if (w.c) w.c.encT = 1e9;
+  G.demo = w; G.demoBot = makeAutopilot({ skill: 'ok', seed: 7 }); G.demoAcc = 0; G.demoSpin = 0;
+  cam.orbit = 1.2; cam.focus.x = w.player ? w.player.x : 0; cam.focus.y = w.player ? w.player.y : 0;
+  scene.build(w);
+  G.titleNode = TITLE.openTitle({
+    crew: G.crew, players: G.players, save: G.save, trophies: G.trophies, audio,
+    audioHint: () => !audio.ready(), makePlayer, onJoin: seatsChanged, onLeave: seatsChanged,
+    start: (kind, origin) => { G.launch = { kind, origin }; },
+  });
+  seatsChanged();
+}
+
+// ---------------------------------------------------------------- the action flags (90 5.2) and screens
+
+const canStepNow = () => !!G.world && !G.world.dialog && !G.paused && !G.crewOpen && G.roleCardsT <= 0;
+const stepCrew = (c) => simStep(G.world, c, DT);
+
+function openPause() {
+  if (G.paused) return;
+  G.paused = true; G.pauseFresh = true; G.warpOpen = false;
+  loop.clearPresses();
+}
+
+const NUDGE_DONE = Object.freeze({ type: 'tipDone', key: 'swap' });
+function openSwap(from, joiner = null, viaRow = false) {
+  const w = G.world;
+  if (G.crewOpen || !w || G.roleCardsT > 0) return;
+  if (!viaRow) { try { swapNudgeSeen(w); } catch (e) { report('swapNudgeSeen', e); } } // the planet row clears it in the sim
+  G.warpOpen = false;
+  G.swapNode = SWAP.openSwap({ crew: G.crew, players: G.players, from, joiner, nudged: G.nudgeT > 0, audio,
+    makePlayer, onJoin: seatsChanged, onLeave: seatsChanged });
+  G.nudgeT = 0;
+  hud.event(NUDGE_DONE); // the nudge's coach card lasts 12 s or until the swap screen opens (70 7.2)
+  G.crewOpen = true;
+  loop.clearPresses();
   input.guard();
 }
-
-// ---------------------------------------------------------------- layout + cameras (v1 views until the one camera lands)
-
-function layout() {
-  const W = hud.W, H = hud.H, k = hud.k;
-  const top = Math.round(30 * k);
-  G.topH = top;
-  const n = G.players.length || 1;
-  const widths = n === 1 ? [1] : n === 2 ? [0.64, 0.36] : [0.345, 0.345, 0.31];
-  let x = 0;
-  const list = G.players.length ? G.players : [G.ghost || (G.ghost = { device: { type: 'pad', connected: true }, roles: ['helm', 'weapons', 'eng'], idx: 0, crewSize: 1, rect: {}, view: { cam: { tx: 0, ty: 0, height: 1200 } }, cx: null })];
-  list.forEach((p, i) => {
-    const w = Math.round(W * widths[i]);
-    p.rect = { x, y: top, w: i === n - 1 ? W - x : w, h: H - top };
-    const engOnly = p.roles.length === 1 && p.roles[0] === 'eng';
-    Object.assign(p.view, { x: p.rect.x, y: top, w: p.rect.w, h: engOnly ? Math.round(p.rect.h * 0.25) : p.rect.h });
-    x += w;
-  });
-  return list;
+function closeSwap() {
+  const node = G.swapNode;
+  G.swapNode = null; G.crewOpen = false; G.warpOpen = false;
+  SWAP.afterSwap(G.world, input); // the engineering cursor back to GUNS / AUTO, the release guard (70 2.6)
+  seatsChanged();
+  if (node && node.changed) { if (node.env.from === 'flight') showCards(false); else G.cardsDue = true; }
 }
 
-const TAN = Math.tan((46 / 2) * Math.PI / 180);
-function updateCameras(w, views, dt) {
-  const s = w.player;
-  for (const p of views) {
-    const V = p.view, cam = V.cam;
-    const helm = p.roles.includes('helm'), guns = p.roles.includes('weapons');
-    const aspect = V.w / V.h;
-    if (!helm && !guns) {
-      cam.orbit = G.time * 0.22; cam.tx = s.x; cam.ty = s.y; cam.height = 70 + s.radius * 2.6; cam.shake = 0;
-      continue;
-    }
-    cam.orbit = null;
-    let tx = s.x, ty = s.y;
-    const half = helm && guns ? 640 : helm ? 720 : 520;
-    if (helm) { tx += Math.max(-420, Math.min(420, s.vx * 0.6)); ty += Math.max(-300, Math.min(300, s.vy * 0.5)); }
-    if (guns) {
-      const a = s.rawAim ?? s.a;
-      const lead = helm ? 90 : 230;
-      tx += Math.cos(a) * lead; ty += Math.sin(a) * lead;
-      if (w.lock) { tx += (w.lock.x - s.x) * 0.22; ty += (w.lock.y - s.y) * 0.22; }
-    }
-    if (p.cx == null) { p.cx = tx; p.cy = ty; }
-    const sm = Math.min(1, dt * 4);
-    p.cx += (tx - p.cx) * sm; p.cy += (ty - p.cy) * sm;
-    cam.tx = p.cx; cam.ty = p.cy;
-    const height = Math.max(850, Math.min(2500, half / (TAN * aspect))) * (1 + Math.max(0, (s.radius - 26) / 26) * 0.35);
-    cam.height = cam.height ? cam.height + (height - cam.height) * Math.min(1, dt * 3) : height;
-    cam.shake = G.shake;
+// Role cards (70 2.7): at every launch and after a swap that changed the line-up. The sim waits while they show.
+function showCards(launch) {
+  if (G.bot || !G.world || !G.players.length) return;
+  const s = G.world.player;
+  G.roleCards = SWAP.roleCards(G.crew, G.players, { launch, tech: s ? s.tech : null });
+  G.roleCardsT = G.roleCards.dur;
+  G.cardsDue = false;
+  loop.clearPresses();
+}
+
+function openWarp(w) {
+  G.warpOpen = true; G.warpFresh = true;
+  try { tipsNote(w, 'warpMap'); } catch (e) { report('tipsNote', e); }
+}
+function closeWarp() {
+  G.warpOpen = false;
+  const p = helmPlayer();
+  if (p && p.device) p.device.guard(); // the map's last press does not also fly the ship
+}
+
+// "Carry on without Controller 2" (70 2.5): that seat leaves; its stations go to whoever has fewest.
+// The last seat cannot leave (somebody has to fly), so a lone captain's lost controller hands its seat to a keyboard.
+function dropLost() {
+  const p = G.players.find((q) => q.device && q.device.connected === false);
+  if (!p) return;
+  if (seatLeave(G.crew, p.seat, false)) G.players.splice(G.players.indexOf(p), 1);
+  else {
+    const kb = [input.kb1, input.kb2].find((d) => !isSeated(d));
+    if (!kb) return;
+    p.device = kb;
+    hud.say(kb.type === 'kb1' ? 'The keyboard has the ship now! WASD to fly.' : 'The keyboard has the ship now! Arrow keys to fly.', 'info');
   }
+  seatsChanged();
+  G.paused = false;
+  showCards(false);
 }
 
-function mouseAim(pl) {
-  const s = G.world && G.world.player;
-  if (!s || !pl.view || !pl.view.camera) return null;
-  const p = scene.unproject(pl.view, input.mouse.x, input.mouse.y);
-  if (!p) return null;
-  const dx = p.x - s.x, dy = p.y - s.y, d = Math.hypot(dx, dy);
-  return d > 10 ? { x: dx / d, y: dy / d } : null;
+function toggleFullscreen() {
+  try { if (document.fullscreenElement) document.exitFullscreen(); else document.documentElement.requestFullscreen().catch(() => {}); } catch { /* not allowed */ }
 }
-
-// ---------------------------------------------------------------- events
-
-const UI_SFX = { move: 'move', pipUp: 'pipUp', pipDown: 'pipDown', cell: 'cell', sub: 'swap', pick: 'move', coin: 'coin', deny: 'deny',
-  accept: 'accept', hail: 'hail', transmission: 'transmission', alarm: 'alarm', scan: 'scan', swap: 'swap' };
-const SHOT_SFX = { plasma: 'plasma', bubble: 'decoy', storm: 'shieldMode', scrap: 'bump' };
-const MANEUVER_SFX = { blink: 'scan', boing: 'bump', ramspeed: 'ramStart', afterburn: 'ramStart' };
-
-function handleEvents(w) {
-  const s = w.player;
-  const vol = (x, y) => (s && Number.isFinite(x) ? Math.max(0, 1 - Math.hypot(x - s.x, y - s.y) / 1900) : 0.5);
-  const ev0 = G.stats.events, mine = G.stats.mine;
-  for (const ev of w.events) {
-    ev0[ev.type] = (ev0[ev.type] || 0) + 1;
-    if (ev.player) mine[ev.type] = (mine[ev.type] || 0) + 1;
-    scene.event(ev);
-    hud.event(ev, w);
-    switch (ev.type) {
-      case 'shot':
-        if (ev.on === false || ev.wid === 'disint') break; // the beam hum is a loop (setBeam)
-        audio.sfx(ev.player ? SHOT_SFX[ev.wid] || 'plasma' : 'eplasma', ev.player ? (ev.wid === 'scrap' ? 0.6 : 1) : vol(ev.x, ev.y));
-        break;
-      case 'heavy': audio.sfx('missile', ev.player ? 1 : vol(ev.x, ev.y) * 0.7); break;
-      case 'hit':
-        if (ev.player) { audio.sfx('hit'); G.shake = Math.min(26, G.shake + 4 + (ev.dmg || 0) * 0.6); rumbleAll(0.5, 120); } else audio.sfx('ehit', vol(ev.x, ev.y));
-        break;
-      case 'shield': if (ev.player) audio.sfx('shield', 0.8); break;
-      case 'arcDown': if (ev.player) audio.sfx('shieldMode', 0.8); break;
-      case 'boom':
-        audio.sfx(ev.size > 20 && !ev.small ? 'boom' : 'boomS', Math.max(0.15, vol(ev.x, ev.y)));
-        if (ev.size > 20) G.shake = Math.min(30, G.shake + vol(ev.x, ev.y) * ev.size * 0.4);
-        if (ev.player) { audio.sfx('dead'); G.shake = 40; rumbleAll(1, 600); }
-        break;
-      case 'kegBoom': case 'mineBoom': case 'implode':
-        audio.sfx(ev.type === 'implode' ? 'boom' : 'boomS', Math.max(0.2, vol(ev.x, ev.y)));
-        G.shake = Math.min(24, G.shake + vol(ev.x, ev.y) * 10);
-        break;
-      case 'rocketPop': if (ev.hit) audio.sfx('ehit', vol(ev.x, ev.y)); break;
-      case 'bubblePop': audio.sfx('decoy', vol(ev.x, ev.y) * 0.5); break;
-      case 'wellOpen': audio.sfx('scan', vol(ev.x, ev.y)); break;
-      case 'chain': audio.sfx('shieldMode', ev.player ? 0.8 : 0.4); break;
-      case 'ram': audio.sfx('ram', ev.player || ev.byPlayer ? 1 : vol(ev.x, ev.y)); if (ev.player || ev.byPlayer) { G.shake = 26; rumbleAll(1, 300); } break;
-      case 'collision': case 'crash': case 'bonk':
-        if (ev.player || ev.ship === s || ev.a === s || ev.b === s) { audio.sfx('bump'); G.shake = Math.min(20, G.shake + (ev.hard ? 14 : 5)); }
-        break;
-      case 'telegraph': if (ev.kind === 'ram') audio.sfx('ramStart', vol(ev.x, ev.y) * 0.6); break;
-      case 'maneuver': audio.sfx(MANEUVER_SFX[ev.id] || 'ramStart', ev.player ? 1 : vol(ev.x, ev.y) * 0.6); break;
-      case 'gadget': audio.sfx('cell', ev.player ? 0.8 : vol(ev.x ?? s.x, ev.y ?? s.y) * 0.5); break;
-      case 'focus': if (ev.player) audio.sfx('shieldMode', 0.6); break;
-      case 'ready': if (ev.player !== false) audio.sfx('pipUp', 0.5); break;
-      case 'denied': if (ev.player !== false) audio.sfx('deny', 0.7); break;
-      case 'station': if (ev.player) audio.sfx(ev.off ? 'stationOff' : 'stationOn'); break;
-      case 'ui': if (UI_SFX[ev.name]) audio.sfx(UI_SFX[ev.name]); break;
-      case 'questDone': case 'missionDone': audio.sfx('questDone'); break;
-      case 'warp': audio.sfx('warp'); G.flash = 0.9; for (const p of G.players) p.cx = null; break;
-      case 'respawn': for (const p of G.players) p.cx = null; G.flash = 0.6; break;
-      case 'save': save(); break;
-      case 'newGame': G.quit = true; break;
-      case 'trophy': addTrophy(ev.faction); break;
-      case 'openCrew': swapStations(); break;
-      default: break;
-    }
-  }
-  w.events.length = 0;
-}
-
-function rumbleAll(strength, ms) {
-  if (G.bot) return;
-  for (const p of G.players) input.rumble(p.device, strength, ms);
-}
-
-function pickMood(w) {
-  const s = w.player;
-  if (w.dialog) return w.dialog.incoming ? 'combat' : w.dialog.id === 'victory' ? 'title' : 'dock';
-  let near = false, boss = false;
-  for (const o of w.ships) {
-    if (!isThreat(o)) continue;
-    const d = Math.hypot(o.x - s.x, o.y - s.y);
-    if (d < 1900) near = true;
-    if (o.boss && d < 2800) boss = true;
-  }
-  if (near || boss) G.combatT = 5;
-  if (boss) return 'boss';
-  return G.combatT > 0 ? 'combat' : 'explore';
-}
-
-function beamOn(w) {
-  const B = w.beams, n = B ? (B.n ?? B.length) : 0;
-  for (let i = 0; i < n; i++) if (B[i] && B[i].player) return true;
-  return false;
-}
+function applyMusic() { audio.setMusicVol(MUSIC_VOL[G.opts.music] ?? 0.6); }
 
 // ---------------------------------------------------------------- stepping
 
-// The crew's frame: controls through the press latch, action flags (90 5.2), then fixed steps.
+// The crew's frame: controls through the press latch, the action flags, then fixed steps with the hit-stop hold.
 function crewFrame(w, dt, hint) {
   const s = w.player;
-  const modal = !!w.dialog || G.paused;
-  if (!modal) {
-    const helmOwner = G.players.find((p) => p.roles.includes('helm'));
-    const pl = G.warpOpen && helmOwner ? G.players.filter((p) => p !== helmOwner) : G.players; // the map owns the helm's device
-    const { c, act, hold } = crewControls(pl, mouseAim, !!(hint && hint.holdFire));
-    G.hold = hold; // hold rings for the HUD (the object is reused by crewControls)
-    if (input.global.esc || input.global.p) act.pause = true;
-    if (input.global.tab) act.crew = true;
-    if (helmOwner && G.warpOpen && helmOwner.device.p && helmOwner.device.p.start) act.pause = true;
-    if (act.pause) { G.paused = true; G.pauseFresh = true; menus.pauseSel = 0; audio.sfx('ok'); loop.clearPresses(); }
-    else if (act.crew) swapStations();
-    if (!G.paused) {
-      if (act.warp && s.alive && helmOwner) {
-        G.warpOpen = !G.warpOpen; audio.sfx('swap');
-        if (G.warpOpen) { tipsNote(w, 'warpMap'); G.warpFresh = true; } else input.guard();
-      } else if (act.hail && !G.warpOpen && canHail(w)) { hail(w); loop.clearPresses(); }
-      loop.feed(c);
+  G.hold = null;
+  if (canStepNow()) {
+    const r = crewControls(G.players, mouseAim, !!(hint && hint.holdFire), G.warpOpen);
+    G.hold = r.hold; G.lastControls = r.c;
+    const a = r.act;
+    const rail = input.kb1.p.Mouse0 && typeof hud.hit === 'function' ? hud.hit(input.mouse.x, input.mouse.y) : null;
+    if (a.pause || input.global.esc || input.global.p || rail === 'pause') openPause();
+    else if (a.crew || input.global.tab || rail === 'swap') {
+      const k1 = input.global.tab && !a.crew && !isSeated(input.kb1) && G.players.length < 3 ? input.kb1 : null;
+      openSwap('flight', k1); // an idle keyboard 1's Tab is its swap button: its bench slot pulses (70 2.5)
+    }
+    else {
+      if (a.warp && !G.warpOpen && s && s.alive && helmPlayer()) openWarp(w);
+      else if (a.hail && !G.warpOpen && canHail(w)) { hail(w); loop.clearPresses(); }
+      loop.feed(r.c);
     }
   }
-  loop.run(dt, (c) => simStep(w, c, DT), () => !w.dialog && !G.paused, false);
-  if (w.dialog) loop.clearPresses();
+  const n = loop.run(dt, stepCrew, canStepNow, screenfx.holdLeft() > 0);
+  if (!canStepNow()) loop.clearPresses();
+  G.stats.steps += n;
+  return n * DT;
 }
 
 // ?auto: the autopilot drives every seat (dialogs, shopping, missions; 90 D27). No latch, no hit-stop, no saves.
-function botFrame(w, dt) {
-  if (G.paused) { G.acc = 0; return; }
-  if (input.global.esc || input.global.p) { G.paused = true; G.pauseFresh = true; menus.pauseSel = 0; return; }
-  G.acc += dt * G.speed; // dt is the real frame time (to 0.15 s), so a slow machine still sees the bot in real time
+function botFrame(w, rdt) {
+  if ((input.global.esc || input.global.p) && !G.crewOpen) { if (G.paused) G.paused = false; else openPause(); }
+  if (G.paused || G.crewOpen || G.roleCardsT > 0) { G.acc = 0; return 0; }
+  G.acc += Math.min(0.15, rdt) * G.speed; // the real frame time, so a slow machine still sees the bot in real time
   const cap = Math.ceil(9 * G.speed);
-  let n = 0;
+  let n = 0, ran = 0;
   while (G.acc >= DT && n < cap) {
     G.acc -= DT; n++;
     const c = autopilotStep(w, G.bot, DT);
     if (w.dialog) { // the autopilot could not close it this step; never stall forever
-      if (++G.spin > 600) { console.warn(`autopilot: closing a stuck dialog (${w.dialog.id})`); w.dialog = null; G.spin = 0; }
+      if (++G.spin > 600) {
+        console.warn(`autopilot: closing a stuck dialog (${w.dialog.id})`);
+        const d = w.dialog, o = d.options && Number.isInteger(d.back) ? d.options[d.back] : null;
+        if (o && !o.disabled && typeof o.act === 'function') o.act();
+        if (w.dialog === d) w.dialog = null;
+        G.bot.forced = (G.bot.forced || 0) + 1; G.spin = 0;
+      }
       continue;
     }
     G.spin = 0;
-    if (c) simStep(w, c, DT);
+    if (c) { G.lastControls = c; simStep(w, c, DT); ran++; }
   }
   if (n >= cap) G.acc = 0;
-  G.stats.steps += n;
+  G.stats.steps += ran;
+  return ran * DT;
 }
 
-// ---------------------------------------------------------------- gallery (?gallery=<mode>, gallery.js owns the modes)
+// ---------------------------------------------------------------- events (90 §6)
 
+function drain(w) {
+  const evs = w.events, E = G.stats.events, mine = G.stats.mine;
+  for (let i = 0; i < evs.length; i++) {
+    const ev = evs[i];
+    E[ev.type] = (E[ev.type] || 0) + 1;
+    if (ev.player) mine[ev.type] = (mine[ev.type] || 0) + 1;
+    try {
+      scene.event(ev);
+      hud.event(ev, w);
+      if (ev.type !== 'nudge' || nudgeOn()) router.event(ev, w);
+      mainEvent(ev, w);
+    } catch (e) { report(`event ${ev.type}`, e); }
+  }
+  evs.length = 0;
+}
+
+// The after-mission nudge runs only with two or more players and with Swap reminders on (70 2.8).
+const nudgeOn = () => G.players.length >= 2 && G.opts.reminders !== false;
+
+// Main's own handlers (the MAIN rows of 90 §6). The camera snaps, the allegiance dressing, the planet moods and the
+// mission prewarm are the scene's (scene.event).
+function mainEvent(ev, w) {
+  switch (ev.type) {
+    case 'save': save(); break;
+    case 'newGame': G.quit = 'wipe'; break;
+    case 'warp': case 'playerDead': G.warpOpen = false; break;
+    case 'openCrew': openSwap(w.dialog ? 'planet' : 'flight', null, true); break;
+    case 'trophy': if (!G.bot && !G.noSave) { addTrophy(ev.faction); G.trophies = trophyList(); } break; // ?auto and ?scenario never save
+    case 'nudge': if (nudgeOn()) G.nudgeT = 60; break;
+    default: break;
+  }
+}
+
+// ---------------------------------------------------------------- the frames
+
+const OFF = { shake: 0, kickX: 0, kickY: 0, punch: 0 };
+const JOINED = [], DLG = { frozen: false, chips: null, reminders: true };
+const VIEW = { x: 0, y: 0, halfW: 900 };
+const FR = { // the HUD's frame (hud.js header); 'view' stays unset so the HUD keeps its own allegiance view
+  w: null, dt: 0, time: 0, project: (x, y, h, out) => scene.project(x, y, h, out), hint: null, canHail: false,
+  crew: G.crew, players: G.players, chips: null, opts: G.opts, screenfx, hold: null, toast: null,
+};
+
+function safeHint(w) { try { return missionHint(w); } catch (e) { report('missionHint', e); return null; } }
+
+function playFrame(dt, rdt) {
+  const w = G.world;
+  // a controller dropped out: pause so nobody flies into the sun (v1), and offer to carry on without it
+  let lost = null;
+  for (const p of G.players) if (p.device && p.device.connected === false) { lost = p.device; break; }
+  if (lost && !G.paused && !G.bot && !G.crewOpen) openPause();
+  G.lostName = lost ? SWAP.devName(lost) : null;
+  if (w.dialog && G.warpOpen) G.warpOpen = false;
+
+  let hint = safeHint(w);
+  const simDt = G.bot ? botFrame(w, rdt) : crewFrame(w, dt, hint);
+  drain(w);
+  if (G.quit) { const q = G.quit; G.quit = null; quitToTitle(q === 'wipe'); return; }
+  if (G.mode !== 'play' || G.world !== w) return;
+  if (!G.bot) idleDevices(dt);
+  if (G.cardsDue && !w.dialog && !G.paused && !G.crewOpen && G.roleCardsT <= 0) showCards(false);
+  guardOnChange(w);
+  if (G.nudgeT > 0) G.nudgeT -= dt;
+
+  // the one camera (70 3.0): look-ahead from the gunner's stick (never the mouse), zoom from the fight
+  hint = safeHint(w);
+  const fxDt = G.paused ? 0 : Math.max(dt, simDt);
+  const c = G.lastControls, lean = c && (G.bot || !mouseGunner());
+  cam.aimX = lean ? c.weapons.ax || 0 : 0; cam.aimY = lean ? c.weapons.ay || 0 : 0;
+  cam.update(w, hint, fxDt, hud.k, hud.Wu, hud.Hu);
+  screenfx.cameraOffsets(OFF);
+  scene.applyCamera(cam, OFF);
+  scene.sync(w, simDt, fxDt);
+  scene.render();
+
+  VIEW.x = cam.focus.x; VIEW.y = cam.focus.y; VIEW.halfW = hud.Wu / Math.max(0.1, cam.ppu) / 2;
+  router.frame(w, dt, VIEW, G.paused || G.crewOpen || G.roleCardsT > 0 ? 'paused' : 'play');
+
+  FR.w = w; FR.dt = G.paused ? 0 : dt; FR.time = G.time; // dt 0 freezes every HUD timer under the pause menu
+  FR.hint = hint; FR.canHail = safeBool(canHail, w);
+  FR.chips = chipsFor(); FR.hold = G.bot ? null : G.hold; FR.toast = G.toastT > 0 ? G.toast : null;
+  hud.draw(FR);
+  screens(w, Math.min(0.25, rdt)); // the screens run on real time: role cards and countdowns last what they say
+}
+const safeBool = (f, w) => { try { return !!f(w); } catch { return false; } };
+// The release guard (70 1.2): whenever a dialog, the pause menu, the swap screen or the role cards open or close,
+// every button still down is ignored until it has been released once (the A that closed a menu never fires or hails).
+const modalBits = (w) => (w.dialog ? 1 : 0) | (G.paused ? 2 : 0) | (G.crewOpen ? 4 : 0) | (G.roleCardsT > 0 ? 8 : 0);
+function guardOnChange(w) {
+  const b = modalBits(w);
+  if (b !== G.modal) { G.modal = b; input.guard(); }
+}
+
+// The screens over the HUD (70 3.1 "then any full-screen screen"), and the preview window they ask for.
+function screens(w, dt) {
+  G.preview = null;
+  if (w.dialog) {
+    // under the swap screen or the pause menu (a lost controller, the window hidden) the dialog reads no input
+    DLG.frozen = G.crewOpen || G.paused; DLG.chips = G.chips; DLG.reminders = G.opts.reminders !== false;
+    const r = menus.dialog(w, input, G.players, dt, G.time, DLG);
+    G.preview = menus.preview;
+    if (r === 'crew' && !G.crewOpen && !G.paused) openSwap('planet');
+  }
+  if (G.crewOpen && G.swapNode) {
+    if (menus.picker(G.swapNode, input, dt)) closeSwap();
+  } else if (G.paused && !G.pauseFresh && input.menu(input.joined(G.players, JOINED)).crew) {
+    openSwap('pause'); // the swap button works in the pause menu too (70 2.1)
+  } else if (G.paused) {
+    const a = menus.pause(input, G.players, G.opts, G.pauseFresh, G.lostName, w, dt);
+    G.pauseFresh = false;
+    switch (a) {
+      case 'resume': G.paused = false; break;
+      case 'swap': openSwap('pause'); break;
+      case 'music': G.opts.music = (G.opts.music + 1) % 4; applyMusic(); break;
+      case 'hints': G.opts.hints = !G.opts.hints; break;
+      case 'reminders': G.opts.reminders = !G.opts.reminders; break;
+      case 'full': toggleFullscreen(); break;
+      case 'quit': quitToTitle(false); return;
+      case 'drop': dropLost(); break;
+      default: break;
+    }
+  } else if (G.warpOpen && !w.dialog) {
+    const p = helmPlayer();
+    if (!p || menus.warpMap(w, p, input, G.time, G.warpFresh)) closeWarp();
+    G.warpFresh = false;
+  }
+  if (G.roleCardsT > 0 && G.roleCards && !G.paused) { // under the pause menu they wait, unseen
+    G.roleCardsT = SWAP.tickRoleCards(G.roleCards, dt);
+    menus.roleCards(G.roleCards);
+    if (G.roleCardsT <= 0) G.roleCards = null;
+  }
+  if (G.mode === 'play' && G.world === w) guardOnChange(w);
+  if (G.preview && G.preview.opts) { spinPreview(G.preview.rect, dt); scene.renderPreview(G.preview.rect, G.preview.opts); } else DRAG.on = false;
+}
+
+// The preview's hand spin (50 §10): a seated pad's right stick turns it, or a mouse drag across the window.
+const DRAG = { on: false, x: 0 };
+function spinPreview(r, dt) {
+  if (G.crewOpen) return;
+  let dx = 0;
+  for (const p of G.players) { const d = p.device; if (d && d.type === 'pad' && d.connected !== false) dx += d.rx || 0; }
+  if (dx) scene.nudgePreview(clamp(dx, -1, 1) * dt * 3);
+  const m = input.mouse;
+  if (!m.down) { DRAG.on = false; return; }
+  if (!DRAG.on) { DRAG.on = !!r && m.x >= r.x && m.x <= r.x + r.w && m.y >= r.y && m.y <= r.y + r.h; DRAG.x = m.x; return; }
+  if (m.x !== DRAG.x) { scene.nudgePreview((m.x - DRAG.x) * 0.012); DRAG.x = m.x; }
+}
+
+// An idle controller (70 2.5): any button shows the rail toast (4 s, at most once every 20 s per device), and its
+// swap button opens the swap screen with the first free bench slot pulsing.
+function idleDevices(dt) {
+  if (G.toastT > 0) G.toastT -= dt;
+  if (!canStepNow()) return;
+  const L = input.list;
+  for (let i = 0; i < L.length; i++) {
+    const d = L[i];
+    if (d.connected === false || !d.touched || isSeated(d)) continue;
+    if (d.menu.crew && G.players.length < 3) { openSwap('flight', d); return; }
+    const t = G.toastSeen.get(d.id);
+    if (t !== undefined && G.time - t < 20) continue;
+    G.toastSeen.set(d.id, G.time);
+    G.toast = { text: 'New controller! Press', chip: SWAP_CHIP[devType(d)], post: 'to join the crew.' };
+    G.toastT = 4;
+  }
+}
+
+// The title: the demo world (autopilot, no saves) under an orbiting camera, the station picker on top.
+function titleFrame(dt, rdt) {
+  const w = G.demo;
+  let simDt = 0;
+  if (w) {
+    G.demoAcc += dt;
+    let n = 0;
+    while (G.demoAcc >= DT && n < 2) {
+      G.demoAcc -= DT; n++;
+      try {
+        const c = autopilotStep(w, G.demoBot, DT);
+        if (w.dialog) { if (++G.demoSpin > 300) { w.dialog = null; G.demoSpin = 0; } continue; }
+        G.demoSpin = 0;
+        simStep(w, c, DT); simDt += DT;
+      } catch (e) { report('demo', e); simStep(w, null, DT); simDt += DT; }
+    }
+    if (n >= 2) G.demoAcc = 0;
+    for (let i = 0; i < w.events.length; i++) scene.event(w.events[i]);
+    w.events.length = 0;
+    const s = w.player;
+    if (s) { const k = 1 - Math.exp(-2 * dt); cam.focus.x += (s.x - cam.focus.x) * k; cam.focus.y += (s.y - cam.focus.y) * k; }
+  }
+  cam.orbit = G.time * 0.07 + 1.2;
+  cam.h = 760; cam.k = hud.k; cam.ppu = hud.Hu / (VIEW_K * cam.h); cam.pxPerUnit = cam.ppu * hud.k;
+  scene.applyCamera(cam, null);
+  scene.sync(w, simDt, dt);
+  scene.render();
+  router.frame(null, dt, null, 'title');
+  hud.begin();
+  if (!G.titleNode) openTitle();
+  menus.picker(G.titleNode, input, Math.min(0.25, rdt));
+  if (G.launch) { const L = G.launch; G.launch = null; startGame(L.kind, L.origin); }
+}
+
+// ?gallery=<mode> (gallery.js owns the modes)
 function startGallery() {
   G.mode = 'gallery';
-  scene.galleryMode(); // the gallery draws with the renderer on its own: full canvas, no scissor, per-render stats
+  scene.galleryMode();
   import('./render/gallery.js').then((m) => {
-    if (typeof m.runGallery !== 'function') throw new Error('gallery.js has no runGallery yet');
+    if (typeof m.runGallery !== 'function') throw new Error('gallery.js has no runGallery');
     G.gallery = m.runGallery(scene, hud, audio, params);
-  }).catch((e) => {
-    G.galleryError = String((e && e.message) || e).slice(0, 160);
-    console.warn('gallery:', e);
-  });
+  }).catch((e) => { G.galleryError = String((e && e.message) || e).slice(0, 160); console.warn('gallery:', e); });
 }
-
 function galleryFrame(dt) {
   if (G.gallery) {
     try { G.gallery.frame(dt); return; } catch (e) {
@@ -358,37 +593,68 @@ function galleryFrame(dt) {
   }
   hud.begin();
   scene.renderer.clear();
-  const k = hud.k;
-  hud.outlined(G.galleryError ? 'The gallery is not ready yet.' : 'Loading the gallery...', hud.W / 2, hud.H / 2 - 12 * k, 24, '#ffd34d');
-  if (G.galleryError) hud.outlined(G.galleryError, hud.W / 2, hud.H / 2 + 22 * k, 13, '#b9c7ee');
+  hud.outlined(G.galleryError ? 'The gallery is not ready yet.' : 'Loading the gallery...', hud.W / 2, hud.H / 2 - 12 * hud.k, 24, '#ffd34d');
+  if (G.galleryError) hud.outlined(G.galleryError, hud.W / 2, hud.H / 2 + 22 * hud.k, 13, '#b9c7ee');
 }
 
-// ---------------------------------------------------------------- main loop
+// ?stats=1: frames, draw calls, triangles, zoom and quality in a corner (also on the title), and the effect pools' fill
+// (scene.poolStats allocates, so it is read once a second and the line cached).
+const STATS = params.get('stats') === '1', POOL = { t: -9, line: '' };
+const POOL_KEYS = [['P+', 'P+'], ['P~', 'P~'], ['Q+ over', 'Q+'], ['Q+ under', 'Qu'], ['Q~', 'Q~'], ['ribbons', 'rib'], ['debris', 'deb'], ['domes', 'dome'], ['bolts', 'bolt']];
+function poolLine() {
+  if (G.time - POOL.t < 1) return POOL.line;
+  POOL.t = G.time;
+  try {
+    const f = scene.poolStats();
+    let line = 'pools', skip = 0;
+    for (const [k, nm] of POOL_KEYS) { const v = f[k]; if (v) { line += ` · ${nm} ${v[0] | 0}/${v[1]}`; skip += v[2] | 0; } }
+    POOL.line = skip ? `${line} · skipped ${skip}` : line;
+  } catch (e) { POOL.line = ''; }
+  return POOL.line;
+}
+function statsFrame() {
+  const st = scene.stats();
+  G.stats.drawCalls = st.drawCalls; G.stats.tris = st.tris; G.stats.quality = st.quality || 0;
+  if (!STATS || G.mode === 'gallery') return;
+  const c = hud.ctx;
+  c.setTransform(hud.dpr || 1, 0, 0, hud.dpr || 1, 0, 0);
+  hud.text(`${Math.round(G.stats.fps)} fps · ${st.drawCalls} draws · ${Math.round(st.tris / 1000)}k tris · ppu ${cam.ppu.toFixed(2)} · q${st.quality || 0}`,
+    hud.W - 10 * hud.k, hud.H - 48 * hud.k, 11, '#8dffa8', 'right', 700);
+  const pl = poolLine();
+  if (pl) hud.text(pl, hud.W - 10 * hud.k, hud.H - 34 * hud.k, 11, '#8dffa8', 'right', 700);
+}
+
+// ---------------------------------------------------------------- boot and the loop
 
 function resize() {
   const w = window.innerWidth, h = window.innerHeight, dpr = Math.min(2, window.devicePixelRatio || 1);
   scene.resize(w, h, dpr); hud.resize(w, h, dpr);
 }
 window.addEventListener('resize', resize);
-document.addEventListener('visibilitychange', () => { if (document.hidden && G.mode === 'play' && !G.bot) { G.paused = true; G.pauseFresh = true; } });
+document.addEventListener('visibilitychange', () => { if (document.hidden && G.mode === 'play' && !G.bot && G.world) openPause(); });
 resize();
+
+function startAudio() {
+  const was = audio.ctx;
+  try { audio.start(); } catch (e) { report('audio', e); return; }
+  if (!was && audio.ctx) applyMusic();
+}
 
 if (params.get('gallery')) startGallery();
 else {
-  G.lobby.save = readSave();
-  demo = demoWorld();
+  setSave(readSave());
   const auto = params.get('auto'), scen = params.get('scenario');
   if (auto || scen) {
-    const n = auto ? Math.max(1, Math.min(3, Number(auto) || 1)) : 0;
-    for (let i = 0; i < n; i++) joinDevice(fakePad(i));
-    if (!n) joinDevice(input.kb1); // a scenario without the bot: one keyboard captain
-    G.lobby.origin = params.get('origin') === 'pirates' ? 'pirates' : 'adventurers';
+    const n = auto ? clamp(Math.round(Number(auto)) || 1, 1, 3) : 0;
+    for (let i = 0; i < n; i++) joinDevice(botDevice(i), true); // the lobby deal: one each with three
+    if (!n) joinDevice(input.kb1, true); // a scenario without the bot: one keyboard captain
+    G.origin = params.get('origin') === 'pirates' ? 'pirates' : 'adventurers';
     if (n) {
       G.bot = makeAutopilot({ skill: params.get('skill') || 'ok', seed: num('seed', 3) || 3, loyal: params.get('loyal') || null });
-      G.speed = Math.max(0.25, Math.min(8, num('speed', 1)));
+      G.speed = clamp(num('speed', 1), 0.25, 8);
     }
-    if (scen) startScenario(scen); else startGame('new');
-  }
+    if (scen) startScenario(scen); else startGame('new', G.origin);
+  } else openTitle();
 }
 
 let last = performance.now();
@@ -397,83 +663,15 @@ function frame(now) {
   const rdt = Math.max(0, (now - last) / 1000);
   const dt = Math.min(0.05, rdt);
   last = now;
-  G.time += dt;
+  G.time += dt; G.frame++;
   if (rdt > 0) G.stats.fps += (Math.min(240, 1 / rdt) - G.stats.fps) * 0.05;
   input.poll(dt);
-  if (input.anyKey) { audio.start(); input.anyKey = false; G.lobby.audioHint = !(audio.ctx && audio.ctx.state === 'running'); }
-  if (G.mode === 'gallery') { galleryFrame(dt); return; }
-  hud.update(dt);
-  hud.begin();
-  scene.beginFrame();
-
-  if (G.mode === 'lobby') {
-    simStep(demo, null, dt); demo.events.length = 0; demo.dialog = null;
-    const pl = demo.planets[1];
-    Object.assign(demoView, { w: hud.W, h: hud.H });
-    Object.assign(demoView.cam, { tx: pl.x + 160, ty: pl.y - 120, orbit: G.time * 0.07 + 1.2, height: 760 });
-    scene.sync(demo, dt);
-    scene.renderView(demoView);
-    G.lobby.t = G.time;
-    audio.setMood('title'); audio.setThrust(0); audio.setBeam(false);
-    const act = menus.lobby(G.lobby, input, dt);
-    if (act === 'swap') swapStations();
-    else if (act) startGame(act);
-    statsFrame();
-    return;
-  }
-
-  const w = G.world;
-  const views = layout();
-  // a controller dropped out: pause so nobody flies into the sun
-  const lost = G.players.find((p) => !p.device.connected);
-  if (lost && !G.paused && !G.bot) { G.paused = true; G.pauseFresh = true; }
-  G.lostName = lost ? lost.device.name : null;
-  if (w.dialog) G.warpOpen = false;
-  const hint = missionHint(w);
-  const wasModal = !!w.dialog || G.paused;
-  if (G.bot) botFrame(w, Math.min(0.15, rdt)); else crewFrame(w, dt, hint);
-  if (!wasModal && (w.dialog || G.paused)) input.guard(); // a hail, transmission or pause opening mid-flight ignores what is still held
-  if (!w.dialog && !G.paused) G.combatT -= dt;
-  handleEvents(w);
-  if (G.quit) { G.quit = false; quitToTitle(true); return; }
-  G.shake = Math.max(0, G.shake - dt * 60);
-  G.flash = Math.max(0, G.flash - dt * 1.6);
-  const s = w.player;
-  const frozen = !!w.dialog || G.paused;
-  audio.setMood(pickMood(w));
-  audio.setThrust(frozen || !s.alive ? 0 : Math.min(1, s.thrusting || 0));
-  audio.setBeam(!frozen && beamOn(w));
-  if (!frozen && s.alive && s.hp < s.maxHp * 0.3) audio.sfx('lowHull', 0.7);
-
-  updateCameras(w, views, dt);
-  scene.sync(w, frozen ? 0 : dt);
-  for (const p of views) scene.renderView(p.view);
-  const hold = G.bot ? null : G.hold;
-  hud.drawGame({ w, players: views, scene, topH: G.topH, time: G.time, flash: G.flash, showHints: G.opts.hints, hint, hold, bot: !!G.bot });
-
-  if (w.dialog) menus.dialog(w, input, G.players, dt, G.time);
-  else if (G.paused) {
-    const a = menus.pause(input, G.players, G.opts, G.pauseFresh, G.lostName);
-    G.pauseFresh = false;
-    if (a === 'resume') { G.paused = false; input.guard(); }
-    else if (a === 'swap') swapStations();
-    else if (a === 'music') { G.opts.music = (G.opts.music + 1) % 4; audio.setMusicVol([0, 0.3, 0.6, 0.95][G.opts.music]); } else if (a === 'hints') G.opts.hints = !G.opts.hints;
-    else if (a === 'full') { try { if (document.fullscreenElement) document.exitFullscreen(); else document.documentElement.requestFullscreen().catch(() => {}); } catch { /* not allowed */ } } else if (a === 'quit') quitToTitle();
-  } else if (G.warpOpen) {
-    const helm = views.find((p) => p.roles.includes('helm'));
-    if (!helm || !s.alive || menus.warpMap(w, helm, input, G.time, G.warpFresh)) { G.warpOpen = false; input.guard(); }
-    G.warpFresh = false;
-  }
-  if (wasModal && !w.dialog && !G.paused) input.guard(); // release guard when a dialog or the pause menu closes
+  if (input.anyKey) { input.anyKey = false; startAudio(); }
+  try {
+    if (G.mode === 'gallery') { galleryFrame(dt); return; }
+    if (G.mode === 'title') titleFrame(dt, rdt);
+    else if (G.world) playFrame(dt, rdt);
+  } catch (e) { report(G.mode, e); }
   statsFrame();
-}
-
-function statsFrame() {
-  const st = scene.stats();
-  G.stats.drawCalls = st.drawCalls; G.stats.tris = st.tris;
-  if (params.get('stats') === '1') {
-    const k = hud.k;
-    hud.text(`${Math.round(G.stats.fps)} fps · ${st.drawCalls} draws · ${Math.round(st.tris / 1000)}k tris`, hud.W - 10 * k, hud.H - 12 * k, 11, '#8dffa8', 'right', 700);
-  }
 }
 requestAnimationFrame(frame);

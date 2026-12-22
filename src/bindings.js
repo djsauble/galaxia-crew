@@ -42,7 +42,7 @@
 //   tokenChips(dev, roles, token) -> [label] | null: the chip for a verb token of 70 3.11 ({hail} ... {cell}, {crew})
 //   chipLookup(crew, devs) -> (token) => [label] | null for the whole crew: the device of whichever seat holds that
 //     token's station (crew = seats.js model, devs[i] = device of seat i). '{crew}' and 'pause' give one chip per
-//     device type aboard. Build a new one after every swap (hudframe.js fr.chips)
+//     device type aboard. Build a new one after every swap (hud.js fr.chips)
 //   MENU_VERBS, MENU[dev | 'global'][verb] -> [input], MENU_CHIPS[dev | 'global'][verb | 'nav'] -> label,
 //     menuChip(dev, verb) -> the device's chip, else the global key's (70 1.5)
 //   GLOBAL_KEYS, KB1_BORROW (kb1's extras while no kb2 player has joined, 70 1.2), JOIN (2.4), SWAP_CHIP, PAUSE_CHIP,
@@ -433,7 +433,7 @@ export function tokenChips(dev, roles, token) {
   return TOKEN_CHIPS[devType(dev)][c][token] || null;
 }
 
-// The crew-wide lookup the HUD calls with a token (hudframe.js fr.chips). crew: { on, owner } (seats.js); devs[i]:
+// The crew-wide lookup the HUD calls with a token (hud.js fr.chips). crew: { on, owner } (seats.js); devs[i]:
 // the device (type or object) of seat i. Results are cached per token, so build a new lookup after every swap.
 export function chipLookup(crew, devs) {
   const cache = new Map();

@@ -6,7 +6,8 @@
 //     render(rect, opts)           rect = { x, y, w, h } in CSS px of the canvas (top-left origin). opts is the dialog
 //                                  node's preview object: { hull, tech, livery, highlight, ghost, wipeTo, accent, t, emblem }.
 //                                  hull = player hull id; tech = { gun, heavy, defense, drive }, each null | { id, mk };
-//                                  highlight = 'gun'|'heavy'|'defense'|'drive'|null; ghost = { line, id, mk } | null;
+//                                  highlight = 'gun'|'heavy'|'defense'|'drive'|null (the camera leans toward that
+//                                  line and closes in a little, never cropping the hull); ghost = { line, id, mk } | null;
 //                                  wipeTo = a second livery (the oath's half-and-half); accent = hex for the stage ring;
 //                                  t = seconds (pass it for repeatable frames, else the preview keeps its own clock);
 //                                  emblem = force the emblem on or off (default: livery === the allegiance set below).
@@ -209,13 +210,25 @@ export class ShipPreview {
     // camera: fov 30, pitched 30 degrees down; the hull fills 70% of the height and never touches the sides
     const aspect = rect.w / rect.h, cam = this.cam;
     cam.aspect = aspect; cam.updateProjectionMatrix();
-    let d = Math.max((0.5 * rho + 0.87 * dy) / (0.7 * TAN15), rho / (0.92 * TAN15 * aspect));
+    const hv = 0.5 * rho + 0.87 * dy;   // the hull's half-height on screen (its half-width is rho)
+    let d = Math.max(hv / (0.7 * TAN15), rho / (0.92 * TAN15 * aspect));
     _look.set(0, 0.1 * dy, 0);
     if (this.focusK > 0) {
+      // A highlight leans toward the line's centroid and closes in, but never crops the hull (the art lead's finding 11:
+      // 50 §10's "look at the centroid from 0.6 d" pushed most of the ship out of the tech bay's window). The zoom stops
+      // at 0.85 d or where the hull's half-width still fits, and the look point slides only as far toward the centroid
+      // as keeps the whole hull inside 94% of the window. Camera right is +x, camera up is (0, 0.866, -0.5).
       const c = this.focusS, cy = Math.cos(yaw), sy = Math.sin(yaw), k = this.focusK * this.focusK * (3 - 2 * this.focusK);
       _pos.set(c.x * cy + c.z * sy, c.y, -c.x * sy + c.z * cy);   // the centroid turned with the ship
-      _look.lerp(_pos, k);
-      d *= 1 - 0.4 * k;
+      const d1 = Math.max(0.85 * d, rho / (0.94 * TAN15 * aspect));
+      const halfH = 0.94 * d1 * TAN15, halfW = halfH * aspect;
+      const ux0 = _look.x, uy0 = 0.866 * _look.y - 0.5 * _look.z;                  // the base look point, in view axes
+      const ux1 = _pos.x - ux0, uy1 = 0.866 * _pos.y - 0.5 * _pos.z - uy0;          // the pan toward the centroid
+      let f = 1;
+      if (Math.abs(ux1) > 1e-6) f = Math.min(f, Math.max(0, halfW - rho - Math.abs(ux0)) / Math.abs(ux1));
+      if (Math.abs(uy1) > 1e-6) f = Math.min(f, Math.max(0, halfH - hv - Math.abs(uy0)) / Math.abs(uy1));
+      _look.lerp(_pos, k * f);
+      d += (d1 - d) * k;
     }
     cam.position.set(_look.x, _look.y + d * 0.5, _look.z + d * 0.8660254);
     cam.lookAt(_look);

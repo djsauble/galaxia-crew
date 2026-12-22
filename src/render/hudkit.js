@@ -232,11 +232,13 @@ export class HudKit {
 
   // ---- chips and tags
   chipWidth(label, o = NO) {
+    if (label == null || label === '') return 0;   // an unbound verb draws no chip
     if (o.glyph && label === 'Back') return 30;
     if (label === '►') return 22;
     return Math.max(20, this.measure(label, 13, 700) + 10);
   }
   chip(label, x, y, o = NO) {
+    if (label == null || label === '') return 0;
     const c = this.ctx, w = this.chipWidth(label, o), h = 20;
     const x0 = o.align === 'right' ? x - w : o.align === 'center' ? x - w / 2 : x, y0 = y - h / 2;
     const ga = c.globalAlpha;

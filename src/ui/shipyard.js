@@ -308,7 +308,8 @@ function compare(kit, d, e, H) {
   const flying = d.flying, F = cmp[flying], E = cmp[e.id], fh = HULLS[flying];
   kit.panel(x, y, R.w, R.h, '#39415e', 0.88);
   const same = e.id === flying, col = fcol(e.faction), fname = fh ? fh.name : flying || '';
-  const title = same ? `YOUR ${e.name.toUpperCase()} as fitted` : `${e.name.toUpperCase()} compared with your ${fname} as fitted`;
+  const en = String(e.name || (HULLS[e.id] && HULLS[e.id].name) || e.id || 'this ship').toUpperCase();
+  const title = same ? `YOUR ${en} as fitted` : `${en} compared with your ${fname} as fitted`;
   kit.text(kit.fit(title, R.w - 28, 14, 700), x + 14, y + 17, 14, '#ffffff', 'left', 700);
   if (!E) { kit.text('No numbers for this ship yet.', x + 14, y + 48, 14, '#8ea0cc', 'left', 600); return; }
   for (const k in BEST) {

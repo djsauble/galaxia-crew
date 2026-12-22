@@ -1,348 +1,986 @@
-// Full-screen UI: crew lobby, dialogs (every node through the plain renderer: label, sub, why, cost), warp map,
-// pause. The rich screens of 70 §4 to §6 arrive in phase 5; until then every node is usable here (90 7.1 rule 7).
-import { FACTIONS, SUN, WORLD_R } from '../sim/data.js';
-import { ORIGINS } from '../sim/campdata.js';
-import { warpBlocked, warpTo, tierOf } from '../sim/campaign.js';
-import { missionHint } from '../sim/missions.js';
+// Menus (70 §2, 6.3, 6.4, 6.6; 90 7, 8.6): the dialog router, the v2 `talk` renderer, confirm pop-ups, the pause menu
+// (with How to play) and the warp map, all drawn with hudkit on the HUD canvas after the HUD. The rich screens live in
+// their own modules; this file sends each node to the one that draws it and keeps every node usable when it cannot.
+//
+// ROUTING (90 8.6). A node goes to the screen module whose CONFIRMS holds node.id, else whose KINDS holds node.kind:
+//   techbay.js (tech, refit; techConfirm, refitConfirm)   shipyard.js (yard; yardConfirm)
+//   board.js (board, brief; abandonConfirm)                pledge.js (pledge)
+// Any other confirm gets the shared confirm pop-up (techbay's drawConfirm) over the last talk node. Every other kind
+// (hub, talk, store, service, allegiance, fine, enc, victory, welcome, and anything new) is drawn by the talk renderer,
+// and so is a routed node whose rich data has not landed yet (richReady) or whose screen threw (warned once per id):
+// no node is ever unreachable. Screens get input(node, input.menu(joinedDevices), frame) then draw(node, hud.ctx, frame).
+// Option acts are wrapped once per node so a throwing sim act warns instead of breaking the frame.
+//
+// API (main.js)
+//   new Menus(hud, audio)          hud: the Hud (its kit, ctx, W, H, dpr, k); audio: GameAudio (sfx) or null
+//   dialog(w, input, players, dt, time, o?) -> null | 'crew'
+//                    Once per frame while w.dialog is set, after hud.draw. players: G.players [{ device, seat, roles }].
+//                    o (optional): { frozen (the swap screen is open over the dialog: nothing is drawn and no input is
+//                    read; the dialog's cursors wait for it), first (the tech bay's first-visit flag), chips
+//                    (bindings.chipLookup for the crew), reminders (G.opts.reminders: false stops the hub's swap row
+//                    from pulsing, 70 2.8) }.
+//                    Returns 'crew' when a seated player pressed the swap button (pad Back, Tab, kb2 \) on a planet
+//                    dialog: open the swap screen over it (70 2.1; not over confirms, the oath or incoming calls).
+//                    After the call, menus.preview is null or { rect (CSS px), opts }: main.js renders it with
+//                    scene.renderPreview(rect, opts) (the screen cleared the HUD canvas inside rect).
+//   pause(input, players, opts, fresh, lostName, w, dt) -> null | 'resume' | 'swap' | 'music' | 'hints' | 'reminders' |
+//                    'full' | 'quit' | 'drop'
+//                    opts = G.opts { music 0..3, hints, reminders }; fresh: the frame it opened (back/start ignored);
+//                    lostName: a disconnected device's name ('drop' = "Carry on without it": main.js runs seats.leave).
+//                    How to play is handled here (B returns to the list).
+//   warpMap(w, pl, input, time, fresh) -> true when it should close (a jump, the warp button, a hostile coming within
+//                    1500 wu after it opened, hull damage, the ship lost). pl: the helm owner { device, roles }. Only that device steers it, with
+//                    helm verbs: the fly stick picks by direction, hail jumps, the warp-map button closes.
+//   picker(node, input, dt) -> node.closed   the swap screen (swap.openSwap) or the title (title.openTitle): input with
+//                    the Input object itself (per device), then draw on the HUD canvas
+//   roleCards(rc)    swap.drawRoleCards on the HUD canvas (keep G.roleCardsT from swap.tickRoleCards)
+//   reset()          forget cursors and screen state (quit to title, new world)
+// Exports for tests: screenFor(node), richReady(node), SCREENS, pickToward(planets, from, dx, dy), warpStart(w, hint),
+//   pauseRows(players, opts, lostName, fs).
+import { FACTIONS, PLANETS, BELT } from '../sim/data.js';
+import { PLANET_INFO } from '../sim/campdata.js';
+import { HULLS } from '../sim/hulldata.js';
+import * as TD from '../sim/techdata.js';
+import * as CA from '../sim/campaign.js';
+import * as MI from '../sim/missions.js';
+import * as CORE from '../sim/core.js';
+import * as TX from '../sim/camptext.js';
+import { HudKit, COL, ROLE_COLOR, ROLE_NAME, TIER_COLOR, drawIcon } from '../render/hudkit.js';
 import { drawPortrait } from '../render/portraits.js';
-import { FONT, ROLE_COLOR, ROLE_NAME, objectivePoint } from '../render/hud.js';
-import { keyFor } from '../input.js';
+import * as BIND from '../bindings.js';
+import * as IN from '../input.js';
+import * as Techbay from './techbay.js';
+import * as Shipyard from './shipyard.js';
+import * as Board from './board.js';
+import * as Pledge from './pledge.js';
+import * as Swap from './swap.js';
+import * as Title from './title.js';
 
-const NEUTRAL_COL = { color: '#b9c7ee', short: 'Space', dark: '#39415e' };
+const TAU = Math.PI * 2;
+const NO = Object.freeze({});
+const NODASH = [], DASH_ORBIT = [3, 6], DASH_BELT = [1.5, 6], DASH_JUMP = [6, 6], DASH_RING = [3, 3];
+const GOLD = '#ffd34d', BAD = '#ff9a7a', GOOD = '#8dffa8', NUDGE = '#ffe27a', PURPLE = '#b28dff';
+const MUSIC = ['off', 'quiet', 'normal', 'loud'];
+const NEUTRAL = { color: '#b9c7ee', short: 'Space', name: 'Space', dark: '#39415e' };
+const MISSION_CONTROL = Object.freeze({ name: 'Mission Control', faction: null, mood: 'neutral' });
+const clamp = (v, a, b) => (v < a ? a : v > b ? b : v);
+const fac = (f) => FACTIONS[f] || NEUTRAL;
+const PBY = Object.fromEntries(PLANETS.map((p) => [p.id, p]));
+
+// ------------------------------------------------------------------ routing (90 8.6)
+
+export const SCREENS = Object.freeze([Techbay, Shipyard, Board, Pledge]);
+
+export function screenFor(node) {
+  if (!node) return null;
+  for (const S of SCREENS) if (S.CONFIRMS && S.CONFIRMS.includes(node.id)) return S;
+  if (node.kind === 'confirm') return null;
+  for (const S of SCREENS) if (S.KINDS && S.KINDS.includes(node.kind)) return S;
+  return null;
+}
+
+// Does the node carry the data its rich screen draws? (A kind whose data has not landed falls back to talk.)
+export function richReady(node) {
+  const d = (node && node.data) || NO, arr = Array.isArray;
+  switch (node && node.kind) {
+    case 'tech': return arr(d.lines) && d.lines.length > 0 && d.lines.every((l) => l && arr(l.cells));
+    case 'refit': return arr(d.lines);
+    case 'yard': return arr(d.sale) || arr(d.hangar);
+    case 'board': return arr(d.offers) || !!(d.active && typeof d.active === 'object');
+    case 'brief': return !!(d.offer && typeof d.offer === 'object');
+    default: return true;
+  }
+}
+
+// A sim act that throws must not take the frame down: each option's act is wrapped once per node.
+const GUARDED = new WeakSet();
+function guardActs(node) {
+  if (!node || GUARDED.has(node) || !Array.isArray(node.options)) return;
+  GUARDED.add(node);
+  for (const o of node.options) {
+    const f = o && o.act;
+    if (typeof f !== 'function') continue;
+    o.act = function guarded() {
+      try { return f.apply(this, arguments); } catch (e) { console.warn(`menus: option "${o.key}" of ${node.id} failed:`, e); return undefined; }
+    };
+  }
+}
+
+// The no-change exit: node.back, else an option keyed back / no / leave / later / keep / ok, else the last option.
+// An incoming call with no back (an encounter) has no no-change exit: B does nothing there.
+function backIndex(node) {
+  const O = node.options || [], n = O.length;
+  if (Number.isInteger(node.back) && node.back >= 0 && node.back < n) return node.back;
+  if (node.back === null && (node.incoming || node.kind === 'enc')) return -1;
+  for (const k of ['back', 'no', 'leave', 'later', 'keep', 'ok']) { const i = O.findIndex((o) => o && o.key === k); if (i >= 0) return i; }
+  return n - 1;
+}
+
+// The swap button works over planet dialogs, never over a confirm, the oath or an incoming call (70 2.1).
+const swappable = (node) => !!node.planet && !node.incoming && node.kind !== 'confirm' && node.kind !== 'pledge' && node.kind !== 'enc';
+
+// ------------------------------------------------------------------ small icons the kit does not have (16u grid)
+
+function miniIcon(c, name, x, y, size, col) {
+  if (name !== 'scroll' && name !== 'flask' && name !== 'bell' && name !== 'speech') { drawIcon(c, name, x, y, size, col); return; }
+  const s = size / 16;
+  c.save(); c.translate(x, y); c.scale(s, s);
+  c.strokeStyle = col; c.fillStyle = col; c.lineWidth = 1.5; c.lineCap = 'round'; c.lineJoin = 'round'; c.setLineDash(NODASH);
+  c.beginPath();
+  if (name === 'scroll') {
+    c.roundRect(-5, -6.5, 10, 13, 2); c.stroke();
+    c.beginPath(); c.moveTo(-7, -6.5); c.lineTo(7, -6.5); c.moveTo(-7, 6.5); c.lineTo(7, 6.5); c.stroke();
+    c.lineWidth = 1.1; c.beginPath(); c.moveTo(-2.5, -2.5); c.lineTo(2.5, -2.5); c.moveTo(-2.5, 0.5); c.lineTo(2.5, 0.5); c.moveTo(-2.5, 3.5); c.lineTo(1, 3.5); c.stroke();
+  } else if (name === 'flask') {
+    c.moveTo(-2.5, -7); c.lineTo(-2.5, -2); c.lineTo(-6.5, 5.5); c.quadraticCurveTo(-7, 7, -5, 7); c.lineTo(5, 7); c.quadraticCurveTo(7, 7, 6.5, 5.5);
+    c.lineTo(2.5, -2); c.lineTo(2.5, -7); c.stroke();
+    c.beginPath(); c.moveTo(-4.2, 2); c.lineTo(4.2, 2); c.lineTo(6, 6); c.lineTo(-6, 6); c.closePath(); c.globalAlpha *= 0.5; c.fill();
+  } else if (name === 'bell') {
+    c.moveTo(-6, 4.5); c.quadraticCurveTo(-4.5, 3, -4.5, -1); c.quadraticCurveTo(-4.5, -6, 0, -6); c.quadraticCurveTo(4.5, -6, 4.5, -1);
+    c.quadraticCurveTo(4.5, 3, 6, 4.5); c.closePath(); c.stroke();
+    c.beginPath(); c.arc(0, 6.2, 1.6, 0, TAU); c.fill(); c.beginPath(); c.arc(0, -7, 1, 0, TAU); c.fill();
+  } else {
+    c.roundRect(-7, -6, 14, 10, 4); c.stroke();
+    c.beginPath(); c.moveTo(-3, 4); c.lineTo(-4.5, 7.5); c.lineTo(1, 4); c.stroke();
+    for (let i = -1; i <= 1; i++) { c.beginPath(); c.arc(i * 3.2, -1, 1.1, 0, TAU); c.fill(); }
+  }
+  c.restore();
+}
+// Hub rows by key (70 6.4), store and encounter rows by key or kind.
+const ROW_ICON = {
+  oath: 'star', missions: 'scroll', stores: 'crate', tech: 'flask', yard: 'wrench', service: 'bell', crew: 'swap',
+  allegiance: 'hand', chat: 'speech', launch: 'rocket', more: 'speech',
+  repair: 'wrench', ration: 'cookie', rationFill: 'cookie', cell: 'battery', ord: 'rocket', ordFill: 'rocket',
+};
+const KIND_ICON = { pay: 'coin', gift: 'crate', trick: 'sparkle', talk: 'speech', fight: 'swords' };
+const rowIcon = (node, o) => (node.kind === 'enc' ? KIND_ICON[o.kind] : (node.kind === 'hub' || node.kind === 'store' || node.id === 'chat') ? ROW_ICON[o.key] : null) || null;
+
+// ------------------------------------------------------------------ the warp map's pure parts (70 6.6)
+
+// The nearest planet within 60 degrees of (dx, dy) from planets[from] (screen y down = sim +y). -1: none.
+export function pickToward(planets, from, dx, dy) {
+  const p0 = planets[from];
+  if (!p0 || !(dx || dy)) return -1;
+  const a = Math.atan2(dy, dx);
+  let best = -1, bd = Infinity, ba = Infinity;
+  for (let i = 0; i < planets.length; i++) {
+    if (i === from) continue;
+    const p = planets[i], ex = p.x - p0.x, ey = p.y - p0.y, d = Math.hypot(ex, ey);
+    if (!(d > 0)) continue;
+    let da = Math.abs(Math.atan2(ey, ex) - a);
+    if (da > Math.PI) da = TAU - da;
+    if (da > Math.PI / 3) continue;
+    if (d < bd || (d === bd && da < ba)) { bd = d; ba = da; best = i; }   // the nearest; an exact tie goes to the straighter
+  }
+  return best;
+}
+
+// The planet the map opens on: hint.warpTo, else the one nearest the objective, else the home port, else the nearest
+// planet other than the one we are at.
+export function warpStart(w, hint) {
+  const P = w.planets || [], s = w.player;
+  if (!P.length) return 0;
+  const wt = hint && hint.warpTo, wid = wt && typeof wt === 'object' ? wt.id : wt;
+  let i = wid ? P.findIndex((p) => p.id === wid) : -1;
+  if (i >= 0) return i;
+  const pt = hint && hint.point;
+  if (pt && Number.isFinite(pt.x)) return nearest(P, pt.x, pt.y, -1);
+  const home = w.c && w.c.homePort;
+  i = home ? P.findIndex((p) => p.id === home) : -1;
+  const here = s ? nearest(P, s.x, s.y, -1) : -1, nearHere = here >= 0 && Math.hypot(P[here].x - s.x, P[here].y - s.y) < P[here].radius * 6;
+  if (i >= 0 && !(nearHere && i === here)) return i;
+  if (!s) return 0;
+  return nearest(P, s.x, s.y, nearHere ? here : -1);
+}
+// The sim's shared threat test for warping (90 D14): campaign.js keeps w.hostilesNear (an isThreat ship within 1500 that
+// is not the near planet's own patrol). A world without a campaign (the firing range) never updates it: the plain scan.
+function threatNear(w, s) {
+  if (w.c) return !!w.hostilesNear;
+  for (const o of w.ships || []) if (o !== s && o.alive !== false && !o.gone && CORE.isThreat && CORE.isThreat(o) && Math.hypot(o.x - s.x, o.y - s.y) < 1500) return true;
+  return false;
+}
+function nearest(P, x, y, skip) {
+  let best = 0, bd = Infinity;
+  for (let i = 0; i < P.length; i++) { if (i === skip) continue; const d = Math.hypot(P[i].x - x, P[i].y - y); if (d < bd) { bd = d; best = i; } }
+  return best;
+}
+
+// ------------------------------------------------------------------ pause rows (70 6.3)
+
+export function pauseRows(players, opts, lostName, fs) {
+  const solo = (players ? players.length : 0) <= 1, o = opts || NO, R = [];
+  if (lostName) R.push({ id: 'drop', label: `Carry on without ${lostName}`, sub: 'they can join again later' });
+  R.push({ id: 'resume', label: 'Resume', sub: '' });
+  R.push(solo ? { id: 'swap', label: 'Add a player', sub: 'hand someone a controller' } : { id: 'swap', label: 'Swap stations', sub: 'take turns' });
+  R.push({ id: 'howto', label: 'How to play', sub: 'controls for every station' });
+  R.push({ id: 'music', label: `Music: ${MUSIC[clamp(o.music ?? 2, 0, 3)]}`, sub: '' });
+  R.push({ id: 'hints', label: `Control hints: ${o.hints === false ? 'off' : 'on'}`, sub: '' });
+  R.push({ id: 'reminders', label: `Swap reminders: ${o.reminders === false ? 'off' : 'on'}`, sub: '' });
+  R.push({ id: 'full', label: `Fullscreen: ${fs ? 'on' : 'off'}`, sub: '' });
+  R.push({ id: 'quit', label: 'Save and quit to title', sub: '' });
+  return R;
+}
+
+// ------------------------------------------------------------------ the class
 
 export class Menus {
   constructor(hud, audio) {
-    this.hud = hud; this.audio = audio;
-    this.sel = new Map(); this.lastDialog = null; this.dialogT = 0;
-    this.lobbySel = 0; this.pauseSel = 0; this.warpSel = 0;
+    this.hud = hud; this.audio = audio || null;
+    this._ownKit = null;
+    this.preview = null;
+    this.sel = new Map(); this.lastDialog = null; this.dialogT = 0; this.openT = 0; this.denyT = 0; this.denyIdx = -1; this.lastCallT = -9;
+    this.lastTalk = null; this.failed = new WeakSet(); this.warned = new Set();
+    this.pauseSel = 0; this.howto = false; this.reminders = true;
+    this.warpSel = 0; this.warpHp = 0; this.warpNear = false; this.warpDir = { on: false, t: 0 }; this.warpDeny = 0; this.lastWarpT = -9; this.warpView = null; this.warpViewT = 0;
+    this._devs = []; this._types = [];
+    this._chipSig = ''; this._chips = null;
+    this.fr = { w: null, t: 0, dt: 0, kit: null, W: 0, H: 0, dpr: 1, players: null, devs: null, chips: null, view: null,
+      menuOf: null, input: null, audio: null, first: undefined, sfx: (n) => this._sfx(n), preview: null };
+    this.pfr = { dt: 0, audio: null, input: null, kit: null };
+    this.viewNode = null; this.viewT = -9; this.pauseView = null; this.pauseViewT = 0;
+    this._popts = { sel: 0, talk: false, hostile: false, ally: false, planet: null };
   }
 
-  _nav(m, n, sel) {
-    if (n <= 0) return 0;
-    if (m.up) { sel = (sel + n - 1) % n; this.audio.sfx('move'); }
-    if (m.down) { sel = (sel + 1) % n; this.audio.sfx('move'); }
-    return sel;
+  reset() {
+    this.sel.clear(); this.lastDialog = null; this.lastTalk = null; this.dialogT = 0; this.openT = 0; this.preview = null;
+    this.pauseSel = 0; this.howto = false; this.lastWarpT = -9;
+    this.fr.view = null; this.viewNode = null; this.pauseView = null; this.warpView = null;   // nothing of an old world survives
+    if (typeof Board.reset === 'function') Board.reset();
+    if (typeof Pledge.reset === 'function') Pledge.reset();
   }
 
-  // ------------------------------------------------------------ lobby
+  get kit() {
+    const h = this.hud;
+    if (h.kit) return h.kit;
+    if (!this._ownKit) this._ownKit = new HudKit(h.ctx);
+    const k = this._ownKit;
+    if (k.W !== h.W || k.H !== h.H || k.dpr !== (h.dpr || 1)) k.resize(h.W, h.H, h.dpr || 1);
+    return k;
+  }
 
-  // st: { players, origin, save, t }   returns 'new' | 'continue' | 'swap' | null
-  lobby(st, input, dt) {
-    const h = this.hud, c = h.ctx, k = h.k, W = h.W, H = h.H;
-    const joined = st.players.map((p) => p.device);
-    let action = null;
-    for (const d of input.devices.values()) {
-      if (!d.connected) continue;
-      const isIn = joined.includes(d);
-      if (!isIn && st.players.length < 3) {
-        const want = d.type === 'pad' ? d.p.a || d.p.start : d.type === 'kb1' ? d.menu.ok : input.kb2Join;
-        if (want) { st.join(d); this.audio.sfx('join'); input.guard(); return null; }
-      } else if (isIn && d.menu.back) { st.leave(d); this.audio.sfx('back'); return null; }
-    }
-    const save = st.save, so = save && ORIGINS[save.origin];
-    const items = [];
-    if (save) items.push({ id: 'continue', label: 'CONTINUE', sub: `${so ? so.name : 'Crew'} · ${save.missionsDone ?? save.questsDone ?? 0} missions · ${save.gold} gold` });
-    items.push({ id: 'new', label: save ? 'NEW GAME' : 'LAUNCH', sub: `as ${ORIGINS[st.origin].name}   ◄ ►` });
-    if (st.players.length > 1) items.push({ id: 'swap', label: 'SWAP STATIONS', sub: 'rotate who does what' });
-    const m = input.menu(joined);
-    if (st.players.length) {
-      this.lobbySel = this._nav(m, items.length, Math.min(this.lobbySel, items.length - 1));
-      const it = items[this.lobbySel];
-      if (it.id === 'new' && (m.left || m.right)) { st.origin = st.origin === 'adventurers' ? 'pirates' : 'adventurers'; this.audio.sfx('swap'); }
-      if (m.ok || (m.start && !input.global.p)) { action = it.id; this.audio.sfx(it.id === 'swap' ? 'swap' : 'accept'); }
-    }
+  _sfx(name) { const a = this.audio; if (a && typeof a.sfx === 'function') a.sfx(name); }
 
-    // ---- draw
-    const g = c.createLinearGradient(0, 0, 0, H);
-    g.addColorStop(0, 'rgba(6,9,24,0.88)'); g.addColorStop(0.35, 'rgba(6,9,24,0.35)'); g.addColorStop(1, 'rgba(6,9,24,0.9)');
-    c.fillStyle = g; c.fillRect(0, 0, W, H);
-    const cx = W / 2;
-    c.save();
-    c.translate(cx, 78 * k); c.rotate(Math.sin(st.t * 0.8) * 0.012);
-    c.font = `800 ${Math.round(68 * k)}px ${FONT}`; c.textAlign = 'center'; c.lineJoin = 'round';
-    c.lineWidth = 12 * k; c.strokeStyle = '#1b1147'; c.strokeText('GALAXIA CREW', 0, 0);
-    const tg = c.createLinearGradient(0, -34 * k, 0, 34 * k); tg.addColorStop(0, '#fff7c2'); tg.addColorStop(0.5, '#ffd34d'); tg.addColorStop(1, '#ff8f4a');
-    c.fillStyle = tg; c.fillText('GALAXIA CREW', 0, 0);
-    c.restore();
-    h.outlined('One ship. Three stations. A galaxia full of fluff and fury.', cx, 128 * k, 16, '#cfe3ff');
+  // Safe-frame units: 1u = k CSS px, origin at the centred 1280 x 720 frame (kit.ox, kit.oy).
+  _begin(backdrop) {
+    const kit = this.kit, c = kit.ctx, s = kit.dpr * kit.k;
+    kit.ox = (kit.Wu - 1280) / 2; kit.oy = (kit.Hu - 720) / 2;
+    c.setTransform(s, 0, 0, s, kit.ox * s, kit.oy * s);
+    c.globalAlpha = 1; c.textBaseline = 'middle'; c.setLineDash(NODASH);
+    if (backdrop) { c.fillStyle = backdrop; c.fillRect(-kit.ox, -kit.oy, kit.Wu, kit.Hu); }
+    return kit;
+  }
+  _end() { const kit = this.kit, c = kit.ctx; c.globalAlpha = 1; c.setLineDash(NODASH); c.setTransform(kit.dpr, 0, 0, kit.dpr, 0, 0); }
 
-    // crew cards
-    const roles = st.players.length;
-    const cw = 250 * k, ch = 118 * k, gap = 16 * k;
-    const x0 = cx - (cw * 3 + gap * 2) / 2, y0 = 168 * k;
-    for (let i = 0; i < 3; i++) {
-      const x = x0 + i * (cw + gap), p = st.players[i];
-      const col = p ? ROLE_COLOR[p.roles[0]] : '#55607f';
-      h.panel(x, y0, cw, ch, col, 0.86);
-      if (p) {
-        h.text(`PLAYER ${i + 1}`, x + 14 * k, y0 + 20 * k, 12, col, 'left', 700);
-        h.text(p.device.name, x + 14 * k, y0 + 40 * k, 12, '#b9c7ee');
-        const rl = p.roles.length === 3 ? ['ALL STATIONS', '(helm, weapons, engineering)'] : [p.roles.map((r) => ROLE_NAME[r]).join(' + ')];
-        h.text(rl[0], x + 14 * k, y0 + 68 * k, 17, '#fff', 'left', 700);
-        if (rl[1]) h.text(rl[1], x + 14 * k, y0 + 88 * k, 10.5, '#8ea0cc');
-        h.text(p.device.type === 'pad' ? 'B: leave' : p.device.type === 'kb1' ? 'C: leave' : 'Backspace: leave', x + 14 * k, y0 + 104 * k, 9.5, '#6d7aa3');
-      } else {
-        const blink = 0.55 + 0.45 * Math.sin(st.t * 4 + i);
-        c.globalAlpha = blink;
-        h.text('PRESS TO JOIN', x + cw / 2, y0 + 36 * k, 15, '#fff', 'center', 700);
-        c.globalAlpha = 1;
-        h.text('Controller: A button', x + cw / 2, y0 + 62 * k, 11.5, '#b9c7ee', 'center');
-        h.text('Keyboard (WASD + mouse): SPACE', x + cw / 2, y0 + 80 * k, 11.5, '#b9c7ee', 'center');
-        h.text('Keyboard (arrow keys): RIGHT SHIFT', x + cw / 2, y0 + 98 * k, 11.5, '#b9c7ee', 'center');
-      }
-    }
-    const split = ['', 'Solo captain: you run every station.', 'Pilot flies and fights. Engineer runs power, shields and repairs.', 'One station each: helm, weapons, engineering.'][roles] || 'Up to 3 players on one screen.';
-    h.outlined(roles ? split : 'Join with up to 3 players. Controllers recommended!', cx, y0 + ch + 22 * k, 13, '#ffe27a');
-
-    const my = y0 + ch + 50 * k, mw = 430 * k, mh = 46 * k;
-    if (st.players.length) {
-      items.forEach((it, i) => {
-        const y = my + i * (mh + 8 * k), sel = i === this.lobbySel;
-        c.beginPath(); c.roundRect(cx - mw / 2, y, mw, mh, 10 * k);
-        c.fillStyle = sel ? 'rgba(255,211,77,0.22)' : 'rgba(10,15,36,0.8)'; c.fill();
-        c.lineWidth = (sel ? 2.5 : 1.2) * k; c.strokeStyle = sel ? '#ffd34d' : '#39415e'; c.stroke();
-        h.text(it.label, cx - mw / 2 + 18 * k, y + mh / 2, 17, sel ? '#fff' : '#b9c7ee', 'left', 700);
-        h.text(it.sub, cx + mw / 2 - 18 * k, y + mh / 2, 11.5, it.id === 'new' ? ORIGINS[st.origin].color : '#8ea0cc', 'right');
-      });
-      const oy = my + items.length * (mh + 8 * k) + 6 * k;
-      const o = ORIGINS[st.origin];
-      h.wrap(`${o.name}: ${o.blurb}`, cx, oy + 8 * k, mw * 1.5, 12, o.color, 'center');
-    }
-    // how to play
-    const by = H - 96 * k;
-    h.panel(cx - 520 * k, by, 1040 * k, 84 * k, '#39415e', 0.82);
-    const tips = [
-      ['HELM', ROLE_COLOR.helm, 'Stick steers, push further to thrust. The dashed line shows where gravity takes you. Y opens the warp map. LB does your fancy maneuver.'],
-      ['WEAPONS', ROLE_COLOR.weapons, 'Aim near an enemy to lock on. Hold fire for the main gun, tap RB for the heavy weapon. X picks a part to knock out.'],
-      ['ENGINEERING', ROLE_COLOR.eng, 'Move power between guns, engines, shields and radar. Hold repair. Shields FORE to attack, AFT to run away!'],
-    ];
-    tips.forEach((t, i) => {
-      const x = cx - 506 * k + i * 344 * k;
-      h.text(t[0], x, by + 16 * k, 12, t[1], 'left', 700);
-      h.wrap(t[2], x, by + 34 * k, 325 * k, 10.5, '#b9c7ee');
+  _joined(players) {
+    const D = this._devs;
+    D.length = 0;
+    for (const p of players || []) if (p && p.device) D.push(p.device);
+    return D;
+  }
+  _typesOf(players) {
+    const T = this._types;
+    T.length = 0;
+    for (const t of ['pad', 'kb1', 'kb2']) for (const p of players || []) if (p && p.device && BIND.devType(p.device) === t) { T.push(t); break; }
+    if (!T.length) T.push('pad');
+    return T;
+  }
+  // bindings.chipLookup for the crew, rebuilt only when the line-up changes.
+  _chipsFor(players) {
+    let sig = '';
+    for (const p of players || []) sig += `${p.seat ?? '?'}:${BIND.devType(p.device)}:${(p.roles || []).join('+')};`;
+    if (sig === this._chipSig && this._chips) return this._chips;
+    this._chipSig = sig;
+    const crew = { on: [false, false, false], owner: { helm: -1, weapons: -1, eng: -1 } }, devs = [null, null, null];
+    (players || []).forEach((p, i) => {
+      const seat = Number.isInteger(p.seat) ? p.seat : i;
+      crew.on[seat] = true; devs[seat] = p.device;
+      for (const r of p.roles || []) crew.owner[r] = seat;
     });
-    if (st.audioHint) h.text('Sound starts after your first key press or click', W - 14 * k, 16 * k, 10.5, '#8ea0cc', 'right');
+    try { this._chips = typeof BIND.chipLookup === 'function' ? BIND.chipLookup(crew, devs) : null; } catch { this._chips = null; }
+    return this._chips;
+  }
+
+  _frame(w, players, input, dt, time, o) {
+    const fr = this.fr, kit = this.kit;
+    fr.w = w; fr.t = time; fr.dt = dt; fr.kit = kit; fr.W = kit.W; fr.H = kit.H; fr.dpr = kit.dpr;
+    fr.players = players; fr.devs = this._typesOf(players);
+    fr.chips = o.chips || this._chipsFor(players);
+    // allegianceView allocates: rebuilt when the node changes and twice a second, not every frame (and after any input)
+    if (this.viewNode !== w.dialog || time - this.viewT > 0.5 || time < this.viewT) {
+      fr.view = w && w.c && typeof CA.allegianceView === 'function' ? CA.allegianceView(w.c) : null;
+      this.viewNode = w.dialog; this.viewT = time;
+    }
+    if (this._menuIn !== input) {   // one closure per Input, not per frame
+      this._menuIn = input;
+      this._menuOf = input && typeof input.menuOf === 'function' ? (d) => input.menuOf(d) : (d) => d.menu || NO;
+    }
+    fr.menuOf = this._menuOf;
+    fr.input = input; fr.audio = this.audio; fr.first = o.first;
+    return fr;
+  }
+
+  // ---------------------------------------------------------------- dialogs
+
+  dialog(w, input, players, dt, time, o = NO) {
+    let node = w && w.dialog;
+    dt = dt > 0 ? dt : 0;
+    this.preview = null;
+    const gap = time - this.lastCallT;
+    this.lastCallT = time;
+    if (!node) { this.lastDialog = null; return null; }
+    if (!this.lastDialog || !(gap >= 0 && gap < 0.25)) {   // a dialog session starts (main.js skipped frames): forget the last one
+      this.openT = 0; this.lastDialog = null; this.sel.clear(); this.lastTalk = null;
+      if (typeof Board.reset === 'function') Board.reset();
+      if (typeof Pledge.reset === 'function') Pledge.reset();
+    }
+    this._track(node);
+    if (o.frozen) return null;   // under the swap screen: it covers everything above the dock, and the dock stays live
+    this.dialogT += dt; this.openT += dt;
+    guardActs(node);
+    const fr = this._frame(w, players, input, dt, time, o);
+    this.reminders = o.reminders !== false;
+    let ret = null;
+    if (input && this.openT > 0.15) {
+      const m = input.menu(this._joined(players));
+      if (m.crew && swappable(node)) { ret = 'crew'; this._sfx('swap'); } else {
+        this._input(node, m, fr, w);
+        if (m.ok || m.back || m.alt || m.alt2) this.viewNode = null;   // an act may have moved the reputation: fresh next frame
+      }
+      node = w.dialog;
+      if (!node) return ret;
+      guardActs(node);
+      this._track(node);
+    }
+    this._draw(node, fr, w, players, time, dt);
+    this.preview = fr.preview && fr.preview.opts ? fr.preview : null;
+    return ret;
+  }
+
+  _track(node) {
+    const prev = this.lastDialog;
+    if (node === prev) return;
+    if (!prev || prev.id !== node.id) this.dialogT = 0;
+    this.lastDialog = node;
+    // the pop-up's cursor starts on back; every other node keeps its cursor for the session (back to the hub lands
+    // on the row that left it)
+    if ((!prev || prev.id !== node.id) && node.kind === 'confirm') this.sel.set(node.id || 'confirm', backIndex(node));
+  }
+
+  _route(node) {
+    const S = screenFor(node);
+    if (!S || this.failed.has(node) || !richReady(node)) return null;
+    return S;
+  }
+  _fail(node, S, e, where) {
+    this.failed.add(node);
+    const key = `${node.kind}:${node.id}:${where}`;
+    if (!this.warned.has(key)) { this.warned.add(key); console.warn(`menus: the ${node.kind} screen failed (${where}) on ${node.id}; using the plain renderer.`, e); }
+  }
+
+  _input(node, m, fr, w) {
+    const S = this._route(node);
+    if (S) {
+      try { S.input(node, m, fr); } catch (e) { this._fail(node, S, e, 'input'); }
+      return;
+    }
+    if (node.kind === 'confirm') { this._confirmInput(node, m, fr); return; }
+    this._talkInput(node, m, w);
+  }
+
+  _draw(node, fr, w, players, time, dt) {
+    const S = this._route(node);
+    fr.preview = null;
+    if (S) {
+      try { S.draw(node, this.kit.ctx, fr); this._end(); return; } catch (e) { this._fail(node, S, e, 'draw'); this._end(); }
+    }
+    if (node.kind === 'confirm') {
+      const under = this.lastTalk;
+      if (under && under !== node) this._talkDraw(under, w, players, time, dt, true);
+      else { this._begin('rgba(4,6,18,0.72)'); this._end(); }
+      const kit = Techbay.screenBegin(this.kit.ctx, fr, null);
+      Techbay.drawConfirm(node, kit, fr, fac(PBY[node.planet] && PBY[node.planet].faction).color);
+      Techbay.screenEnd(kit);
+      return;
+    }
+    this._talkDraw(node, w, players, time, dt, false);
+  }
+
+  _confirmInput(node, m, fr) { Techbay.confirmInput(node, m, fr); }
+
+  // ---------------------------------------------------------------- the talk renderer (70 6.4)
+
+  // The cursor of a node: remembered per id for the session, else the first enabled option.
+  _selOf(node) {
+    const O = node.options || [], n = O.length, sid = node.id || node.kind || 'node';
+    let sel = this.sel.get(sid);
+    if (sel === undefined) { sel = Math.max(0, O.findIndex((o) => o && !o.disabled)); this.sel.set(sid, sel); }
+    return clamp(sel, 0, Math.max(0, n - 1));
+  }
+
+  _talkInput(node, m, w) {
+    const opts = node.options || [], n = opts.length, sid = node.id || node.kind || 'node';
+    let sel = this._selOf(node);
+    if (this.dialogT <= 0.25) return;
+    if (m.up && n) { sel = (sel + n - 1) % n; this._sfx('move'); }
+    if (m.down && n) { sel = (sel + 1) % n; this._sfx('move'); }
+    this.sel.set(sid, sel);
+    if (!n) { if (m.ok || m.back) w.dialog = null; return; }
+    if (m.ok) {
+      const o = opts[sel];
+      if (!o || o.disabled || typeof o.act !== 'function') { this._sfx('deny'); this.denyT = 0.35; this.denyIdx = sel; return; }
+      this._sfx('ok');
+      o.act();
+      return;
+    }
+    if (m.back) {
+      const bi = backIndex(node), o = bi >= 0 ? opts[bi] : null;
+      if (o && !o.disabled && typeof o.act === 'function') { this._sfx('back'); o.act(); }
+    }
+  }
+
+  _talkDraw(node, w, players, time, dt, frozen) {
+    if (!frozen) this.lastTalk = node;
+    const kit = this._begin(frozen ? 'rgba(4,6,18,0.55)' : 'rgba(4,6,18,0.72)'), c = kit.ctx;
+    const opts = node.options || [], n = opts.length;
+    const sel = this._selOf(node);
+    const sp = node.speaker || MISSION_CONTROL, f = sp.faction || (PBY[node.planet] && PBY[node.planet].faction) || null, F = fac(f);
+    const cc = w && w.c, d = node.data || NO, hub = node.kind === 'hub';
+    if (!frozen && this.denyT > 0) this.denyT -= dt;
+    if (node.kind === 'victory') confetti(c, kit, time);
+
+    // geometry: the panel's height follows the text and the rows (scrolling past 640u)
+    const PW = 1000, x = 140, tx = x + 252, tw = PW - 252 - 26, HEAD = 58, ROW = 40, FOOT = 40;
+    const text = String(node.text ?? '');
+    const lines = kit.lines(text, tw - 28, 16, 600, 9);
+    const textH = Math.max(3, lines.length) * 16 * 1.32 + 22;
+    const maxRows = Math.max(2, Math.floor((660 - HEAD - textH - 16 - FOOT) / ROW));
+    let first = 0, last = n;
+    if (n > maxRows) { first = clamp(sel - Math.floor(maxRows / 2), 0, n - maxRows); last = first + maxRows; }
+    const rowsH = (last - first) * ROW;
+    const ph = Math.max(HEAD + 300 + FOOT, HEAD + textH + 16 + rowsH + FOOT);
+    const y = Math.max(16, (720 - ph) / 2);
+    kit.panel(x, y, PW, ph, F.color, 0.96);
+
+    // title bar: emblem, title (an incoming call flashes it), gold
+    const flash = node.incoming && Math.sin(time * 8) > 0;
+    const tcol = node.incoming ? (flash ? NUDGE : BAD) : F.color;
+    let lx = x + 24;
+    if (FACTIONS[f]) { kit.emblem(f, x + 40, y + 29, 30); lx = x + 64; }
+    const gs = cc ? String(cc.gold | 0) : '';
+    const gw = gs ? kit.measure(gs, 18, 700) + 26 : 0;
+    const tsize = node.big ? 22 : 19;
+    kit.text(kit.fit(String(node.title || ''), PW - (lx - x) - gw - 40, tsize, 700), lx, y + 29, tsize, tcol, 'left', 700);
+    if (gs) { kit.text(gs, x + PW - 22, y + 29, 18, GOLD, 'right', 700); kit.icon('coin', x + PW - 22 - gw + 10, y + 29, 18, GOLD); }
+    c.globalAlpha = 0.45; c.fillStyle = F.color; c.fillRect(x + 20, y + HEAD - 2, PW - 40, 1.5); c.globalAlpha = 1;
+
+    // portrait column: the speaker, the leader's title and the tier badge (hub dressing)
+    const pcx = x + 122, pcy = y + HEAD + 96, typing = !frozen && this.dialogT * 90 < text.length;
+    const tier = hub && d.tier ? d.tier : cc && FACTIONS[f] && typeof CA.tierOf === 'function' ? CA.tierOf(cc, f) : null;
+    const po = this._popts;
+    po.sel = sel; po.talk = typing; po.hostile = tier === 'HOSTILE'; po.ally = !!(cc && f && cc.ally === f); po.planet = node.planet || null;
+    drawPortrait(c, pcx, pcy, 66, sp, time, po);
+    let py = pcy + 96;
+    if (sp.name) { kit.text(kit.fit(sp.name, 210, 15, 700), pcx, py, 15, '#ffffff', 'center', 700); py += 18; }
+    const ltitle = hub && d.leader && d.leader.title;
+    if (ltitle) py = kit.wrap(ltitle, pcx, py, 210, 12, COL.label, 'center', 1.25, 600, 2) + 2;
+    if (tier) {
+      const tc = TIER_COLOR[tier] || COL.label, label = FACTIONS[f] ? `${F.short} · ${tier}` : tier, bw = kit.measure(label, 12, 700) + 20;
+      c.beginPath(); c.roundRect(pcx - bw / 2, py, bw, 20, 10); c.fillStyle = 'rgba(10,15,36,0.9)'; c.fill();
+      c.lineWidth = 1.5; c.strokeStyle = tc; c.stroke();
+      kit.text(label, pcx, py + 10.5, 12, tc, 'center', 700);
+      py += 28;
+    }
+    // the selected option's hint, at the bottom of the portrait column
+    const so = opts[sel];
+    if (so && so.hint) {
+      const hl = kit.lines(String(so.hint), 210, 12, 600, 4);
+      let hy = Math.max(py + 8, y + ph - FOOT - hl.length * 15);
+      for (const l of hl) { kit.text(l, x + 22, hy, 12, COL.label, 'left', 600); hy += 15; }
+    }
+
+    // text bubble, typed on
+    c.beginPath(); c.roundRect(tx - 12, y + HEAD + 8, tw + 24, textH, 12);
+    c.fillStyle = 'rgba(255,255,255,0.07)'; c.fill();
+    let chars = frozen ? Infinity : Math.floor(this.dialogT * 90);
+    let ly = y + HEAD + 8 + 11 + 8;
+    for (let i = 0; i < lines.length && chars > 0; i++) {
+      const L = lines[i], s = chars >= L.length ? L : L.slice(0, chars);
+      kit.text(s, tx + 2, ly, 16, '#ffffff', 'left', 600);
+      chars -= L.length + 1; ly += 16 * 1.32;
+    }
+
+    // option rows
+    const items = node.kind === 'store' && Array.isArray(d.items) ? d.items : null;
+    let oy = y + HEAD + 8 + textH + 10;
+    if (first > 0) kit.text('▲ more', tx + tw, oy - 5, 11, COL.dim, 'right', 600);
+    for (let i = first; i < last; i++) {
+      this._row(kit, node, opts[i], i === sel && !frozen, tx, oy, tw, ROW - 4, time, players, items, i);
+      oy += ROW;
+    }
+    if (last < n) kit.text('▼ more', tx + tw, oy + 3, 11, COL.dim, 'right', 600);
+
+    // footer: the menu verbs in the crew's own buttons
+    if (!frozen) footerChips(kit, this._typesOf(players), tx + tw / 2, y + ph - 20, backIndex(node) >= 0 ? FOOT_TALK : FOOT_NOBACK);
+    this._end();
+  }
+
+  _row(kit, node, o, on, x, y, w, h, time, players, items, i) {
+    if (!o) return;
+    const c = kit.ctx, cc = this.fr.w && this.fr.w.c;
+    let label = String(o.label ?? o.key ?? ''), sub = o.sub ? String(o.sub) : '', tone = o.tone;
+    if (sub && o.cost != null && sub === `${o.cost} gold`) sub = '';   // the coin and amount already say it
+    // the crew row: with one player it reads "Add a player" (70 6.4)
+    if (node.kind === 'hub' && o.key === 'crew') {
+      if ((players ? players.length : 0) <= 1) { label = 'Add a player'; sub = 'hand someone a controller'; tone = undefined; }
+      else if (tone === 'nudge' && !this.reminders) tone = undefined;   // swap reminders off (pause menu)
+    }
+    const shake = on && this.denyT > 0 && this.denyIdx === i ? Math.sin(time * 70) * 4 * (this.denyT / 0.35) : 0;
+    const rx = x - 10 + shake;
+    c.beginPath(); c.roundRect(rx, y, w + 20, h, 8);
+    c.fillStyle = on ? 'rgba(255,211,77,0.2)' : 'rgba(255,255,255,0.04)'; c.fill();
+    if (on) { c.lineWidth = 2; c.strokeStyle = o.disabled ? COL.dim : GOLD; c.stroke(); }
+    else if (tone === 'nudge' && !o.disabled) {
+      c.globalAlpha = 0.35 + 0.3 * Math.sin(time * 3.2); c.lineWidth = 1.5; c.strokeStyle = NUDGE; c.stroke(); c.globalAlpha = 1;
+    }
+    const cy = y + h / 2;
+    const lcol = o.disabled ? COL.disabled : tone === 'star' ? GOLD : tone === 'nudge' ? NUDGE : tone === 'warn' ? BAD : tone === 'good' ? GOOD : on ? '#ffffff' : '#cfd9f5';
+    let lx = x + 4 + shake;
+    const ic = rowIcon(node, o);
+    if (ic) { c.globalAlpha = o.disabled ? 0.45 : 1; miniIcon(c, ic, lx + 8, cy, 16, tone === 'star' ? GOLD : on ? '#ffffff' : COL.label); c.globalAlpha = 1; lx += 24; }
+    if (tone === 'nudge' && !o.disabled) {   // the pulsing dot
+      c.beginPath(); c.arc(lx + 4, cy, 3.5 + Math.sin(time * 5) * 1.2, 0, TAU); c.fillStyle = NUDGE; c.fill(); lx += 14;
+    }
+    // right side: cost (coin and amount), then the sub line or the why
+    let rx2 = x + w - 4 + shake;
+    if (o.cost != null && o.cost !== '' && Number.isFinite(+o.cost)) {
+      const cs = String(o.cost), poor = cc && cc.gold < +o.cost;
+      kit.text(cs, rx2, cy + 0.5, 15, o.disabled ? '#8a7a4a' : poor ? BAD : GOLD, 'right', 700);
+      rx2 -= kit.measure(cs, 15, 700) + 4;
+      kit.icon('coin', rx2 - 7, cy, 14, o.disabled ? '#8a7a4a' : GOLD);
+      rx2 -= 22;
+    }
+    const why = o.disabled && o.why ? String(o.why) : '';
+    const right = why || sub;
+    // a store row's price tag: cheap here / pricey (70 6.4)
+    let tag = null;
+    if (items) { const it = items.find((q) => q && q.key === o.key); if (it && it.bias === -1) tag = ['cheap here', GOOD]; else if (it && it.bias === 1) tag = ['pricey', BAD]; }
+    const lsize = 16, lw = kit.measure(label, lsize, on ? 700 : 600);
+    const tagW = tag ? kit.measure(tag[0], 11, 700) + 16 : 0;
+    const roomRight = rx2 - lx - Math.min(lw, (rx2 - lx) * 0.55) - tagW - 14;
+    const rs = right ? kit.fit(right, Math.max(60, roomRight), 12, 600) : '';
+    const rw = rs ? kit.measure(rs, 12, 600) : 0;
+    const lab = kit.fit(label, rx2 - lx - rw - tagW - (rs ? 14 : 0), lsize, on ? 700 : 600);
+    kit.text(lab, lx, cy + 0.5, lsize, lcol, 'left', on ? 700 : 600);
+    if (tag) {
+      const tx = lx + kit.measure(lab, lsize, on ? 700 : 600) + 8, tw = tagW - 4;
+      c.beginPath(); c.roundRect(tx, cy - 8, tw, 16, 8); c.lineWidth = 1.2; c.strokeStyle = tag[1]; c.stroke();
+      kit.text(tag[0], tx + tw / 2, cy + 0.5, 11, tag[1], 'center', 700);
+    }
+    if (rs) kit.text(rs, rx2, cy + 0.5, 12, why ? BAD : tone === 'nudge' ? NUDGE : GOLD, 'right', 600);
+  }
+
+  // ---------------------------------------------------------------- pause (70 6.3)
+
+  pause(input, players, opts, fresh, lostName, w = null, dt = 1 / 60) {
+    const kit = this._begin('rgba(4,6,18,0.78)'), c = kit.ctx;
+    const fs = typeof document !== 'undefined' && !!document.fullscreenElement;
+    const rows = pauseRows(players, opts, lostName, fs), n = rows.length;
+    // while a controller is lost, any device may answer (a lone captain's pad died: the keyboard carries on)
+    const m = input ? input.menu(lostName ? null : this._joined(players)) : NO;
+    let action = null;
+    if (fresh) { this.howto = false; this.pauseSel = rows.findIndex((r) => r.id === 'resume'); }   // never on "carry on without"
+    // FRIENDS AND FOES from the live campaign (70 6.3): built when the menu opens, then twice a second (it allocates)
+    if (fresh || !this.pauseView || (this.pauseViewT -= dt) <= 0) {
+      this.pauseView = w && w.c && typeof CA.allegianceView === 'function' ? CA.allegianceView(w.c) : null; this.pauseViewT = 0.5;
+    }
+    this.pauseSel = clamp(this.pauseSel, 0, n - 1);
+    if (this.howto) {
+      if (!fresh && (m.back || m.ok || m.start)) { this.howto = false; this._sfx('back'); }
+    } else {
+      if (m.up) { this.pauseSel = (this.pauseSel + n - 1) % n; this._sfx('move'); }
+      if (m.down) { this.pauseSel = (this.pauseSel + 1) % n; this._sfx('move'); }
+      if (m.ok) {
+        const id = rows[this.pauseSel].id;
+        this._sfx('ok');
+        if (id === 'howto') this.howto = true; else action = id;
+      } else if (!fresh && (m.back || m.start)) action = 'resume';
+    }
+    if (action === 'resume' || action === 'quit') this.howto = false;
+
+    // panel (260, 110, 760, 500)
+    const PX = 260, PY = 110, PW = 760, PH = 500;
+    if (lostName) kit.outlined(`${lostName} disconnected. Plug it back in, or carry on without it.`, 640, PY - 22, 16, BAD, 'center', 700);
+    kit.panel(PX, PY, PW, PH, GOLD, 0.96);
+    kit.text(this.howto ? 'HOW TO PLAY' : 'PAUSED', 640, PY + 32, 22, GOLD, 'center', 700);
+    if (this.howto) this._howto(kit, w, players);
+    else {
+      for (let i = 0; i < n; i++) {
+        const r = rows[i], yy = 170 + i * 44, s = i === this.pauseSel;
+        c.beginPath(); c.roundRect(280, yy, 320, 40, 8);
+        c.fillStyle = s ? 'rgba(255,211,77,0.2)' : 'rgba(255,255,255,0.04)'; c.fill();
+        if (s) { c.lineWidth = 2; c.strokeStyle = GOLD; c.stroke(); }
+        const col = r.id === 'drop' ? BAD : s ? '#ffffff' : '#cfd9f5';
+        if (r.sub) {
+          kit.text(kit.fit(r.label, 296, 16, 700), 294, yy + 14, 16, col, 'left', s ? 700 : 600);
+          kit.text(kit.fit(r.sub, 296, 12, 600), 294, yy + 30, 12, s ? GOLD : COL.dim, 'left', 600);
+        } else kit.text(kit.fit(r.label, 296, 16, 700), 294, yy + 20.5, 16, col, 'left', s ? 700 : 600);
+      }
+      this._pauseInfo(kit, w, players);
+    }
+    const types = this._typesOf(players);
+    if (this.howto) footerChips(kit, types, 640, PY + PH - 16, [['back', 'back to the menu']]);
+    else footerChips(kit, types, 640, PY + PH - 16, [['nav', 'choose'], ['ok', 'select'], ['back', 'resume']]);
+    this._end();
     return action;
   }
 
-  // ------------------------------------------------------------ dialogs (the plain renderer for every node kind)
-
-  dialog(w, input, players, dt, time) {
-    const node = w.dialog;
-    const h = this.hud, c = h.ctx, k = h.k, W = h.W, H = h.H;
-    if (node !== this.lastDialog) {
-      if (!this.lastDialog || this.lastDialog.id !== node.id) this.dialogT = 0;
-      this.lastDialog = node;
-    }
-    this.dialogT += dt;
-    const opts = node.options || [];
-    const n = opts.length;
-    const sid = node.id || node.kind || 'node';
-    let sel = Math.max(0, Math.min(this.sel.get(sid) || 0, n - 1));
-    const m = input.menu(players.map((p) => p.device));
-    // the no-change exit: node.back, else an option keyed back / no / leave / later, else the last option
-    let back = Number.isInteger(node.back) && node.back >= 0 && node.back < n ? node.back : -1;
-    if (back < 0) back = opts.findIndex((o) => ['back', 'no', 'leave', 'later', 'ok'].includes(o.key));
-    if (back < 0 && n) back = n - 1;
-    if (this.dialogT > 0.25) {
-      sel = this._nav(m, n, sel);
-      this.sel.set(sid, sel);
-      if (!n && (m.ok || m.back)) { w.dialog = null; return; }
-      if (m.ok && n) {
-        const o = opts[sel];
-        if (o.disabled || typeof o.act !== 'function') { this.audio.sfx('deny'); this.denyT = 0.6; this.denyIdx = sel; } else {
-          this.audio.sfx('ok');
-          o.act();
-          if (w.dialog && w.dialog !== node) {
-            const nid = w.dialog.id || w.dialog.kind;
-            if (nid !== sid) this.sel.set(nid, 0);
-            if (w.dialog.kind === 'confirm' && Number.isInteger(w.dialog.back)) this.sel.set(nid, w.dialog.back); // the pop-up's cursor starts on back
-          }
-          return;
-        }
-      } else if (m.back && back >= 0 && opts[back] && typeof opts[back].act === 'function' && !opts[back].disabled) { this.audio.sfx('back'); opts[back].act(); return; }
-    }
-    if (this.denyT > 0) this.denyT -= dt;
-
-    // ---- draw
-    c.fillStyle = 'rgba(4,6,18,0.72)'; c.fillRect(0, 0, W, H);
-    if (node.id === 'victory' || node.kind === 'victory') {
-      const cols = ['#ffd34d', '#ff7ac8', '#5ad1ff', '#7dff8a', '#ff7a66', '#ffffff'];
-      for (let i = 0; i < 120; i++) {
-        const sp = 60 + (i * 37) % 120;
-        const y = ((time * sp + i * 71) % (H + 40)) - 20;
-        c.save(); c.translate((i * 0.6180339 % 1) * W + Math.sin(time * 1.3 + i) * 30 * k, y); c.rotate(time * 3 + i);
-        c.fillStyle = cols[i % cols.length]; c.fillRect(-5 * k, -3 * k, 10 * k, 6 * k); c.restore();
+  // The right column: CREW, SHIP, SUPPLIES, MISSION, FRIENDS AND FOES.
+  _pauseInfo(kit, w, players) {
+    const c = kit.ctx, X = 620, W = 380;
+    let y = 178;
+    const head = (s) => { kit.text(s, X, y, 12, COL.dim, 'left', 700); y += 19; };
+    head('CREW');
+    (players || []).forEach((p, i) => {
+      const seat = Number.isInteger(p.seat) ? p.seat : i;
+      let xx = X + kit.seatTag(seat, X, y) + 8;
+      const nm = kit.fit(Swap.devName(p.device), 150, 13, 600);
+      kit.text(nm, xx, y + 0.5, 13, COL.label, 'left', 600); xx += kit.measure(nm, 13, 600) + 8;
+      for (const r of p.roles || []) {
+        const word = r === 'eng' ? 'ENG' : ROLE_NAME[r], ww = kit.measure(word, 11, 700) + 12;
+        if (xx + ww > X + W) break;
+        c.beginPath(); c.roundRect(xx, y - 9, ww, 18, 9); c.fillStyle = 'rgba(10,15,36,0.9)'; c.fill(); c.lineWidth = 1.3; c.strokeStyle = ROLE_COLOR[r]; c.stroke();
+        kit.text(word, xx + ww / 2, y + 0.5, 11, ROLE_COLOR[r], 'center', 700); xx += ww + 4;
       }
-    }
-    const speaker = node.speaker || {};
-    const fc = FACTIONS[speaker.faction] || NEUTRAL_COL;
-    const pw = Math.min(W - 40 * k, 900 * k);
-    const textW = pw - 230 * k;
-    c.font = `600 ${Math.round(15 * k)}px ${FONT}`;
-    const text = String(node.text || '');
-    const lines = this._countLines(c, text, textW);
-    const textH = Math.max(lines * 15 * k * 1.35, 96 * k);
-    // option rows: label (+ sub / why on a second line) and the cost on the right
-    const rowH = (o) => ((o.sub || (o.disabled && o.why)) ? 44 : 32) * k;
-    const maxOptH = H - 40 * k - (76 * k + textH + 46 * k);
-    let first = 0, last = n, used = 0;
-    for (let i = 0; i < n; i++) used += rowH(opts[i]);
-    if (used > maxOptH && n > 1) { // scroll a window around the cursor
-      first = sel; last = sel + 1; used = rowH(opts[sel]);
-      while (true) {
-        const grow = last < n && used + rowH(opts[last]) <= maxOptH, grew = first > 0 && used + rowH(opts[first - 1]) <= maxOptH;
-        if (!grow && !grew) break;
-        if (grow) { used += rowH(opts[last]); last++; }
-        if (first > 0 && used + rowH(opts[first - 1]) <= maxOptH) { first--; used += rowH(opts[first]); }
-      }
-    }
-    const ph = 76 * k + textH + used + 46 * k;
-    const x = (W - pw) / 2, y = Math.max(20 * k, (H - ph) / 2);
-    h.panel(x, y, pw, ph, fc.color, 0.95);
-    const flash = node.incoming && Math.sin(time * 8) > 0;
-    h.text(h.fit(String(node.title || ''), pw - 200 * k, node.big ? 20 : 14), x + 22 * k, y + 24 * k, node.big ? 20 : 14, node.incoming ? (flash ? '#ffe27a' : '#ff9a7a') : fc.color, 'left', 700);
-    if (w.c) h.text(`GOLD ${w.c.gold}`, x + pw - 22 * k, y + 24 * k, 14, '#ffd34d', 'right', 700);
-    drawPortrait(c, x + 100 * k, y + 132 * k, 66 * k, speaker.name ? speaker : { name: 'Mission Control', faction: speaker.faction }, time);
-    if (speaker.name) h.text(h.fit(speaker.name, 180 * k, 12), x + 100 * k, y + 228 * k, 12, '#fff', 'center', 700);
-    if (speaker.faction && FACTIONS[speaker.faction] && w.c) h.text(`${fc.short} · ${tierOf(w.c, speaker.faction)}`, x + 100 * k, y + 245 * k, 10, fc.color, 'center');
-    const tx = x + 200 * k;
-    c.beginPath(); c.roundRect(tx - 12 * k, y + 46 * k, textW + 24 * k, textH + 16 * k, 12 * k);
-    c.fillStyle = 'rgba(255,255,255,0.07)'; c.fill();
-    h.wrap(text.slice(0, Math.floor(this.dialogT * 90)), tx, y + 64 * k, textW, 15, '#fff', 'left', 1.35);
-    let oy = y + 76 * k + textH;
-    if (first > 0) h.text('▲ more', tx + textW, oy - 8 * k, 10, '#8ea0cc', 'right');
-    for (let i = first; i < last; i++) {
-      const op = opts[i], s = i === sel, rh = rowH(op);
-      const shake = s && this.denyT > 0 && this.denyIdx === i ? Math.sin(time * 70) * 3 * k : 0;
-      c.beginPath(); c.roundRect(tx - 12 * k + shake, oy, textW + 24 * k, rh - 5 * k, 8 * k);
-      c.fillStyle = s ? 'rgba(255,211,77,0.2)' : 'rgba(255,255,255,0.04)'; c.fill();
-      if (s) { c.lineWidth = 2 * k; c.strokeStyle = op.disabled ? '#8ea0cc' : '#ffd34d'; c.stroke(); }
-      const ly = oy + (op.sub || (op.disabled && op.why) ? 13 * k : (rh - 5 * k) / 2);
-      const costW = op.cost != null ? 90 * k : 0;
-      const lcol = op.disabled ? '#667196' : op.tone === 'warn' ? '#ff9a7a' : op.tone === 'good' ? '#8dffa8' : s ? '#fff' : '#cfd9f5';
-      h.text(h.fit(String(op.label ?? op.key ?? ''), textW - costW - 8 * k, 14), tx + shake, ly, 14, lcol, 'left', s ? 700 : 600);
-      if (op.cost != null) h.text(`${op.cost} gold`, tx + textW + shake, ly, 13, op.disabled ? '#8a7a4a' : (w.c && w.c.gold < op.cost ? '#ff9a7a' : '#ffd34d'), 'right', 700);
-      const second = op.disabled && op.why ? op.why : op.sub;
-      if (second) h.text(h.fit(String(second), textW, 11, 600), tx + shake, oy + 30 * k, 11, op.disabled && op.why ? '#ff9a7a' : '#b9c7ee', 'left', 600);
-      oy += rh;
-    }
-    if (last < n) h.text('▼ more', tx + textW, oy + 2 * k, 10, '#8ea0cc', 'right');
-    const o = opts[sel];
-    if (o && o.hint) { // under the portrait, its last line just above the panel's bottom edge
-      c.font = `600 ${Math.round(10 * k)}px ${FONT}`;
-      const hl = this._countLines(c, String(o.hint), 170 * k);
-      h.wrap(String(o.hint), x + 22 * k, Math.max(y + 262 * k, y + ph - 14 * k - (hl - 1) * 13 * k), 170 * k, 10, '#b9c7ee');
-    }
-    h.text('Stick / arrows: choose    A / Space / Enter: select    B / Esc: back', tx, y + ph - 16 * k, 10, '#6d7aa3');
-  }
-
-  _countLines(c, str, maxW) {
-    let n = 0;
-    for (const para of String(str).split('\n')) {
-      let line = '';
-      n++;
-      for (const word of para.split(' ')) {
-        const t = line ? line + ' ' + word : word;
-        if (c.measureText(t).width > maxW && line) { n++; line = word; } else line = t;
-      }
-    }
-    return n;
-  }
-
-  // ------------------------------------------------------------ warp map
-
-  // returns true when it should close
-  warpMap(w, pl, input, time, fresh = false) {
-    const h = this.hud, c = h.ctx, k = h.k, R = pl.rect;
-    const m = input.menu([pl.device]);
-    const planets = w.planets;
-    const n = planets.length;
-    if (m.left || m.up) { this.warpSel = (this.warpSel + n - 1) % n; this.audio.sfx('move'); }
-    if (m.right || m.down) { this.warpSel = (this.warpSel + 1) % n; this.audio.sfx('move'); }
-    const target = planets[this.warpSel];
-    const blocked = warpBlocked(w);
-    if (m.ok && !fresh) {
-      if (blocked) this.audio.sfx('deny'); else { warpTo(w, target); return true; }
-    }
-    // the warp key closes the map again (not on the frame that opened it)
-    const d = pl.device, wk = d.type === 'pad' ? 'y' : d.type === 'kb1' ? 'KeyT' : 'KeyM';
-    if (!fresh && (m.back || (d.p && d.p[wk]) || (d.type === 'kb1' && d.warpAlt))) { this.audio.sfx('back'); return true; }
-    // ---- draw
-    const size = Math.min(R.w - 24 * k, R.h - 150 * k);
-    const cx = R.x + R.w / 2, cy = R.y + R.h / 2 - 4 * k;
-    h.panel(cx - size / 2 - 8 * k, cy - size / 2 - 34 * k, size + 16 * k, size + 112 * k, '#b28dff', 0.97);
-    h.text('WARP MAP', cx, cy - size / 2 - 16 * k, 15, '#d8c8ff', 'center', 700);
-    const sc = (size / 2 - 14 * k) / WORLD_R * 1.15;
-    c.save();
-    c.beginPath(); c.rect(cx - size / 2, cy - size / 2, size, size); c.clip();
-    for (const p of planets) { c.beginPath(); c.arc(cx, cy, p.orbitR * sc, 0, 7); c.strokeStyle = 'rgba(160,140,255,0.16)'; c.lineWidth = 1; c.setLineDash([4, 6]); c.stroke(); }
-    c.setLineDash([]);
-    c.fillStyle = '#ffd84a';
-    c.beginPath();
-    for (let i = 0; i < 20; i++) { const a = (i / 20) * Math.PI * 2 + time * 0.2, r = (i % 2 ? 0.6 : 1.1) * SUN.radius * sc * 2.2; c.lineTo(cx + Math.cos(a) * r, cy + Math.sin(a) * r); }
-    c.fill();
-    const s = w.player;
-    const px = cx + s.x * sc, py = cy + s.y * sc;
-    c.beginPath(); c.moveTo(px, py); c.lineTo(cx + target.x * sc, cy + target.y * sc);
-    c.setLineDash([6 * k, 6 * k]); c.lineDashOffset = -time * 24; c.strokeStyle = blocked ? '#8ea0cc' : '#d8c8ff'; c.lineWidth = 2 * k; c.stroke(); c.setLineDash([]);
-    const qp = objectivePoint(w, missionHint(w));
-    planets.forEach((p, i) => {
-      const x = cx + p.x * sc, y = cy + p.y * sc, F = FACTIONS[p.faction];
-      const sel = i === this.warpSel;
-      const r = (sel ? 11 : 8) * k;
-      c.beginPath(); c.arc(x, y, r, 0, 7); c.fillStyle = p.color; c.fill();
-      c.lineWidth = (sel ? 3 : 2) * k; c.strokeStyle = sel ? '#fff' : F.color; c.stroke();
-      c.fillStyle = p.color;
-      for (const sx of [-1, 1]) { c.beginPath(); c.arc(x + sx * r * 0.75, y - r * 0.85, r * 0.38, 0, 7); c.fill(); }
-      h.outlined(p.name, x, y + r + 10 * k, sel ? 11.5 : 9.5, sel ? '#fff' : F.color);
+      y += 22;
     });
-    if (qp) { c.save(); c.translate(cx + qp.x * sc, cy + qp.y * sc); c.rotate(time * 2); c.fillStyle = '#ffe27a'; c.fillRect(-5 * k, -5 * k, 10 * k, 10 * k); c.restore(); }
-    c.save(); c.translate(px, py); c.rotate(s.a);
-    c.beginPath(); c.moveTo(9 * k, 0); c.lineTo(-6 * k, -6 * k); c.lineTo(-6 * k, 6 * k); c.closePath(); c.fillStyle = '#fff'; c.fill(); c.restore();
-    c.restore();
-    const F = FACTIONS[target.faction];
-    const by = cy + size / 2 + 16 * k;
-    h.text(`${target.name}  ·  ${F.short}  ·  ${w.c ? tierOf(w.c, target.faction) : ''}`, cx, by, 13, F.color, 'center', 700);
-    h.text(blocked ? `Cannot warp: ${blocked}` : 'Select: jump (uses 1 energy cell)', cx, by + 20 * k, 12, blocked ? '#ff9a7a' : '#8dffa8', 'center', 700);
-    h.text(`Warp charge ${Math.floor(s.warp || 0)}%   ·   Energy cells ${w.c ? w.c.cells : 0}   ·   ${keyFor(pl.device, 'warp')} or Back: close`, cx, by + 40 * k, 10.5, '#8ea0cc', 'center');
+    if (!players || !players.length) { kit.text('Nobody yet!', X, y, 13, COL.dim, 'left', 600); y += 22; }
+    const cc = w && w.c;
+    if (!cc) return;
+    y += 4;
+    head('SHIP');
+    const H = HULLS[cc.hull];
+    if (H) { kit.text(kit.fit(`${H.name} · ${H.perkLine || H.perkName || ''}`, W, 13, 600), X, y, 13, '#ffffff', 'left', 600); y += 18; }
+    const view = this.pauseView;   // the live campaign's (pause() refreshes it), never a dialog's copy
+    const perk = cc.ally && TX.PERK && TX.PERK[cc.ally];
+    if (perk && perk.name) {
+      const b = view && view.boosts ? view.boosts.find((q) => q.id === perk.id) : null;
+      const label = b ? `${perk.name.toUpperCase()}: ${b.on ? 'ready' : 'resting'}` : perk.name.toUpperCase();
+      kit.text(kit.fit(label, W, 12, 700), X, y, 12, b && !b.on ? COL.dim : GOOD, 'left', 700); y += 18;
+    }
+    y += 4;
+    head('SUPPLIES');
+    const k = H ? H.cls : 1;
+    const rc = typeof CA.rationCap === 'function' ? CA.rationCap(cc) : '?', ec = typeof CA.cellCap === 'function' ? CA.cellCap(cc) : '?';
+    const oc = typeof TD.ordnanceCap === 'function' ? TD.ordnanceCap(k) : '?';
+    kit.text(kit.fit(`Rations ${cc.rations ?? 0}/${rc} · Energy cells ${cc.cells ?? 0}/${ec} · Ordnance ${cc.ordnance ?? 0}/${oc}`, W, 13, 600), X, y, 13, '#ffffff', 'left', 600);
+    y += 22;
+    head('MISSION');
+    const m = cc.mission, hint = hintOf(w);
+    if (!m) { kit.text('None right now. Hail a planet to find one!', X, y, 13, COL.label, 'left', 600); y += 18; } else {
+      kit.text(kit.fit(m.title || 'A mission', W, 14, 700), X, y, 14, NUDGE, 'left', 700); y += 18;
+      const plan = Array.isArray(m.plan) ? m.plan : [], now = hint && hint.stage ? hint.stage - 1 : (m.stage | 0);
+      const from = clamp(now - 1, 0, Math.max(0, plan.length - 4));
+      for (let i = from; i < plan.length && i < from + 4; i++) {
+        const st = i < now ? 'done' : i === now ? 'now' : 'later';
+        if (st === 'done') kit.icon('tick', X + 7, y, 12, GOOD);
+        else if (st === 'now') { c.beginPath(); c.moveTo(X + 2, y - 5); c.lineTo(X + 11, y); c.lineTo(X + 2, y + 5); c.closePath(); c.fillStyle = NUDGE; c.fill(); }
+        else { c.beginPath(); c.arc(X + 7, y, 4, 0, TAU); c.lineWidth = 1.3; c.strokeStyle = COL.dim; c.stroke(); }
+        kit.text(kit.fit(String(plan[i].text || ''), W - 20, 12, 600), X + 18, y + 0.5, 12, st === 'later' ? COL.dim : st === 'now' ? '#ffffff' : COL.label, 'left', 600);
+        y += 16;
+      }
+      const b = hint && hint.bonus, btxt = (b && b.text) || m.bonusText;
+      if (btxt) {
+        const bs = (b && b.state) || m.bonus || 'open';
+        kit.icon('star', X + 7, y, 12, bs === 'won' ? GOLD : bs === 'lost' ? COL.disabled : NUDGE, bs === 'open' ? { hollow: true } : undefined);
+        kit.text(kit.fit(`${btxt}${m.bonusGold ? ` · +${m.bonusGold} gold` : ''}${bs === 'won' ? ' · got it!' : bs === 'lost' ? ' · missed' : ''}`, W - 20, 12, 600), X + 18, y + 0.5, 12, bs === 'lost' ? COL.disabled : COL.label, 'left', 600);
+        y += 16;
+      }
+      const tm = hint && hint.timer;
+      if (tm && Number.isFinite(tm.left)) { kit.icon('hourglass', X + 7, y, 12, BAD); kit.text(`${tm.label || 'Time'} ${clock(tm.left)}`, X + 18, y + 0.5, 12, BAD, 'left', 700); y += 16; }
+    }
+    y += 6;
+    head('FRIENDS AND FOES');
+    if (view && Array.isArray(view.chips)) {
+      for (const ch of view.chips) {
+        const F = fac(ch.faction);
+        kit.emblem(ch.faction, X + 9, y, 16);
+        kit.text(F.name, X + 24, y + 0.5, 13, F.color, 'left', 700);
+        const word = ch.faction === cc.ally ? `ALLY · home port ${PBY[cc.homePort] ? PBY[cc.homePort].name : '?'}` : ch.tier;
+        kit.text(kit.fit(word, W - 150, 12, 700), X + W, y + 0.5, 12, ch.faction === cc.ally ? TIER_COLOR.ALLIED : TIER_COLOR[ch.tier] || COL.label, 'right', 700);
+        y += 18;
+      }
+    }
+  }
+
+  // How to play: one card per taken seat (its bindings as chip + verb pairs) and WHAT POWER DOES (live numbers).
+  _howto(kit, w, players) {
+    const c = kit.ctx, P = players || [], s = w && w.player, solo = P.length <= 1;
+    const cards = Math.min(3, P.length) + 1, cols = cards <= 2 ? cards : 2, rowsN = Math.ceil(cards / 2);
+    const X0 = 280, Y0 = 160, GW = 720, GH = 420, gap = 12;
+    const cw = (GW - gap * (cols - 1)) / cols, ch = (GH - gap * (rowsN - 1)) / rowsN;
+    for (let i = 0; i < cards; i++) {
+      const cx = X0 + (i % cols) * (cw + gap), cy = Y0 + Math.floor(i / cols) * (ch + gap);
+      c.beginPath(); c.roundRect(cx, cy, cw, ch, 10); c.fillStyle = 'rgba(16,22,50,0.9)'; c.fill(); c.lineWidth = 1.5; c.strokeStyle = '#39415e'; c.stroke();
+      if (i < cards - 1) {
+        const p = P[i], seat = Number.isInteger(p.seat) ? p.seat : i, type = BIND.devType(p.device), roles = p.roles || [];
+        let xx = cx + 12 + kit.seatTag(seat, cx + 12, cy + 18) + 8;
+        const combo = BIND.COMBO_NAME && BIND.comboOf ? BIND.COMBO_NAME[BIND.comboOf(roles)] || '' : '';
+        kit.text(kit.fit(combo, cw - (xx - cx) - 12, 14, 700), xx, cy + 18.5, 14, roles.length === 1 ? ROLE_COLOR[roles[0]] : '#ffffff', 'left', 700);
+        kit.text(kit.fit(Swap.devName(p.device), cw - 24, 12, 600), cx + 12, cy + 38, 12, COL.dim, 'left', 600);
+        const items = safe(() => BIND.hintList(type, roles, { tech: s ? s.tech : null, solo })) || [];
+        const colN = cw > 400 ? 2 : 1, iw = (cw - 24) / colN, per = Math.ceil(items.length / colN);
+        const lh = Math.min(20, (ch - 56) / Math.max(1, per));
+        for (let j = 0; j < items.length; j++) {
+          const it = items[j], ix = cx + 12 + Math.floor(j / per) * iw, iy = cy + 58 + (j % per) * lh;
+          let ax = ix;
+          for (let q = 0; q < it.chips.length; q++) { if (q) ax += 3; ax += it.ring ? kit.holdChip(it.chips[q], ax + 2.5, iy, 0) + 5 : kit.chip(it.chips[q], ax, iy); }
+          kit.text(kit.fit(it.word, ix + iw - ax - 10, 12, 600), ax + 5, iy + 0.5, 12, it.role ? ROLE_COLOR[it.role] : COL.label, 'left', 600);
+        }
+      } else this._powerCard(kit, s, cx, cy, cw, ch);
+    }
+  }
+
+  _powerCard(kit, s, x, y, w, h) {
+    kit.text('WHAT POWER DOES', x + 12, y + 18, 14, COL.eng, 'left', 700);
+    const pw = s && s.power ? s.power : null, f1 = (v) => (Number.isFinite(v) ? v.toFixed(1) : '?'), f2 = (v) => (Number.isFinite(v) ? v.toFixed(2) : '?');
+    const call = (fn) => (s && typeof CORE[fn] === 'function' ? safe(() => CORE[fn](s)) : NaN);
+    const range = call('radarRange');
+    const R = [
+      ['GUNS', 'guns', COL.weapons, `gun energy +${Math.round(call('gunsRegen'))}/s · damage x${f2(call('gunsDmgMul'))}`],
+      ['ENGINES', 'engines', COL.helm, `thrust x${f2(call('thrustMul'))} · warp +${f1(call('warpRate'))} · maneuver recharge`],
+      ['SHIELDS', 'shields', COL.shield, `${Math.round(s && s.shCap ? s.shCap : 0)} max · +${Math.round(call('shieldRegenRate'))}/s · gadget recharge`],
+      ['RADAR', 'radar', COL.dim, `${Number.isFinite(range) ? (range / 1000).toFixed(1) : '?'}k range · 2 pips show every enemy part · 3 and 4 wear stations faster`],
+    ];
+    const rh = (h - 36) / 4;
+    for (let i = 0; i < 4; i++) {
+      const yy = y + 40 + i * rh, r = R[i], pips = pw ? pw[r[1]] | 0 : 0;
+      kit.text(r[0], x + 12, yy, 13, r[2], 'left', 700);
+      for (let q = 0; q < 4; q++) { const c = kit.ctx; c.beginPath(); c.roundRect(x + 86 + q * 12, yy - 5, 9, 10, 2); c.fillStyle = q < pips ? r[2] : COL.pipOff; c.fill(); }
+      kit.wrap(r[3], x + 12, yy + 17, w - 24, 12, COL.label, 'left', 1.2, 600, 2);
+    }
+  }
+
+  // ---------------------------------------------------------------- warp map (70 6.6)
+
+  warpMap(w, pl, input, time, fresh = false) {
+    const s = w && w.player;
+    if (!s || !s.alive || !pl || !pl.device) return true;
+    const P = w.planets || [], n = P.length, hint = hintOf(w);
+    const dt = this.lastWarpT > 0 ? clamp(time - this.lastWarpT, 0, 0.1) : 1 / 60;
+    if (fresh || time - this.lastWarpT > 0.25) {
+      this.warpSel = warpStart(w, hint); this.warpHp = s.hp; this.warpDir.on = true; this.warpDir.t = 0; this.warpDeny = 0; this.warpView = null;
+      this.warpNear = threatNear(w, s);
+    }
+    // the allegiance view is rebuilt twice a second, not every frame (the sim keeps running under the map)
+    if (!this.warpView || time - this.warpViewT > 0.5) { this.warpView = w.c && typeof CA.allegianceView === 'function' ? CA.allegianceView(w.c) : null; this.warpViewT = time; }
+    this.lastWarpT = time;
+    // closes by itself: hull damage, or a hostile coming within 1500 wu after it opened (one already there when it
+    // opened keeps it open with "Can't warp: Enemies too close"; the near planet's own patrol never counts)
+    if (s.hp < this.warpHp - 0.01) return true;
+    this.warpHp = s.hp;
+    const near = threatNear(w, s);
+    if (near && !this.warpNear) return true;
+    this.warpNear = near;
+    const d = pl.device, roles = pl.roles || ['helm'], blocked = typeof CA.warpBlocked === 'function' ? CA.warpBlocked(w) : null;
+    if (!fresh && n) {
+      // pick by direction with the fly stick (edge, then repeat while held)
+      const mag = Math.hypot(d.lx || 0, d.ly || 0), on = mag > 0.55;
+      let step = false;
+      if (on && !this.warpDir.on) { step = true; this.warpDir.t = 0.38; } else if (on) { this.warpDir.t -= dt; if (this.warpDir.t <= 0) { step = true; this.warpDir.t = 0.22; } }
+      this.warpDir.on = on;
+      if (step) { const j = pickToward(P, this.warpSel, d.lx, d.ly); if (j >= 0) { this.warpSel = j; this._sfx('move'); } }
+      if (verbPressed(d, roles, 'hail')) {
+        if (blocked) { this._sfx('deny'); this.warpDeny = 0.35; } else if (typeof CA.warpTo === 'function' && CA.warpTo(w, P[this.warpSel])) return true;
+      }
+      if (verbPressed(d, roles, 'warp') || (d.type === 'kb1' && d.warpAlt)) { this._sfx('back'); return true; }
+      if (d.menu && d.menu.back && !boundBack(d, roles)) { this._sfx('back'); return true; }
+    }
+    this.warpDeny = Math.max(0, this.warpDeny - dt);
+    this._drawWarp(w, pl, hint, blocked, time);
     return false;
   }
 
-  // ------------------------------------------------------------ pause
+  _drawWarp(w, pl, hint, blocked, time) {
+    const kit = this.kit, c = kit.ctx, s = w.player, P = w.planets || [], cc = w.c;
+    kit.units(); c.textBaseline = 'middle'; c.globalAlpha = 1; c.setLineDash(NODASH);
+    const Wu = kit.Wu, Hf = (kit.Hu || 720) - 202, cx = Wu / 2;
+    const X = cx - 350, Y = 52 + Math.max(0, (Hf - 456) / 2), PW = 700, PH = 456;
+    c.globalAlpha = 0.94; kit.panel(X, Y, PW, PH, PURPLE, 1); c.globalAlpha = 1;
+    kit.text('WARP MAP', X + 16, Y + 15, 16, '#d8c8ff', 'left', 700);
+    // the map square
+    const MX = X + 8, MY = Y + 28, MS = 420, mcx = MX + MS / 2, mcy = MY + MS / 2;
+    let far = 1;
+    for (const p of P) far = Math.max(far, Math.hypot(p.x, p.y) + (p.radius || 200));
+    const sc = (MS / 2 - 24) / far;
+    c.save();
+    c.beginPath(); c.roundRect(MX, MY, MS, MS, 8); c.fillStyle = 'rgba(6,9,24,0.9)'; c.fill(); c.clip();
+    // orbits, the belt (dotted band), the sun
+    c.setLineDash(DASH_ORBIT); c.lineWidth = 1; c.strokeStyle = 'rgba(160,140,255,0.18)';
+    for (const p of P) { c.beginPath(); c.arc(mcx, mcy, Math.hypot(p.x, p.y) * sc, 0, TAU); c.stroke(); }
+    c.setLineDash(NODASH);
+    const br = ((BELT.inner + BELT.outer) / 2) * sc;
+    c.globalAlpha = 0.1; c.lineWidth = (BELT.outer - BELT.inner) * sc; c.strokeStyle = '#c9b48a'; c.beginPath(); c.arc(mcx, mcy, br, 0, TAU); c.stroke();
+    c.globalAlpha = 0.55; c.lineWidth = 2; c.setLineDash(DASH_BELT); c.lineCap = 'round'; c.beginPath(); c.arc(mcx, mcy, br, 0, TAU); c.stroke();
+    c.setLineDash(NODASH); c.globalAlpha = 1; c.lineCap = 'butt';
+    c.fillStyle = '#ffd84a'; c.beginPath();
+    for (let i = 0; i < 20; i++) { const a = (i / 20) * TAU + time * 0.2, r = (i % 2 ? 5 : 9); c.lineTo(mcx + Math.cos(a) * r, mcy + Math.sin(a) * r); }
+    c.closePath(); c.fill();
+    // the jump line
+    const tgt = P[this.warpSel], sx = mcx + s.x * sc, sy = mcy + s.y * sc;
+    if (tgt) {
+      c.beginPath(); c.moveTo(sx, sy); c.lineTo(mcx + tgt.x * sc, mcy + tgt.y * sc);
+      c.setLineDash(DASH_JUMP); c.lineDashOffset = -time * 24; c.strokeStyle = blocked ? COL.dim : '#d8c8ff'; c.lineWidth = 2; c.stroke();
+      c.setLineDash(NODASH); c.lineDashOffset = 0;
+    }
+    // planets: eared disc, emblem, rings for ally / hostile, the home house, service icons
+    const view = this.warpView;
+    for (let i = 0; i < P.length; i++) {
+      const p = P[i], px = mcx + p.x * sc, py = mcy + p.y * sc, F = fac(p.faction), on = i === this.warpSel;
+      const pv = view && view.planets ? view.planets[p.id] : null, tier = pv ? pv.tier : cc && typeof CA.tierOf === 'function' ? CA.tierOf(cc, p.faction) : 'NEUTRAL';
+      const r = on ? 10 : 7.5;
+      if (on) { c.beginPath(); c.arc(px, py, r + 7 + Math.sin(time * 5) * 1.5, 0, TAU); c.lineWidth = 2; c.strokeStyle = '#ffffff'; c.stroke(); }
+      c.fillStyle = p.color || F.color;
+      c.beginPath(); c.arc(px - r * 0.75, py - r * 0.85, r * 0.38, 0, TAU); c.fill();
+      c.beginPath(); c.arc(px + r * 0.75, py - r * 0.85, r * 0.38, 0, TAU); c.fill();
+      c.beginPath(); c.arc(px, py, r, 0, TAU); c.fill();
+      c.lineWidth = 2; c.strokeStyle = F.color; c.stroke();
+      if (cc && cc.ally === p.faction) { c.beginPath(); c.arc(px, py, r + 3.5, 0, TAU); c.lineWidth = 1.8; c.strokeStyle = GOLD; c.stroke(); }
+      if (tier === 'HOSTILE') {
+        c.beginPath(); c.arc(px, py, r + 3.5, 0, TAU); c.lineWidth = 1.8; c.strokeStyle = '#ff5a4a'; c.stroke();
+        kit.icon('cross', px + r + 6, py - r - 2, 10, '#ff5a4a');
+      }
+      kit.emblem(p.faction, px - r - 9, py, 11);
+      if (cc && cc.homePort === p.id) kit.icon('house', px + r + 8, py + 1, 11, GOLD);
+      const info = PLANET_INFO[p.id] || NO;
+      let ix = px - 13;
+      for (const ic of SERVICE_ICONS) {
+        const has = ic === 'wrench' ? !!info.yard : ic === 'flask' ? info.tech === 'full' : true;
+        if (!has) continue;
+        miniIcon(c, ic, ix, py + r + 9, 10, on ? '#ffffff' : COL.dim); ix += 13;
+      }
+      kit.outlined(p.name, px, py + r + 22, on ? 12 : 10, on ? '#ffffff' : F.color, 'center', 700);
+    }
+    // the objective: rotating diamond, its verb and a dashed ring
+    const pt = hint && hint.point;
+    if (pt && Number.isFinite(pt.x)) {
+      const ox = mcx + pt.x * sc, oy = mcy + pt.y * sc;
+      c.beginPath(); c.arc(ox, oy, Math.max(6, (hint.radius || 250) * sc), 0, TAU); c.setLineDash(DASH_RING); c.lineWidth = 1.2; c.strokeStyle = COL.objective; c.stroke(); c.setLineDash(NODASH);
+      c.save(); c.translate(ox, oy); c.rotate(time * 2); c.fillStyle = COL.objective; c.fillRect(-4.5, -4.5, 9, 9); c.restore();
+      if (hint.verb) kit.outlined(String(hint.verb), ox, oy - 14, 10, COL.objective, 'center', 700);
+    }
+    // our ship
+    c.save(); c.translate(sx, sy); c.rotate(s.a || 0);
+    c.beginPath(); c.moveTo(8, 0); c.lineTo(-5, -5); c.lineTo(-5, 5); c.closePath(); c.fillStyle = '#ffffff'; c.fill(); c.restore();
+    c.restore();
+    // info column
+    const IX = X + 440, IW = 244, d = pl.device, roles = pl.roles || ['helm'];
+    let y = Y + 52;
+    if (tgt) {
+      const F = fac(tgt.faction), pv = view && view.planets ? view.planets[tgt.id] : null, tier = pv ? pv.tier : 'NEUTRAL';
+      kit.text(kit.fit(tgt.name, IW, 18, 700), IX, y, 18, '#ffffff', 'left', 700); y += 26;
+      y = kit.wrap(pv ? pv.label : `${F.short} · ${tier}`, IX, y, IW, 15, TIER_COLOR[tier] || F.color, 'left', 1.25, 700, 2) + 4;
+      y = kit.wrap(SERVICE_WORDS[tgt.id] || 'Stores', IX, y, IW, 15, COL.label, 'left', 1.25, 600, 2) + 4;
+      if (tier === 'HOSTILE') { kit.text('They shoot on sight here!', IX, y, 15, BAD, 'left', 700); y += 22; }
+      y += 8;
+    }
+    const shake = this.warpDeny > 0 ? Math.sin(time * 70) * 4 * (this.warpDeny / 0.35) : 0;
+    const hc = chipOf(d, roles, 'hail', 'A'), wc = chipOf(d, roles, 'warp', 'Y');
+    if (blocked) y = kit.wrap(`Can't warp: ${blocked}`, IX + shake, y, IW, 15, BAD, 'left', 1.25, 700, 3) + 6;
+    else {
+      const cw = kit.chip(hc, IX, y);
+      kit.text(kit.fit('Jump (uses 1 energy cell)', IW - cw - 8, 15, 700), IX + cw + 7, y + 0.5, 15, GOOD, 'left', 700); y += 26;
+    }
+    kit.text(`Warp charge ${Math.floor(s.warp || 0)}% · Energy cells ${cc ? cc.cells | 0 : 0}`, IX, y, 13, COL.label, 'left', 600); y += 26;
+    const nav = BIND.devType(d) === 'pad' ? 'L-stick' : BIND.devType(d) === 'kb1' ? 'WASD' : 'Arrows';
+    let xx = IX + kit.chip(nav, IX, y) + 6;
+    kit.text('pick a planet', xx, y + 0.5, 13, COL.label, 'left', 600); y += 26;
+    xx = IX + kit.chip(wc, IX, y) + 6;
+    kit.text('close', xx, y + 0.5, 13, COL.label, 'left', 600);
+    c.setTransform(kit.dpr, 0, 0, kit.dpr, 0, 0); c.globalAlpha = 1;
+  }
 
-  // opts: { music, hints }  returns 'resume' | 'swap' | 'music' | 'hints' | 'full' | 'quit' | null
-  pause(input, players, opts, fresh, lostName) {
-    const h = this.hud, c = h.ctx, k = h.k, W = h.W, H = h.H;
-    const items = [
-      ['resume', 'Resume'],
-      ['swap', players.length > 1 ? 'Swap stations' : 'Swap stations (add a player first!)'],
-      ['music', `Music: ${['off', 'quiet', 'normal', 'loud'][opts.music]}`],
-      ['hints', `Control hints: ${opts.hints ? 'on' : 'off'}`],
-      ['full', `Fullscreen: ${document.fullscreenElement ? 'on' : 'off'}  (or press F11)`],
-      ['quit', 'Save and quit to title'],
-    ];
-    const m = input.menu(players.map((p) => p.device));
-    this.pauseSel = this._nav(m, items.length, Math.min(this.pauseSel, items.length - 1));
-    let action = null;
-    if (m.ok) { action = items[this.pauseSel][0]; this.audio.sfx('ok'); }
-    if (!fresh && (m.back || m.start)) action = 'resume';
-    c.fillStyle = 'rgba(4,6,18,0.78)'; c.fillRect(0, 0, W, H);
-    const pw = 440 * k, ih = 44 * k, ph = 90 * k + items.length * ih + players.length * 22 * k;
-    const x = (W - pw) / 2, y = (H - ph) / 2;
-    h.panel(x, y, pw, ph, '#ffd34d', 0.95);
-    h.text('PAUSED', W / 2, y + 30 * k, 22, '#ffd34d', 'center', 700);
-    if (lostName) h.outlined(`${lostName} disconnected. Plug it back in to keep playing.`, W / 2, y - 22 * k, 15, '#ff9a7a');
-    items.forEach((it, i) => {
-      const yy = y + 58 * k + i * ih, s = i === this.pauseSel;
-      c.beginPath(); c.roundRect(x + 18 * k, yy, pw - 36 * k, ih - 6 * k, 8 * k);
-      c.fillStyle = s ? 'rgba(255,211,77,0.2)' : 'rgba(255,255,255,0.04)'; c.fill();
-      if (s) { c.lineWidth = 2 * k; c.strokeStyle = '#ffd34d'; c.stroke(); }
-      h.text(it[1], W / 2, yy + (ih - 6 * k) / 2, 15, s ? '#fff' : '#cfd9f5', 'center', s ? 700 : 600);
-    });
-    players.forEach((p, i) => {
-      h.text(`P${i + 1}  ${p.device.name}:  ${p.roles.map((r) => ROLE_NAME[r]).join(' + ')}`, W / 2, y + 70 * k + items.length * ih + i * 22 * k, 11.5, ROLE_COLOR[p.roles[0]], 'center');
-    });
-    return action;
+  // ---------------------------------------------------------------- the picker screens and role cards
+
+  picker(node, input, dt) {
+    if (!node) return true;
+    const mod = node.kind === 'title' ? Title : Swap, fr = this.pfr;
+    fr.dt = dt; fr.audio = this.audio; fr.input = input; fr.kit = this.kit;
+    mod.input(node, input, fr);
+    mod.draw(node, this.kit.ctx, fr);
+    this._end();
+    return !!node.closed;
+  }
+
+  roleCards(rc) {
+    if (!rc) return false;
+    const fr = this.pfr;
+    fr.kit = this.kit; fr.audio = this.audio;
+    const on = Swap.drawRoleCards(rc, this.kit.ctx, fr);
+    this._end();
+    return on;
+  }
+}
+
+// ------------------------------------------------------------------ helpers
+
+function safe(fn) { try { return fn(); } catch { return null; } }
+function hintOf(w) { if (typeof MI.missionHint !== 'function') return null; try { return MI.missionHint(w); } catch { return null; } }
+const SERVICE_ICONS = ['wrench', 'flask', 'crate'];
+// "Shipyard · Tech lab · Stores" per planet (70 6.6 line 3), built once
+const SERVICE_WORDS = {};
+for (const p of PLANETS) { const i = PLANET_INFO[p.id] || NO, sv = []; if (i.yard) sv.push('Shipyard'); if (i.tech === 'full') sv.push('Tech lab'); sv.push('Stores'); SERVICE_WORDS[p.id] = sv.join(' · '); }
+const clock = (s) => { s = Math.max(0, Math.ceil(s)); return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`; };
+// One flight verb of the helm owner's seat, pressed this frame (input.js's verbPressed: BINDINGS, kb1's borrowed M).
+function verbPressed(d, roles, verb) {
+  if (typeof IN.verbPressed === 'function') return IN.verbPressed(d, roles, verb);
+  const list = (typeof BIND.inputsFor === 'function' ? BIND.inputsFor(BIND.devType(d), roles, verb) : null) || [];
+  if (d.p) for (const k of list) if (d.p[k]) return true;
+  return false;
+}
+function chipOf(d, roles, verb, dflt) {
+  const b = typeof BIND.bindingOf === 'function' ? BIND.bindingOf(BIND.devType(d), roles, verb) : null;
+  return (b && b.chips && b.chips[0]) || dflt;
+}
+// Is the device's menu back key also a flight binding for this seat? (then it cannot close the warp map)
+const BACK_IN = { pad: 'b', kb1: 'KeyC', kb2: 'Backspace' };
+function boundBack(d, roles) {
+  const t = BIND.devType(d), B = typeof BIND.bindingsFor === 'function' ? BIND.bindingsFor(t, roles) : null;
+  if (!B || !B.all) return true;
+  for (const b of B.all) if (b.in && b.in.includes(BACK_IN[t])) return true;
+  return false;
+}
+
+// A footer line of menu verbs, one chip per device type aboard: [[verb, words], ...] centred on (cx, y).
+const FOOT_TALK = [['nav', 'choose'], ['ok', 'select'], ['back', 'back']], FOOT_NOBACK = [['nav', 'choose'], ['ok', 'select']];
+const _seen = [];
+function footerChips(kit, types, cx, y, items = FOOT_TALK) {
+  let total = 0;
+  for (let pass = 0; pass < 2; pass++) {
+    let x = pass ? cx - total / 2 : 0;
+    for (let i = 0; i < items.length; i++) {
+      if (i) { if (pass) kit.text('·', x + 9, y, 13, COL.disabled, 'center', 700); x += 18; }
+      _seen.length = 0;
+      for (const t of types) {
+        const lab = BIND.menuChip(t, items[i][0]);
+        if (!lab || _seen.includes(lab)) continue;
+        _seen.push(lab);
+        x += (pass ? kit.chip(lab, x, y) : kit.chipWidth(lab)) + 4;
+      }
+      x += 2;
+      if (pass) kit.text(items[i][1], x, y + 0.5, 13, COL.label, 'left', 600);
+      x += kit.measure(items[i][1], 13, 600);
+    }
+    total = x;
+  }
+}
+
+// v1's victory confetti, across the whole canvas (u, safe-frame origin).
+const CONF_COL = ['#ffd34d', '#ff7ac8', '#5ad1ff', '#7dff8a', '#ff7a66', '#ffffff'];
+function confetti(c, kit, time) {
+  const W = kit.Wu, H = kit.Hu;
+  for (let i = 0; i < 120; i++) {
+    const sp = 60 + ((i * 37) % 120), yy = ((time * sp + i * 71) % (H + 40)) - 20 - kit.oy;
+    c.save(); c.translate(((i * 0.6180339) % 1) * W - kit.ox + Math.sin(time * 1.3 + i) * 30, yy); c.rotate(time * 3 + i);
+    c.fillStyle = CONF_COL[i % CONF_COL.length]; c.fillRect(-5, -3, 10, 6); c.restore();
   }
 }

@@ -293,7 +293,7 @@ const indexOfKey = (node, key) => { const O = node.options || []; for (let i = 0
 // The cards of a board node: data.offers, else a stand-in built from its offer:<i> options (a plain node).
 function offersOf(node) {
   const d = node.data || NO;
-  if (Array.isArray(d.offers)) return d.offers;
+  if (Array.isArray(d.offers)) return d.offers.every(Boolean) ? d.offers : d.offers.map((o) => o || NO);   // never a null card
   const O = node.options || [], out = [];
   for (let i = 0; i < O.length; i++) if (O[i] && /^offer:/.test(O[i].key)) out.push({ title: String(O[i].label || '').replace(/^★\s*/, ''), locked: !!O[i].disabled, lockText: O[i].why || null, story: O[i].tone === 'star' ? 1 : 0 });
   return out;
